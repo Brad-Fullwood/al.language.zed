@@ -497,6 +497,7 @@ microsoft-contracts:
 	cargo test -p al-semantic --features semantic --test live_bridge_disk -- --ignored --nocapture
 	cargo test -p al-lsp --features semantic --test semantic_restart -- --ignored --nocapture
 	cargo test -p al-test-harness --test semantic_bridge -- --ignored --nocapture
+	cargo test -p al-test-harness --test save_diagnostics -- --ignored --nocapture
 	cargo test -p al-test-harness --test pack_native_validate -- --ignored --nocapture
 	cargo test -p al-test-harness --test emit_differential -- --ignored --nocapture
 	cargo test -p al-test-harness --test zed_simulation builtin -- --include-ignored --nocapture --test-threads=1

@@ -19,7 +19,9 @@
 //! explicitly with `--ignored`; missing prerequisites are failures in that
 //! profile. The `.app` format is a 40-byte NAVX header followed by a zip payload.
 
-use std::io::Read;
+#[path = "support/package.rs"]
+mod package;
+use package::{entry_names, read_app_entry};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -167,36 +169,6 @@ fn write_project(root: &Path) {
     std::fs::create_dir_all(root.join("res")).unwrap();
     std::fs::write(root.join("layout/Widget.rdl"), b"<Report />").unwrap();
     std::fs::write(root.join("res/logo.png"), b"PNG").unwrap();
-}
-
-/// Read a single entry out of a `.app` (skip the 40-byte NAVX header, then unzip).
-fn read_app_entry(app: &Path, entry_name: &str) -> Vec<u8> {
-    let bytes = std::fs::read(app).unwrap_or_else(|e| panic!("read {}: {e}", app.display()));
-    assert!(
-        bytes.len() > 40 && &bytes[0..4] == b"NAVX",
-        "not a NAVX .app: {}",
-        app.display()
-    );
-    let zip_bytes = bytes[40..].to_vec();
-    let reader = std::io::Cursor::new(zip_bytes);
-    let mut zip = zip::ZipArchive::new(reader).expect("parse zip payload");
-    let mut f = zip
-        .by_name(entry_name)
-        .unwrap_or_else(|_| panic!("entry {entry_name} missing in {}", app.display()));
-    let mut out = Vec::new();
-    f.read_to_end(&mut out).unwrap();
-    out
-}
-
-fn entry_names(app: &Path) -> Vec<String> {
-    let bytes = std::fs::read(app).unwrap();
-    let reader = std::io::Cursor::new(bytes[40..].to_vec());
-    let mut zip = zip::ZipArchive::new(reader).unwrap();
-    let mut names: Vec<String> = (0..zip.len())
-        .map(|i| zip.by_index(i).unwrap().name().unwrap().to_string())
-        .collect();
-    names.sort();
-    names
 }
 
 /// Parse a (possibly BOM-prefixed) JSON document into a normalized value.

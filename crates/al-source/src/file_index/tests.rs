@@ -2,6 +2,89 @@ use super::*;
 use std::fs;
 
 #[test]
+fn an_action_never_claims_the_same_named_procedure_in_the_file_index() {
+    let index = FileIndex::new();
+    let path = PathBuf::from("Dispatch.Page.al");
+    // The first two versions show a page while its actions block is being
+    // typed. Keep the real procedure's target even if the action is direct.
+    for actions in [
+        "action(Post) { }",
+        "action(Draft) action(Post) { trigger OnAction() begin end; }",
+        "actions { area(Processing) { action(Post) { trigger OnAction() begin end; } } }",
+    ] {
+        let page = format!("page 50100 Dispatch {{ {actions} procedure Post() begin end; }}");
+        let start = page.find("Post()").unwrap() as u32;
+        index.add_file(path.clone(), page);
+        let hits = index.lookup_procedures("Post").unwrap();
+        assert_eq!(hits.len(), 1, "{actions}: {hits:?}");
+        assert_eq!(hits[0].file, path);
+        assert_eq!(hits[0].selection_range.start.character, start, "{actions}");
+        assert_eq!(
+            hits[0].selection_range.end.character,
+            start + 4,
+            "{actions}"
+        );
+        assert!(index.lookup_procedures("Draft").is_none(), "{actions}");
+        assert!(index.lookup_procedures("OnAction").is_none(), "{actions}");
+        index.add_file(path.clone(), format!("page 50100 Dispatch {{ {actions} }}"));
+        assert!(index.lookup_procedures("Post").is_none(), "{actions}");
+    }
+}
+
+#[test]
+fn editor_index_tracks_nested_scopes_and_overloads_through_typing_and_recovery() {
+    use al_syntax::{extract_document_symbols, AlParser};
+    let index = FileIndex::new();
+    let path = PathBuf::from("Sales.Codeunit.al");
+    let source = "codeunit 50100 Sales\r\n{\r\n\
+        procedure Check(Flag: Boolean)\r\n\
+        begin\r\n    if Flag then Message('After');\r\nend;\r\n\
+        procedure Check(Count: Integer) begin if Count > 0 then exit; end;\r\n\
+        trigger OnRun() begin Check(true); end;\r\n}\r\n\
+        codeunit 50101 Other { procedure Check(Amount: Decimal) begin end; }";
+    let symbols: &[String] = &[];
+    let mut old = source.to_owned();
+    index.add_file(path.clone(), old.clone());
+    let saved = index.cached_symbol_entry(&path).unwrap();
+    for (from, to) in [
+        ("if Flag", "if Ready"),
+        ("'After'", "'Après 🎯'"),
+        ("Check(Count", "Recheck(Count"),
+        ("then exit", "then begin\r\n exit"),
+        ("then begin\r\n exit", "then exit"),
+        ("Recheck(Count", "Check(Count"),
+        ("if Ready", "if Flag"),
+        ("'Après 🎯'", "'After'"),
+    ] {
+        let next = old.replacen(from, to, 1);
+        let previous = index.cached_parse_entry(&path).unwrap();
+        let tree =
+            AlParser::parse_editor_tree(&next, symbols, Some((&previous.0, previous.1.clone())));
+        index.add_file_with_tree(path.clone(), next.clone(), tree);
+        let fresh = AlParser::parse_editor_tree(&next, symbols, None);
+        let expected = extract_document_symbols(&fresh, &next);
+        let actual = index.cached_symbol_entry(&path).unwrap();
+        assert_eq!(actual.as_ref(), &expected, "{next}");
+        let calls: Vec<_> = expected
+            .iter()
+            .flat_map(|obj| obj.children.iter().flatten())
+            .filter(|s| s.name == "Check")
+            .map(|s| s.selection_range)
+            .collect();
+        let indexed: Vec<_> = index
+            .lookup_procedures("Check")
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.selection_range)
+            .collect();
+        assert_eq!(calls, indexed);
+        old = next;
+    }
+    assert_eq!(old, source);
+    assert_eq!(index.cached_symbol_entry(&path).unwrap(), saved);
+}
+
+#[test]
 fn cached_source_trees_report_the_same_syntax_errors_on_demand() {
     use al_syntax::AlParser;
     let source = "StrayText\r\ncodeunit 50100 Sample { procedure Test() begin end; }";
@@ -2228,4 +2311,187 @@ fn an_object_wins_a_rank_tie_over_an_extension_of_its_name() {
             .as_deref(),
         Some(Path::new("/project/b_table.al"))
     );
+}
+
+#[test]
+fn watched_manifest_only_reparses_its_own_conditional_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("nested")).unwrap();
+    let manifest = root.join("app.json");
+    let main = root.join("Main.al");
+    let plain = root.join("Plain.al");
+    let nested = root.join("nested/Sibling.al");
+    let source =
+        "codeunit 50100 Main\n{\n#if FEATURE\nprocedure EnabledPath()\nbegin\nend;\n#endif\n}";
+    fs::write(&manifest, r#"{"id":"root"}"#).unwrap();
+    fs::write(root.join("nested/app.json"), r#"{"id":"child"}"#).unwrap();
+    fs::write(&main, source).unwrap();
+    fs::write(&plain, "codeunit 50101 Plain { }").unwrap();
+    fs::write(&nested, source.replace("50100 Main", "50102 Sibling")).unwrap();
+    let index = FileIndex::new();
+    index.scan(root).unwrap();
+    let before = [&main, &plain, &nested].map(|path| index.cached_parse_entry(path).unwrap());
+    assert!(index.lookup_procedures("EnabledPath").is_none());
+
+    fs::write(&manifest, r#"{"id":"root","version":"1.0.0.1"}"#).unwrap();
+    assert!(index.stage_manifest(&manifest).is_none());
+    fs::write(
+        &manifest,
+        r#"{"id":"root","preprocessorSymbols":["FEATURE"]}"#,
+    )
+    .unwrap();
+    let change = index.stage_manifest(&manifest).unwrap();
+    assert!(index.apply_manifest(change));
+    let owners = index.lookup_procedures("EnabledPath").unwrap();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[0].file, main);
+    for (i, path) in [&main, &plain, &nested].into_iter().enumerate() {
+        let current = index.cached_parse_entry(path).unwrap();
+        assert_eq!(std::sync::Arc::ptr_eq(&before[i], &current), i != 0);
+    }
+    fs::write(&manifest, r#"{"id":"root","#).unwrap();
+    assert!(index.stage_manifest(&manifest).is_none());
+    assert!(index.lookup_procedures("EnabledPath").is_some());
+}
+
+#[test]
+fn creating_and_removing_a_nested_manifest_moves_the_source_between_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("inner")).unwrap();
+    fs::write(
+        root.join("app.json"),
+        r#"{"id":"parent","preprocessorSymbols":["FEATURE"]}"#,
+    )
+    .unwrap();
+    let file = root.join("inner/Example.al");
+    let manifest = root.join("inner/app.json");
+    fs::write(
+        &file,
+        "codeunit 50100 Example\n{\n#if FEATURE\nprocedure Outer()\nbegin\nend;\n#endif\n}",
+    )
+    .unwrap();
+    let index = FileIndex::new();
+    index.scan(root).unwrap();
+    assert!(index.lookup_procedures("Outer").is_some());
+    fs::write(&manifest, r#"{"id":"inner"}"#).unwrap();
+    assert!(index.apply_manifest(index.stage_manifest(&manifest).unwrap()));
+    assert!(index.lookup_procedures("Outer").is_none());
+    assert_eq!(index.app_root_for(&file).unwrap(), root.join("inner"));
+    fs::remove_file(&manifest).unwrap();
+    assert!(index.apply_manifest(index.stage_manifest(&manifest).unwrap()));
+    assert!(index.lookup_procedures("Outer").is_some());
+    assert_eq!(index.app_root_for(&file).unwrap(), root);
+}
+
+#[test]
+fn only_manifests_with_scanned_parents_reach_the_watcher() {
+    let root = Path::new("/workspace");
+    assert!(is_scanned_manifest(root, &root.join("app.json")));
+    assert!(is_scanned_manifest(root, &root.join("child/app.json")));
+    for file in [
+        "../app.json",
+        ".alpackages/app.json",
+        "node_modules/app.json",
+        "app.json.bak",
+    ] {
+        assert!(!is_scanned_manifest(root, &root.join(file)), "{file}");
+    }
+}
+
+#[test]
+fn target_only_saves_update_the_caller_without_reparsing_or_changing_nested_apps() {
+    use al_types::app_json::Target;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let nested = root.join("child");
+    fs::create_dir(&nested).unwrap();
+    let manifest = root.join("app.json");
+    let page = root.join("Card.al");
+    let child = nested.join("Child.al");
+    fs::write(&manifest, "{}").unwrap();
+    fs::write(nested.join("app.json"), r#"{"target":"OnPrem"}"#).unwrap();
+    fs::write(&page, "page 50100 Card { }").unwrap();
+    fs::write(&child, "page 50101 Child { }").unwrap();
+    let index = FileIndex::new();
+    index.scan(root).unwrap();
+    let parse = index.cached_parse_entry(&page).unwrap();
+    assert_eq!(index.target_for(&page), Target::Cloud);
+    for (value, expected) in [
+        (r#"{"target":"OnPrem"}"#, Target::OnPrem),
+        (r#"{"target":"Cloud"}"#, Target::Cloud),
+    ] {
+        fs::write(&manifest, value).unwrap();
+        assert!(index.apply_manifest(index.stage_manifest(&manifest).unwrap()));
+        assert_eq!(index.target_for(&page), expected);
+        assert_eq!(index.target_for(&child), Target::OnPrem);
+        assert!(std::sync::Arc::ptr_eq(
+            &parse,
+            &index.cached_parse_entry(&page).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn implicit_with_tracks_feature_only_saves_in_the_owning_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let nested = root.join("child");
+    fs::create_dir(&nested).unwrap();
+    let manifest = root.join("app.json");
+    let page = root.join("Card.al");
+    let child = nested.join("Child.al");
+    fs::write(&manifest, "{}").unwrap();
+    fs::write(nested.join("app.json"), "{}").unwrap();
+    fs::write(&page, "page 50100 Card { }").unwrap();
+    fs::write(&child, "page 50101 Child { }").unwrap();
+    let index = FileIndex::new();
+    index.scan(root).unwrap();
+    let parse = index.cached_parse_entry(&page).unwrap();
+    assert!(!index.no_implicit_with_for(&page));
+    for (text, enabled) in [
+        (r#"{"features":["TranslationFile","NoImplicitWith"]}"#, true),
+        (r#"{"features":["TranslationFile"]}"#, false),
+    ] {
+        fs::write(&manifest, text).unwrap();
+        assert!(index.apply_manifest(index.stage_manifest(&manifest).unwrap()));
+        assert_eq!(index.no_implicit_with_for(&page), enabled);
+        assert!(!index.no_implicit_with_for(&child));
+        assert!(std::sync::Arc::ptr_eq(
+            &parse,
+            &index.cached_parse_entry(&page).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn runtime_only_manifest_saves_leave_parses_and_nested_targets_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let nested = root.join("child");
+    fs::create_dir(&nested).unwrap();
+    let manifest = root.join("app.json");
+    let page = root.join("Card.al");
+    let report = nested.join("Nested.al");
+    fs::write(&manifest, r#"{"runtime":"9.2"}"#).unwrap();
+    fs::write(nested.join("app.json"), r#"{"runtime":"13.0"}"#).unwrap();
+    fs::write(&page, "page 50100 Card { }").unwrap();
+    fs::write(&report, "report 50100 Demo { }").unwrap();
+    let index = FileIndex::new();
+    index.scan(root).unwrap();
+    let parse = index.cached_parse_entry(&page).unwrap();
+    assert_eq!(index.runtime_for(&page), Some((9, 2)));
+    assert_eq!(index.runtime_for(&report), Some((13, 0)));
+    fs::write(&manifest, r#"{"runtime":"11.0"}"#).unwrap();
+    assert!(index.apply_manifest(index.stage_manifest(&manifest).unwrap()));
+    assert_eq!(index.runtime_for(&page), Some((11, 0)));
+    assert_eq!(index.runtime_for(&report), Some((13, 0)));
+    assert!(std::sync::Arc::ptr_eq(
+        &parse,
+        &index.cached_parse_entry(&page).unwrap()
+    ));
+    fs::write(&manifest, r#"{"runtime":"1"#).unwrap();
+    assert!(index.stage_manifest(&manifest).is_none());
+    assert_eq!(index.runtime_for(&page), Some((11, 0)));
 }

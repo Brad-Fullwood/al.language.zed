@@ -4,7 +4,7 @@ use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Position, Range};
-use crate::resolution::{self, calls::ProcedureLookup, ResolvedMemberKind};
+use crate::resolution::{self, ResolvedMemberKind};
 use al_workspace::{Workspace, WorkspaceStateError};
 
 /// Why a hover query failed.
@@ -116,26 +116,34 @@ fn hover_at_node(
             range: Some(field.range),
         }));
     }
-    let arguments = resolution::calls::argument_count(node);
+    let object_hover = |target| HoverResult {
+        contents: match target {
+            resolution::ObjectTarget::Source { info, .. } => format_workspace_object(&info),
+            resolution::ObjectTarget::Package(entry) => format_symbol_hover(&entry),
+        },
+        range: Some(node_range),
+    };
+    if let Some(reference) = super::definition::type_reference_at(node, source) {
+        return Ok(reference
+            .resolve(workspace, uri, clean_name)
+            .map(object_hover));
+    }
+    let call = resolution::calls::CallSyntax::at(node);
+    let arguments = call.argument_count();
+    let object_scope = super::definition::object_scope_keyword(text, node.start_byte());
 
-    if let Some(access) = resolution::access_path::access_path_at_node(node, text, position) {
-        tracing::debug!(receiver = %access.receiver, member = %access.member, kind = ?access.kind, "hover: access path found");
-        if let Some(receiver) = resolution::resolve_expression_type(
-            workspace,
-            uri,
-            text,
-            tree,
-            &access.receiver,
-            position,
-        )? {
-            if let Some(member) = resolution::resolve_member_at(
-                workspace,
-                uri,
-                &receiver,
-                &access.member,
-                ProcedureLookup::Call(arguments),
-                Some(position.line),
-            )? {
+    let resolver = al_syntax::TypeResolver::new(tree, text);
+    match resolution::access_target(workspace, uri, text, tree, &resolver, node, position)? {
+        Some(resolution::AccessTarget::SectionName) => return Ok(None),
+        Some(resolution::AccessTarget::Member {
+            receiver,
+            name,
+            via,
+        }) => {
+            let local_source = via.allows_local_source();
+            if let Some(member) =
+                via.resolve(workspace, uri, &receiver, &name, arguments, position)?
+            {
                 let value = match member.kind {
                     ResolvedMemberKind::Variable { scope, .. } => {
                         let Some(type_info) = member.type_info.as_ref() else {
@@ -169,9 +177,7 @@ fn hover_at_node(
                         ..
                     } => {
                         let overloads = resolution::resolve_builtin_overloads(
-                            workspace,
-                            &receiver,
-                            &access.member,
+                            workspace, uri, &receiver, &name,
                         )?;
                         if overloads.len() > 1 {
                             let mut content = String::new();
@@ -199,6 +205,19 @@ fn hover_at_node(
                             ));
                             content
                         } else {
+                            let typed = if receiver.type_name.is_identifier("Record")
+                                && al_syntax::binding::takes_field_argument(&name, 0)
+                                && arguments.is_some_and(|count| count > 1)
+                            {
+                                let site = super::call_context::CallContext::new(
+                                    workspace, uri, text, tree, position,
+                                );
+                                let builtins = super::signature::builtin_types(workspace)?;
+                                record_call_label(&site, node, &builtins)
+                            } else {
+                                None
+                            };
+                            let signature = typed.as_deref().unwrap_or(signature);
                             let mut content = format!("```al\n{}\n```", signature);
                             if let Some(doc) = documentation {
                                 content.push_str("\n\n");
@@ -211,14 +230,7 @@ fn hover_at_node(
                         let Some(type_info) = member.type_info.as_ref() else {
                             return Ok(None);
                         };
-                        format!(
-                            "```al\n{}: {}\n```\n*(field)*",
-                            member.name,
-                            resolution::format_type_detail(
-                                &type_info.type_name,
-                                type_info.type_subtype.as_deref()
-                            ),
-                        )
+                        format_field_hover(&member.name, type_info)
                     }
                     ResolvedMemberKind::EnumValue { .. } => {
                         let Some(type_info) = member.type_info.as_ref() else {
@@ -236,14 +248,23 @@ fn hover_at_node(
                     range: Some(node_range),
                 }));
             }
-            // A known receiver's ambiguous call must not show a local
-            // procedure that happens to share the member name.
-            if receiver.type_subtype.is_some()
-                && super::definition::is_object_type(&receiver.type_name)
-            {
+            // An unavailable or ambiguous member cannot bind to a bare
+            // function of the same name. Data item sources can still refer
+            // to a declaration in the current object.
+            if !local_source && object_scope.is_none() {
                 return Ok(None);
             }
         }
+        None => {}
+    }
+
+    // Codeunit::Foo and Database::Foo identify objects by kind even before
+    // the compiler catalogue has loaded the corresponding static classes.
+    if let Some(keyword) = object_scope {
+        return Ok(resolution::workspace_objects::declared_object(
+            workspace, uri, clean_name, &keyword, None,
+        )
+        .map(object_hover));
     }
 
     // An enum value's own header shows the value, before the object-name
@@ -265,74 +286,66 @@ fn hover_at_node(
         }));
     }
 
-    if let Some(proc_info) = al_syntax::find_procedure_at(tree, text, position.into()) {
-        if proc_info.name.is_identifier(clean_name) && !al_syntax::binding::in_code(node) {
-            let mut content = format_procedure_hover(&proc_info);
-            if let Some(doc) =
-                resolution::extract_doc_comment(text, proc_info.range.start_point.row)
-            {
-                content.push_str("\n\n");
-                content.push_str(&resolution::format_xml_doc(&doc));
-            }
-            return Ok(Some(HoverResult {
-                contents: content,
-                range: Some(node_range),
-            }));
-        }
-
-        for param in &proc_info.parameters {
-            if param.name.is_identifier(clean_name) {
-                let content = format!("```al\n{}\n```\n*(parameter)*", param);
+    if !call.is_explicit() {
+        if let Some(proc_info) = al_syntax::find_procedure_at(tree, text, position.into()) {
+            if proc_info.name.is_identifier(clean_name) && !al_syntax::binding::in_code(node) {
+                let mut content = format_procedure_hover(&proc_info);
+                if let Some(doc) =
+                    resolution::extract_doc_comment(text, proc_info.range.start_point.row)
+                {
+                    content.push_str("\n\n");
+                    content.push_str(&resolution::format_xml_doc(&doc));
+                }
                 return Ok(Some(HoverResult {
                     contents: content,
                     range: Some(node_range),
                 }));
             }
-        }
 
-        // Cursor inside a `parameter` node (e.g. on the type identifier
-        // `Integer` of `A: Integer`). Walk up to the parameter ancestor and
-        // look up the corresponding ParameterInfo by name.
-        let mut anc = Some(node);
-        while let Some(n) = anc {
-            if n.kind() == "parameter" {
-                if let Some(name_node) = n.child_by_field_name("name") {
-                    if let Ok(name_text) = name_node.utf8_text(source) {
-                        let pname = al_syntax::clean_identifier(name_text);
-                        let pname = pname.as_str();
-                        for param in &proc_info.parameters {
-                            if param.name.is_identifier(pname) {
-                                let content = format!("```al\n{}\n```\n*(parameter)*", param);
-                                return Ok(Some(HoverResult {
-                                    contents: content,
-                                    range: Some(node_range),
-                                }));
+            for param in &proc_info.parameters {
+                if param.name.is_identifier(clean_name) {
+                    let content = format!("```al\n{}\n```\n*(parameter)*", param);
+                    return Ok(Some(HoverResult {
+                        contents: content,
+                        range: Some(node_range),
+                    }));
+                }
+            }
+
+            // Cursor inside a `parameter` node (e.g. on the type identifier
+            // `Integer` of `A: Integer`). Walk up to the parameter ancestor and
+            // look up the corresponding ParameterInfo by name.
+            let mut anc = Some(node);
+            while let Some(n) = anc {
+                if n.kind() == "parameter" {
+                    if let Some(name_node) = n.child_by_field_name("name") {
+                        if let Ok(name_text) = name_node.utf8_text(source) {
+                            let pname = al_syntax::clean_identifier(name_text);
+                            let pname = pname.as_str();
+                            for param in &proc_info.parameters {
+                                if param.name.is_identifier(pname) {
+                                    let content = format!("```al\n{}\n```\n*(parameter)*", param);
+                                    return Ok(Some(HoverResult {
+                                        contents: content,
+                                        range: Some(node_range),
+                                    }));
+                                }
                             }
                         }
                     }
+                    break;
                 }
-                break;
+                anc = n.parent();
             }
-            anc = n.parent();
         }
-    }
 
-    // The subtype in `Customer: Record Customer` names the table even when a
-    // variable has the same name, so it skips the variable lookup.
-    if super::definition::type_reference_subtype_keyword(node, source).is_none() {
-        let resolver = al_syntax::type_resolver::TypeResolver::new(tree, text);
         if let Some(decl) = resolver.resolve_type(clean_name, position.into()) {
             let label = super::scope_label(&decl.scope);
             let var_prefix = if decl.is_var { "var " } else { "" };
-            let subtype = decl
-                .type_subtype
-                .as_ref()
-                .map(|s| format!(" \"{}\"", s))
-                .unwrap_or_default();
-            let content = format!(
-                "```al\n{}{}: {}{}\n```\n*({})*",
-                var_prefix, decl.name, decl.type_name, subtype, label
-            );
+            let ty = resolution::type_text::variable_type_detail(&decl);
+            let name = super::completions::quoted_name(&decl.name);
+            let content = format!("```al\n{var_prefix}{name}: {ty}\n```\n*({label})*");
+
             return Ok(Some(HoverResult {
                 contents: content,
                 range: Some(node_range),
@@ -365,6 +378,16 @@ fn hover_at_node(
         }
     }
 
+    // Own fields follow locals and procedures, as in definition_at.
+    if let Some(object) = super::definition::enclosing_record_object(node) {
+        if let Some((ty, _)) = resolution::find_field_under(text, object, clean_name) {
+            return Ok(Some(HoverResult {
+                contents: format_field_hover(clean_name, &ty),
+                range: Some(node_range),
+            }));
+        }
+    }
+
     if let Some(entry) = workspace.symbols.find_by_name(clean_name) {
         let content = format_symbol_hover(&entry);
         return Ok(Some(HoverResult {
@@ -373,26 +396,35 @@ fn hover_at_node(
         }));
     }
 
-    if let Some(builtin) = al_syntax::language_data::builtin_function_by_name(clean_name) {
-        let mut content = format!("```al\n{}\n```", builtin.signature);
-        if !builtin.description.is_empty() {
-            content.push_str("\n\n");
-            content.push_str(&builtin.description);
+    let types = super::signature::builtin_types(workspace)?;
+    let target = resolution::target_for(workspace, uri);
+    let mut functions = resolution::globals::functions(&types, target)
+        .filter(|function| function.name().is_identifier(clean_name));
+    if let Some(first) = functions.next() {
+        let mut content = format!("```al\n{}\n```", first.signature());
+        for function in functions {
+            content.push_str(&format!("\n\n```al\n{}\n```", function.signature()));
         }
-        if !builtin.parameters.is_empty() {
-            content.push_str("\n\n**Parameters:**");
-            for param in &builtin.parameters {
-                let req = if param.required { "" } else { " *(optional)*" };
-                content.push_str(&format!(
-                    "\n- `{}`: {} — {}{}",
-                    param.name, param.r#type, param.description, req
-                ));
+        if let Some(builtin) = first.docs() {
+            if !builtin.description.is_empty() {
+                content.push_str("\n\n");
+                content.push_str(&builtin.description);
             }
+            if !builtin.parameters.is_empty() {
+                content.push_str("\n\n**Parameters:**");
+                for param in &builtin.parameters {
+                    let req = if param.required { "" } else { " *(optional)*" };
+                    content.push_str(&format!(
+                        "\n- `{}`: {} — {}{}",
+                        param.name, param.r#type, param.description, req
+                    ));
+                }
+            }
+            if let Some(ret) = &builtin.return_type {
+                content.push_str(&format!("\n\n**Returns:** `{}`", ret));
+            }
+            content.push_str(&format!("\n\n*(built-in — {})*", builtin.category));
         }
-        if let Some(ret) = &builtin.return_type {
-            content.push_str(&format!("\n\n**Returns:** `{}`", ret));
-        }
-        content.push_str(&format!("\n\n*(built-in — {})*", builtin.category));
         return Ok(Some(HoverResult {
             contents: content,
             range: Some(node_range),
@@ -438,12 +470,7 @@ fn hover_at_node(
             .file_index
             .object_info_named(&file_path, clean_name, None)
         {
-            let content = format!(
-                "```al\n{} {} \"{}\"\n```\n*(workspace)*",
-                info.kind,
-                info.id.map_or(String::new(), |id| id.to_string()),
-                info.name
-            );
+            let content = format_workspace_object(&info);
             return Ok(Some(HoverResult {
                 contents: content,
                 range: Some(node_range),
@@ -452,6 +479,39 @@ fn hover_at_node(
     }
 
     Ok(None)
+}
+
+/// The method hover is before the arguments. Ask signature help at the last
+/// argument of this exact suffix, without scanning into a neighbouring call.
+fn record_call_label(
+    site: &super::call_context::CallContext<'_>,
+    node: tree_sitter::Node<'_>,
+    builtins: &[al_semantic::BuiltinType],
+) -> Option<String> {
+    let suffix = al_syntax::binding::outermost_name(node).parent()?;
+    let args = suffix.child_by_field_name("call")?;
+    let mut call = al_syntax::context::call_site_from_arguments(args, site.text)?;
+    let mut cursor = args.walk();
+    let mut values = super::call_context::argument_expressions(args, &mut cursor);
+    // Field lookup compares names as text. Only unwrap expression nodes
+    // spanning one identifier: L.Blocked must not match the field "L.Blocked".
+    let first = values.next()?;
+    let mut field = first;
+    while !al_syntax::binding::is_identifier_occurrence(field) {
+        field = field.named_child(0)?;
+        if field.byte_range() != first.byte_range() {
+            return None;
+        }
+    }
+    call.first_argument = &site.text[field.byte_range()];
+    call.active_parameter = values.count() as u32;
+    let help = super::signature::help_at(site, &call, Some(builtins))?;
+    // A table procedure can also match. Keep the original hover in that case.
+    let [only] = help.signatures.as_slice() else {
+        return None;
+    };
+    only.parameters.get(call.active_parameter as usize)?;
+    only.label.strip_prefix("Record.").map(str::to_owned)
 }
 
 /// This is the single code path for all entry points (LSP and daemon).
@@ -563,6 +623,23 @@ fn format_procedure_hover(proc: &al_syntax::ProcedureInfo) -> String {
     )
 }
 
+fn format_field_hover(name: &str, ty: &resolution::ResolvedType) -> String {
+    format!(
+        "```al\n{}: {}\n```\n*(field)*",
+        name,
+        resolution::format_type_detail(&ty.type_name, ty.type_subtype.as_deref())
+    )
+}
+
+fn format_workspace_object(info: &al_source::file_index::CachedObjectInfo) -> String {
+    format!(
+        "```al\n{} {} \"{}\"\n```\n*(workspace)*",
+        info.kind,
+        info.id.map_or(String::new(), |id| id.to_string()),
+        al_project::scaffold::al_escape_name(&info.name)
+    )
+}
+
 fn format_symbol_hover(entry: &al_symbols::SymbolEntry) -> String {
     let mut lines = Vec::new();
     let id_str = if entry.id != 0 {
@@ -572,7 +649,9 @@ fn format_symbol_hover(entry: &al_symbols::SymbolEntry) -> String {
     };
     lines.push(format!(
         "```al\n{}{} \"{}\"\n```",
-        entry.kind, id_str, entry.name
+        entry.kind,
+        id_str,
+        al_project::scaffold::al_escape_name(&entry.name)
     ));
     lines.push(format!("*({} package)*", entry.package));
     if !entry.fields.is_empty() {
@@ -631,6 +710,109 @@ mod tests {
         let uri = Url::parse("file:///tmp/hover-test.al").unwrap();
         ws.documents.open(uri.clone(), src.to_string()).unwrap();
         uri
+    }
+
+    fn record_hover(body: &str, procedures: &str) -> Option<HoverResult> {
+        let ws = Workspace::new();
+        ws.file_index.add_file(
+            "/test/ledger.al".into(),
+            format!(
+                r#"table 50111 Ledger
+{{
+    fields
+    {{
+        field(1; "No."; Code[20]) {{ }}
+        field(2; Name; Text[100]) {{ }}
+        field(3; Blocked; Boolean) {{ }}
+        field(4; "L.Blocked"; Text[100]) {{ }}
+    }}
+    {procedures}
+}}"#
+            ),
+        );
+        let types = serde_json::from_str(r#"[{"name":"TableClass","methods":[
+            {"name":"Validate","documentation":"<summary>Checks the field.</summary>",
+             "parameters":[{"name":"Field","typeName":"Joker"},{"name":"NewValue","typeName":"Joker"}]},
+            {"name":"SetRange","parameters":[{"name":"Field","typeName":"Joker"},
+             {"name":"FromValue","typeName":"Joker"},{"name":"ToValue","typeName":"Joker"}]},
+            {"name":"Find","returnType":"Boolean"}
+        ]}]"#).unwrap();
+        al_workspace::set_builtins(&ws, types, "fixture");
+        let src = format!("codeunit 50112 C\n{{\n    procedure RunIt(L: Record Ledger; Enabled: Boolean; CaptionText: Text)\n    begin\n{body}\n    end;\n}}");
+        let (prefix, _) = src.split_once('|').unwrap();
+        let position = Position {
+            line: prefix.matches('\n').count() as u32,
+            character: prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u32,
+        };
+        let uri = open_doc(&ws, &src.replace('|', ""));
+        hover(&ws, &uri, position)
+    }
+
+    #[test]
+    fn record_hover_uses_the_hovered_calls_field_and_keeps_docs() {
+        for (args, ty) in [
+            ("Blocked, Enabled", "Boolean"),
+            ("Name, CaptionText", "Text[100]"),
+            (r#""No.", 'ABC'"#, "Code[20]"),
+            (r#""L.Blocked", CaptionText"#, "Text[100]"),
+        ] {
+            let tip = record_hover(&format!("L.V|alidate({args});"), "").unwrap();
+            assert_eq!(
+                tip.contents,
+                format!("```al\nValidate(Field: {ty}; NewValue: {ty})\n```\n\nChecks the field.")
+            );
+            let range = tip.range.unwrap();
+            assert_eq!((range.start.character, range.end.character), (2, 10));
+            let body = format!(
+                "L.Validate(Name, CaptionText); L.SetR|ange({args}); L.Validate(Blocked, Enabled);"
+            );
+            let tip = record_hover(&body, "").unwrap();
+            assert!(
+                tip.contents.contains(&format!(
+                    "SetRange(Field: {ty}; FromValue: {ty}; ToValue: {ty})"
+                )),
+                "{}",
+                tip.contents
+            );
+        }
+    }
+
+    #[test]
+    fn record_hover_does_not_infer_from_other_calls_or_the_value() {
+        for body in [
+            "L.Validate(Blocked, Enabled); L.V|alidate(Missing, Enabled); L.Validate(Name, CaptionText);",
+            "L.V|alidate(L.Blocked, Enabled);",
+            "L.V|alidate(Blocked);",
+        ] {
+            let tip = record_hover(body, "").unwrap();
+            assert!(tip.contents.contains("Validate(Field: Joker; NewValue: Joker)"), "{}", tip.contents);
+        }
+        for body in ["L.V|alidate(Blocked, );", "L.V|alidate(Blocked, Enabled;"] {
+            if let Some(tip) = record_hover(body, "") {
+                assert!(!tip.contents.contains("Field: Boolean"), "{}", tip.contents);
+            }
+        }
+        let tip = record_hover("L.F|ind(); L.Validate(Blocked, Enabled);", "").unwrap();
+        assert!(tip.contents.contains("Find(): Boolean"));
+    }
+
+    #[test]
+    fn record_hover_preserves_table_procedures() {
+        let tip = record_hover(
+            "L.V|alidate(Blocked, Enabled);",
+            "procedure Validate(Flag: Boolean; Other: Boolean) begin end;",
+        )
+        .unwrap();
+        assert!(
+            tip.contents
+                .contains("procedure Validate(Flag: Boolean; Other: Boolean)"),
+            "{}",
+            tip.contents
+        );
+        assert!(record_hover(
+            "L.V|alidate(Blocked, Enabled);",
+            "procedure Validate(A: Boolean; B: Boolean) begin end;\n    procedure Validate(A: Date; B: Date) begin end;",
+        ).is_none());
     }
 
     const PARAM_FIXTURE: &str = "codeunit 50150 \"Test\"\n{\n    procedure Add(A: Integer; B: Integer): Integer\n    begin\n        exit(A + B);\n    end;\n}\n";
@@ -890,17 +1072,20 @@ mod tests {
     fn test_format_builtin_method() {
         let method = al_semantic::BuiltinMethod {
             is_static: false,
+            on_prem_only: false,
             name: "CopyStr".to_string(),
             parameters: vec![
                 al_semantic::MethodParameter {
                     name: "String".to_string(),
                     type_name: "Text".to_string(),
                     is_var: false,
+                    ..Default::default()
                 },
                 al_semantic::MethodParameter {
                     name: "Position".to_string(),
                     type_name: "Integer".to_string(),
                     is_var: false,
+                    ..Default::default()
                 },
             ],
             return_type: Some("Text".to_string()),
@@ -1089,6 +1274,36 @@ mod tests {
     }
 
     #[test]
+    fn qualified_variable_hover_preserves_namespace_and_doubled_quotes() {
+        let ws = Workspace::new();
+        for subtype in [
+            r#"Dispatch.Live."Print. ""Slip""""#,
+            r#""Dispatch.Live.Print""#,
+            r#""Print. ""Slip""""#,
+        ] {
+            let src = format!(
+                "codeunit 50150 Demo {{ procedure Test() var Printer: Codeunit {subtype};\nbegin Printer.CopyNo(); end; }}"
+            );
+            let uri = open_doc(&ws, &src);
+            let card = hover(
+                &ws,
+                &uri,
+                Position {
+                    line: 1,
+                    character: 8,
+                },
+            )
+            .unwrap();
+            assert!(
+                card.contents
+                    .contains(&format!("Printer: Codeunit {subtype}")),
+                "{}",
+                card.contents
+            );
+        }
+    }
+
+    #[test]
     fn hover_resolves_local_variable_declaration() {
         let ws = Workspace::new();
         let src = "codeunit 50150 \"Test\"\n{\n    procedure Foo()\n    var\n        Counter: Integer;\n    begin\n        Counter := 1;\n    end;\n}\n";
@@ -1108,6 +1323,36 @@ mod tests {
             "got: {:?}",
             r.contents
         );
+    }
+
+    #[test]
+    fn object_scope_hover_distinguishes_same_named_objects_from_members() {
+        let ws = Workspace::new();
+        ws.file_index.add_file(
+            "/tmp/Tools.al".into(),
+            r#"table 50161 "Job Tools" {} codeunit 50160 "Job Tools" {}"#.into(),
+        );
+        let src = r#"codeunit 50150 Caller {
+    procedure Run()
+    begin
+        Message('%1', Codeunit::"Job Tools");
+        Message('%1', Database::"Job Tools");
+        Message('%1', Page::"Job Tools");
+    end;
+}"#;
+        let uri = open_doc(&ws, src);
+        let at = |line: u32| {
+            let character = src
+                .lines()
+                .nth(line as usize)
+                .unwrap()
+                .find("Job Tools")
+                .unwrap() as u32;
+            hover(&ws, &uri, Position { line, character })
+        };
+        assert!(at(3).unwrap().contents.contains("codeunit 50160"));
+        assert!(at(4).unwrap().contents.contains("table 50161"));
+        assert!(at(5).is_none(), "Page must not bind to either object");
     }
 
     /// The hovered object is the second one its file declares; the card

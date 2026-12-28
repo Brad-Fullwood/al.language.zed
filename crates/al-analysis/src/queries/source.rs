@@ -937,6 +937,9 @@ pub struct EventSourceResult {
     /// 1-based line of the event declaration within `path`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
+    /// Precise editor selection. The CLI continues to expose a one-based line.
+    #[serde(skip)]
+    pub(super) selection: Option<super::Range>,
     /// The declaration line text (trimmed), as a human-readable signature.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -1002,10 +1005,10 @@ pub fn event_source(
         )
     })?;
 
-    let attrs = al_insight::calls::collect_procedure_attributes(proc_node, source_text.as_bytes());
-    let sub_attr = attrs
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("EventSubscriber"))
+    let mut cursor = proc_node.walk();
+    let sub_attr = proc_node
+        .children(&mut cursor)
+        .find_map(|node| al_syntax::event_subscriber_attribute(node, source_text.as_bytes()))
         .ok_or_else(|| {
             format!(
                 "The procedure at {}:{} has no [EventSubscriber] attribute, so it \
@@ -1015,46 +1018,88 @@ pub fn event_source(
             )
         })?;
 
-    let args = al_insight::calls::extract_attribute_args(&sub_attr.1);
-    let target_kind = args.first().and_then(|a| {
-        let a = a.trim();
-        let type_str = a.rsplit("::").next().unwrap_or(a);
-        type_str.parse::<ObjectKind>().ok()
-    });
-    let target_object = args
-        .get(1)
-        .map(|s| al_syntax::clean_attr_arg(s))
-        .unwrap_or_default();
-    let target_event = args
-        .get(2)
-        .map(|s| al_syntax::clean_attr_arg(s))
-        .unwrap_or_default();
-    if target_object.is_empty() || target_event.is_empty() {
+    let target_kind = sub_attr.object_type.parse::<ObjectKind>().ok();
+    let Some((object, event)) = sub_attr
+        .object
+        .zip(sub_attr.event)
+        .filter(|(object, event)| !object.name.is_empty() && !event.name.is_empty())
+    else {
         return Err(format!(
-            "Could not parse the EventSubscriber attribute at {}:{}: '{}'",
+            "Could not parse the EventSubscriber attribute at {}:{}",
             file.display(),
-            line_1based,
-            sub_attr.1
+            line_1based
         ));
-    }
+    };
 
-    if let Some(pub_path) = workspace.file_index.find_by_object_name(&target_object) {
-        if let Some((pub_src, pub_tree)) = workspace.file_index.get_cached_parse(&pub_path) {
-            if let Some((decl_line, sig)) =
-                find_procedure_decl_line(pub_tree.root_node(), &pub_src, &target_event)
-            {
-                return Ok(EventSourceResult {
+    resolve_event_source(workspace, target_kind, object.into(), event.name)
+}
+
+/// Shared by the CLI's line-based lookup and a click on a specific subscriber.
+pub(super) fn resolve_event_source(
+    workspace: &Workspace,
+    target_kind: Option<ObjectKind>,
+    selector: super::events::PublisherObject,
+    target_event: String,
+) -> Result<EventSourceResult, String> {
+    let target_object = match selector {
+        super::events::PublisherObject::Name(name) => name,
+        super::events::PublisherObject::Id(id) => {
+            let Some((name, _)) = target_kind.and_then(|kind| {
+                super::events::resolve_publisher_object(workspace, kind.al_keyword(), &selector)
+            }) else {
+                return Ok(publisher_not_found(
                     target_kind,
-                    target_object,
+                    id.to_string(),
                     target_event,
-                    path: Some(pub_path.to_string_lossy().into_owned()),
-                    line: Some(decl_line),
-                    signature: Some(sig),
-                    from_package: false,
-                    source_availability: Some(SourceAvailability::WorkspaceSource),
-                    note: None,
-                });
+                ));
+            };
+            name
+        }
+    };
+
+    // The same name can belong to both a table and a codeunit, even in
+    // the same file. Restrict the procedure search to the selected object.
+    for pub_path in workspace.file_index.object_paths(&target_object) {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&pub_path) else {
+            continue;
+        };
+        let (text, tree) = &*entry;
+        for object in al_syntax::find_object_declarations(tree, text) {
+            if !object.name.is_identifier(&target_object)
+                || target_kind.is_some_and(|kind| !kind_matches(&object.kind, kind))
+            {
+                continue;
             }
+            let Some(root) = tree
+                .root_node()
+                .descendant_for_byte_range(object.range.start_byte, object.range.end_byte)
+            else {
+                continue;
+            };
+            let member = SourceMember {
+                name: &target_event,
+                kind: SourceMemberKind::Procedure,
+            };
+            let Some((procedure, signature)) = find_member_node(&root, text, member) else {
+                continue;
+            };
+            let Some(name) = procedure.child_by_field_name("name") else {
+                continue;
+            };
+            let selection: super::Range =
+                al_syntax::ts_range_to_syntax(&name.range(), text.as_bytes()).into();
+            return Ok(EventSourceResult {
+                target_kind,
+                target_object,
+                target_event,
+                path: Some(pub_path.to_string_lossy().into_owned()),
+                line: Some(selection.start.line + 1),
+                selection: Some(selection),
+                signature: Some(signature),
+                from_package: false,
+                source_availability: Some(SourceAvailability::WorkspaceSource),
+                note: None,
+            });
         }
     }
 
@@ -1097,6 +1142,16 @@ pub fn event_source(
                     target_event,
                     path: Some(vpath.to_string_lossy().into_owned()),
                     line,
+                    selection: range.map(|r| super::Range {
+                        start: super::Position {
+                            line: r.line,
+                            character: r.col_start,
+                        },
+                        end: super::Position {
+                            line: r.line,
+                            character: r.col_end,
+                        },
+                    }),
                     signature,
                     from_package: true,
                     source_availability: Some(materialized.availability),
@@ -1110,6 +1165,7 @@ pub fn event_source(
                     target_event,
                     path: None,
                     line: None,
+                    selection: None,
                     signature: None,
                     from_package: true,
                     source_availability: None,
@@ -1123,12 +1179,25 @@ pub fn event_source(
         }
     }
 
-    Ok(EventSourceResult {
+    Ok(publisher_not_found(
+        target_kind,
+        target_object,
+        target_event,
+    ))
+}
+
+fn publisher_not_found(
+    target_kind: Option<ObjectKind>,
+    target_object: String,
+    target_event: String,
+) -> EventSourceResult {
+    EventSourceResult {
         target_kind,
         target_object: target_object.clone(),
         target_event,
         path: None,
         line: None,
+        selection: None,
         signature: None,
         from_package: false,
         source_availability: None,
@@ -1137,41 +1206,7 @@ pub fn event_source(
              check that symbols are downloaded",
             target_object
         )),
-    })
-}
-
-/// Find a procedure/trigger declaration by name in a parsed tree; returns
-/// (1-based line, trimmed declaration-line text).
-fn find_procedure_decl_line(
-    root: tree_sitter::Node,
-    source: &str,
-    name: &str,
-) -> Option<(u32, String)> {
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        let mut cursor = current.walk();
-        for child in current.children(&mut cursor) {
-            if child.kind() == "procedure_declaration" || child.kind() == "trigger_declaration" {
-                if let Some(name_node) = child.child_by_field_name("name") {
-                    if let Ok(text) = name_node.utf8_text(source.as_bytes()) {
-                        let clean = al_syntax::clean_identifier(text);
-                        if clean.is_identifier(name) {
-                            let row = name_node.start_position().row;
-                            let sig = source
-                                .lines()
-                                .nth(row)
-                                .map(|l| l.trim().to_string())
-                                .unwrap_or_default();
-                            return Some((row as u32 + 1, sig));
-                        }
-                    }
-                }
-            } else {
-                stack.push(child);
-            }
-        }
     }
-    None
 }
 
 #[cfg(test)]

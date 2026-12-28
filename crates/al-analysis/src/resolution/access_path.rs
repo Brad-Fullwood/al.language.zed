@@ -62,17 +62,106 @@ pub(crate) fn access_path_at_node(
 /// A comment can separate an access from its receiver or its member.
 /// The binding cache needs the same receiver that navigation uses.
 pub(crate) fn member_receiver<'a>(name: tree_sitter::Node, text: &'a str) -> Option<&'a str> {
-    if !al_syntax::binding::is_member_access(name) {
-        return None;
-    }
     let suffix = name.parent()?;
-    let postfix = suffix.parent()?;
-    if postfix.kind() != "postfix_expression" {
+    if suffix.kind() == "parenthesized_block" {
+        let source = al_syntax::binding::section_source(suffix.parent()?, text.as_bytes())?;
+        if source.member == name {
+            return source.receiver?.utf8_text(text.as_bytes()).ok();
+        }
         return None;
     }
-    let receiver = std::iter::successors(suffix.prev_named_sibling(), |n| n.prev_named_sibling())
-        .find(|n| n.kind() != "comment")?;
-    Some(text.get(postfix.start_byte()..receiver.end_byte())?.trim())
+    Receiver::before_member(name)?.text(text)
+}
+
+/// The part of a postfix expression to the left of a member operator.
+/// A completed call also contains the member itself and possibly later
+/// suffixes. Never use those to decide what the receiver returns.
+#[derive(Clone, Copy)]
+pub(crate) struct Receiver<'tree> {
+    pub postfix: tree_sitter::Node<'tree>,
+    pub end: usize,
+}
+
+impl<'tree> Receiver<'tree> {
+    pub(crate) fn before_member(name: tree_sitter::Node<'tree>) -> Option<Self> {
+        if !al_syntax::binding::is_member_access(name) {
+            return None;
+        }
+        Self::before_suffix(name.parent()?)
+    }
+
+    fn before_suffix(suffix: tree_sitter::Node<'tree>) -> Option<Self> {
+        let postfix = suffix.parent()?;
+        if postfix.kind() != "postfix_expression" {
+            return None;
+        }
+        let receiver =
+            std::iter::successors(suffix.prev_named_sibling(), |n| n.prev_named_sibling())
+                .find(|n| n.kind() != "comment")?;
+        // With consecutive unfinished statements, tree-sitter can attach
+        // the next line's receiver to the previous line's broken member
+        // (e.g. `Cust.Na\nCust."Na`). Let the line-local scanner recover it.
+        if receiver.kind() == "member_suffix"
+            && receiver.has_error()
+            && receiver.start_position().row != receiver.end_position().row
+        {
+            return None;
+        }
+        Some(Self {
+            postfix,
+            end: receiver.end_byte(),
+        })
+    }
+
+    pub(crate) fn text<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.get(self.postfix.start_byte()..self.end)
+    }
+
+    /// A dot without a member is often an ERROR sibling of a perfectly
+    /// parsed expression. Anchor the lookup to its last token instead
+    /// of interpreting any parentheses or dots inside strings as code.
+    pub(crate) fn before_dot(tree: &'tree Tree, text: &str, end: usize) -> Option<Self> {
+        let dot = end.checked_sub(1)?;
+        let root = tree.root_node();
+        let token = root.descendant_for_byte_range(dot, end)?;
+        let parent = token.parent()?;
+        if matches!(parent.kind(), "member_call_suffix" | "member_suffix") {
+            return Self::before_suffix(parent);
+        }
+        if token.start_byte() != dot || token.end_byte() != end || token.kind() != "." {
+            return None;
+        }
+        let mut before = text.get(..dot)?.trim_end();
+        loop {
+            let last = before.len();
+            let node = root.named_descendant_for_byte_range(last.checked_sub(1)?, last)?;
+            if node.kind() == "comment" {
+                before = before.get(..node.start_byte())?.trim_end();
+                continue;
+            }
+            let postfix = std::iter::successors(Some(node), |n| n.parent())
+                .take_while(|n| n.end_byte() == last)
+                .find(|n| n.kind() == "postfix_expression")?;
+            return Some(Self { postfix, end: last });
+        }
+    }
+}
+
+/// Use the resolver's line offsets instead of walking all preceding lines
+/// again for a dot near the end of a large object.
+pub(crate) fn completion_receiver<'a>(
+    tree: &'a Tree,
+    text: &str,
+    position: Position,
+    resolver: &al_syntax::TypeResolver<'_>,
+) -> Option<Receiver<'a>> {
+    let lines = resolver.line_index();
+    let row = position.line as usize;
+    let line = lines.line(row);
+    let byte = utf16_col_to_byte_offset(line, position.character as usize);
+    let prefix = al_syntax::context::before_partial_member_at(line, byte).trim_end();
+    prefix.strip_suffix('.')?;
+    Receiver::before_dot(tree, text, lines.line_start(row)? + prefix.len())
 }
 
 pub(crate) fn receiver_chain_before(
@@ -81,8 +170,7 @@ pub(crate) fn receiver_chain_before(
 ) -> Option<(String, AccessKind)> {
     let line = text.lines().nth(position.line as usize)?;
     let byte_off = utf16_col_to_byte_offset(line, position.character as usize);
-    let prefix = &line[..byte_off];
-    let trimmed = al_syntax::context::before_partial_member(prefix).trim_end();
+    let trimmed = al_syntax::context::before_partial_member_at(line, byte_off).trim_end();
 
     receiver_before_operator(trimmed)
 }
@@ -109,8 +197,7 @@ pub(crate) fn receiver_before_operator(prefix: &str) -> Option<(String, AccessKi
 /// access-path scanner so quoted fields and nested receivers work as usual.
 pub(crate) fn assignment_target(prefix: &str) -> Option<&str> {
     let (before, value) = prefix.rsplit_once(":=")?;
-    let value = value.trim_start();
-    if !value.chars().all(|c| c.is_alphanumeric() || c == '_') {
+    if !al_syntax::context::is_partial_value(value) {
         return None;
     }
     let line = before.trim_end().lines().next_back()?;

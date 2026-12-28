@@ -320,7 +320,9 @@ fn diff_object(old: &SymbolEntry, new: &SymbolEntry, changes: &mut Vec<BreakingC
             });
         }
     }
-    if access_level(&old.properties) != "internal" && access_level(&new.properties) == "internal" {
+    let was_public = access_level(&old.properties) != "internal";
+    let is_public = access_level(&new.properties) != "internal";
+    if was_public && !is_public {
         changes.push(BreakingChange {
             kind: BreakingChangeKind::AccessReduced,
             object: old.name.clone(),
@@ -331,52 +333,8 @@ fn diff_object(old: &SymbolEntry, new: &SymbolEntry, changes: &mut Vec<BreakingC
         });
     }
 
-    let current_public: Vec<&MethodSymbol> = new
-        .methods
-        .iter()
-        .filter(|method| !method.is_local)
-        .collect();
-    for old_method in old.methods.iter().filter(|method| !method.is_local) {
-        let same_name: Vec<_> = current_public
-            .iter()
-            .copied()
-            .filter(|method| method.name.is_identifier(&old_method.name))
-            .collect();
-        let exact = same_name
-            .iter()
-            .copied()
-            .find(|method| parameter_contract_matches(old_method, method));
-        if let Some(new_method) = exact {
-            check_matching_signature(old, old_method, new_method, changes);
-        } else if same_name.is_empty() {
-            changes.push(BreakingChange {
-                kind: BreakingChangeKind::ProcedureRemoved,
-                object: old.name.clone(),
-                object_kind: old.kind,
-                member: Some(old_method.name.clone()),
-                description: format!(
-                    "Public procedure '{}' was removed from '{}'",
-                    method_label(old_method),
-                    old.name
-                ),
-                is_breaking: true,
-            });
-        } else if same_name.len() == 1 {
-            check_incompatible_signature(old, old_method, same_name[0], changes);
-        } else {
-            changes.push(BreakingChange {
-                kind: BreakingChangeKind::SignatureChanged,
-                object: old.name.clone(),
-                object_kind: old.kind,
-                member: Some(old_method.name.clone()),
-                description: format!(
-                    "No current overload of '{}' preserves baseline signature {}",
-                    old_method.name,
-                    method_label(old_method)
-                ),
-                is_breaking: true,
-            });
-        }
+    if was_public && is_public {
+        diff_public_methods(old, new, changes);
     }
 
     let old_fields: BTreeMap<String, _> = old
@@ -616,6 +574,69 @@ fn control_names(controls: &[al_symbols::ControlSymbol]) -> BTreeMap<String, Str
     names
 }
 
+fn public_overloads(object: &SymbolEntry) -> BTreeMap<String, Vec<&MethodSymbol>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for method in object.methods.iter().filter(|method| !method.is_local) {
+        groups
+            .entry(method.name.identifier_key())
+            .or_default()
+            .push(method);
+    }
+    groups
+}
+
+fn diff_public_methods(old: &SymbolEntry, new: &SymbolEntry, changes: &mut Vec<BreakingChange>) {
+    let mut current = public_overloads(new);
+    for (name, baseline) in public_overloads(old) {
+        let mut remaining = current.remove(&name).unwrap_or_default();
+        // Reserve every preserved contract before pairing changes. A surviving
+        // sibling cannot also be the replacement for a removed overload.
+        let mut unmatched = Vec::new();
+        for old_method in baseline {
+            if let Some(index) = remaining
+                .iter()
+                .position(|method| parameter_contract_matches(old_method, method))
+            {
+                check_matching_signature(old, old_method, remaining.swap_remove(index), changes);
+            } else {
+                unmatched.push(old_method);
+            }
+        }
+
+        for &old_method in &unmatched {
+            if remaining.is_empty() {
+                changes.push(BreakingChange {
+                    kind: BreakingChangeKind::ProcedureRemoved,
+                    object: old.name.clone(),
+                    object_kind: old.kind,
+                    member: Some(old_method.name.clone()),
+                    description: format!(
+                        "Public procedure '{}' was removed from '{}'",
+                        method_label(old_method),
+                        old.name
+                    ),
+                    is_breaking: true,
+                });
+            } else if unmatched.len() == 1 && remaining.len() == 1 {
+                check_incompatible_signature(old, old_method, remaining[0], changes);
+            } else {
+                changes.push(BreakingChange {
+                    kind: BreakingChangeKind::SignatureChanged,
+                    object: old.name.clone(),
+                    object_kind: old.kind,
+                    member: Some(old_method.name.clone()),
+                    description: format!(
+                        "No current overload of '{}' preserves baseline signature {}",
+                        old_method.name,
+                        method_label(old_method)
+                    ),
+                    is_breaking: true,
+                });
+            }
+        }
+    }
+}
+
 fn check_incompatible_signature(
     object: &SymbolEntry,
     old: &MethodSymbol,
@@ -630,7 +651,7 @@ fn check_incompatible_signature(
             member: Some(old.name.clone()),
             description: format!(
                 "Procedure '{}' parameter count changed from {} to {}",
-                old.name,
+                method_label(old),
                 old.parameters.len(),
                 new.parameters.len()
             ),
@@ -652,7 +673,7 @@ fn check_incompatible_signature(
                     index + 1,
                     old_parameter.type_name,
                     new_parameter.type_name,
-                    old.name
+                    method_label(old)
                 ),
                 is_breaking: true,
             });
@@ -677,7 +698,7 @@ fn check_incompatible_signature(
                     } else {
                         "non-var"
                     },
-                    old.name
+                    method_label(old)
                 ),
                 is_breaking: true,
             });
@@ -695,7 +716,7 @@ fn check_matching_signature(
     // normalized — matching the parameter-type comparison below.
     let old_ret = old.return_type.as_deref();
     let new_ret = new.return_type.as_deref();
-    if old_ret.map(str::to_lowercase) != new_ret.map(str::to_lowercase) {
+    if old_ret.map(IdentifierText::identifier_key) != new_ret.map(IdentifierText::identifier_key) {
         changes.push(BreakingChange {
             kind: BreakingChangeKind::ReturnTypeChanged,
             object: object.name.clone(),
@@ -703,7 +724,7 @@ fn check_matching_signature(
             member: Some(old.name.clone()),
             description: format!(
                 "Return type of '{}' changed from '{}' to '{}'",
-                old.name,
+                method_label(old),
                 old_ret.unwrap_or("(none)"),
                 new_ret.unwrap_or("(none)")
             ),
@@ -727,7 +748,7 @@ fn check_matching_signature(
                 description: format!(
                     "Parameter {} in '{}' was renamed from '{}' to '{}'",
                     index + 1,
-                    old.name,
+                    method_label(old),
                     old_parameter.name,
                     new_parameter.name
                 ),
@@ -1524,6 +1545,134 @@ mod tests {
             .expect("an indirect permission bit is a valid mask");
     }
 
+    fn emitted_symbols(text: &str) -> Vec<SymbolEntry> {
+        let objects = al_emit::extract_objects(text, "src/Setup.al");
+        let meta = al_emit::SymbolRefMeta {
+            runtime_version: "14.0".into(),
+            app_id: "aaaaaaaa-1111-2222-3333-444444444444".into(),
+            name: "App".into(),
+            publisher: "P".into(),
+            version: "1.0.0.0".into(),
+        };
+        let document = al_emit::build_symbol_reference(&objects, &meta, &Default::default());
+        al_symbols::read_symbol_reference_bytes(&serde_json::to_vec(&document).unwrap(), "App")
+            .unwrap()
+    }
+
+    #[test]
+    fn emitted_overloads_reserve_the_unchanged_sibling_before_reporting_changes() {
+        let app = |methods: &str| {
+            emitted_symbols(&format!(
+                r#"
+                table 50100 "Batch API" {{
+                    fields {{ field(1; Id; Integer) {{ }} }}
+                    procedure "Run Batch"(Items: array[2] of Integer) begin end;
+                }}
+                codeunit 50101 "Batch API" {{ {methods} }}
+            "#
+            ))
+        };
+        let array = r#"procedure "Run Batch"(Items: array[2] of Integer) begin end;"#;
+        let sibling = r#"procedure "Run Batch"(Items: Text): Boolean begin exit(true); end;"#;
+        let baseline = app(&format!("{array} {sibling}"));
+        let owner = baseline
+            .iter()
+            .find(|e| e.kind == ObjectKind::Codeunit)
+            .unwrap();
+        assert_eq!(owner.methods.len(), 2);
+        assert!(owner
+            .methods
+            .iter()
+            .any(|m| m.parameters[0].type_name == "array[2] of Integer"));
+        assert!(baseline
+            .iter()
+            .any(|e| e.kind == ObjectKind::Table && e.methods.len() == 1));
+
+        let compare = |replacement: &str| {
+            let current = app(&format!(
+                "{} {replacement}",
+                sibling.replace("Run Batch", "RUN BATCH")
+            ));
+            analyze_breaking_changes_checked(&baseline, &current).unwrap()
+        };
+        assert!(compare(array).is_empty());
+        for (replacement, kind, detail) in [
+            (
+                format!("local {array}"),
+                BreakingChangeKind::ProcedureRemoved,
+                "was removed",
+            ),
+            (
+                array.replace("[2]", "[3]"),
+                BreakingChangeKind::SignatureChanged,
+                "array[3] of Integer",
+            ),
+            (
+                array.replace("(Items", "(var Items"),
+                BreakingChangeKind::SignatureChanged,
+                "modifier changed",
+            ),
+            (
+                array.replace(" begin end;", ": Boolean begin exit(true); end;"),
+                BreakingChangeKind::ReturnTypeChanged,
+                "Boolean",
+            ),
+        ] {
+            let changes = compare(&replacement);
+            assert_eq!(changes.len(), 1, "{changes:?}");
+            let change = &changes[0];
+            assert_eq!(change.kind, kind, "{changes:?}");
+            assert!(change.is_breaking);
+            assert_eq!(change.object_kind, ObjectKind::Codeunit);
+            assert_eq!(change.member.as_deref(), Some("Run Batch"));
+            assert!(
+                change
+                    .description
+                    .contains("Run Batch(array[2] of Integer)"),
+                "{changes:?}"
+            );
+            assert!(change.description.contains(detail), "{changes:?}");
+        }
+    }
+
+    #[test]
+    fn return_subtypes_use_al_identifier_equality() {
+        let api = |name: &str| {
+            make_codeunit(
+                "API",
+                vec![make_method(
+                    "ReadEntry",
+                    vec![],
+                    Some(format!(r#"Record "{name}""#)),
+                )],
+            )
+        };
+        // Unicode lowercase conflates Kelvin sign and K, but AL distinguishes them.
+        let changes = analyze_breaking_changes_checked(&[api("K")], &[api("K")]).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, BreakingChangeKind::ReturnTypeChanged);
+        assert!(analyze_breaking_changes_checked(&[api("ς")], &[api("σ")])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn internal_owner_method_changes_do_not_report_public_removals() {
+        let public = make_codeunit("API", vec![make_method("Run", vec![], None)]);
+        let mut internal = public.clone();
+        internal.properties.push(property("Access", "Internal"));
+        let mut current = internal.clone();
+        current.methods.clear();
+        assert!(
+            analyze_breaking_changes_checked(&[internal], std::slice::from_ref(&current))
+                .unwrap()
+                .is_empty()
+        );
+        let changes = analyze_breaking_changes_checked(&[public], &[current]).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, BreakingChangeKind::AccessReduced);
+    }
+
     /// A table and a page that share a name (the normal setup table and page
     /// pattern) must not collide in a permission set. Both sides are emitted
     /// through al-emit, so the permission ids come from the real resolver.
@@ -1542,21 +1691,8 @@ permissionset 50202 "Setup User"
 "#
             )
         };
-        let entries = |text: &str| {
-            let objects = al_emit::extract_objects(text, "src/Setup.al");
-            let meta = al_emit::SymbolRefMeta {
-                runtime_version: "14.0".into(),
-                app_id: "aaaaaaaa-1111-2222-3333-444444444444".into(),
-                name: "App".into(),
-                publisher: "P".into(),
-                version: "1.0.0.0".into(),
-            };
-            let document = al_emit::build_symbol_reference(&objects, &meta, &Default::default());
-            al_symbols::read_symbol_reference_bytes(&serde_json::to_vec(&document).unwrap(), "App")
-                .unwrap()
-        };
-        let baseline = entries(&source(""));
-        let current = entries(&source(""));
+        let baseline = emitted_symbols(&source(""));
+        let current = emitted_symbols(&source(""));
         let changes = analyze_breaking_changes_checked(&baseline, &current)
             .expect("same-name table and page permissions are distinct targets");
         assert!(changes.is_empty(), "{changes:?}");

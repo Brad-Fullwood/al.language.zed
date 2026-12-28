@@ -2,13 +2,18 @@
 
 use super::callable::{extract_event_symbol, extract_procedure_symbol, extract_trigger_symbol};
 use super::kinds::{object_kind_display, object_kind_to_symbol_kind};
+use super::reuse::PreviousCallables;
 use super::section::{extract_enum_value_symbol, extract_key_symbol, extract_section_symbol};
 use super::variables::{collect_var_symbols_recursive, extract_var_section_children};
 use crate::ts_range_to_syntax as ts_range_to_lsp;
 use crate::types::{SyntaxDocumentSymbol as DocumentSymbol, SyntaxSymbolKind as SymbolKind};
 use tree_sitter::Node;
 
-pub(super) fn extract_object_symbol(node: Node, source: &[u8]) -> Option<DocumentSymbol> {
+pub(super) fn extract_object_symbol(
+    node: Node,
+    source: &[u8],
+    previous: &PreviousCallables<'_>,
+) -> Option<DocumentSymbol> {
     let kind_node = node.child_by_field_name("kind")?;
     let kind_str = kind_node.kind();
     let sym_kind = object_kind_to_symbol_kind(kind_str);
@@ -50,7 +55,7 @@ pub(super) fn extract_object_symbol(node: Node, source: &[u8]) -> Option<Documen
 
     let mut children = Vec::new();
     if let Some(body) = node.child_by_field_name("body") {
-        extract_body_children(body, source, &mut children);
+        extract_body_children(body, source, &mut children, previous);
     }
 
     Some(DocumentSymbol {
@@ -87,9 +92,18 @@ pub(super) fn extract_namespace_symbol(node: Node, source: &[u8]) -> Option<Docu
     })
 }
 
-fn extract_body_children(body: Node, source: &[u8], symbols: &mut Vec<DocumentSymbol>) {
+fn extract_body_children(
+    body: Node,
+    source: &[u8],
+    symbols: &mut Vec<DocumentSymbol>,
+    previous: &PreviousCallables<'_>,
+) {
     let mut cursor = body.walk();
     for child in body.children(&mut cursor) {
+        if let Some(symbol) = previous.get(child, source) {
+            symbols.push(symbol);
+            continue;
+        }
         match child.kind() {
             "procedure_declaration" | "event_procedure_declaration" => {
                 if let Some(sym) = extract_procedure_symbol(child, source) {

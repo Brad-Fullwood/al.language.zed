@@ -1,5 +1,5 @@
 {
-  "schema_version": 11,
+  "schema_version": 14,
   "summary": {
     "files": [
       {
@@ -14,7 +14,7 @@
             "procedures": [
               {
                 "name": "Ship",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               }
             ],
@@ -26,7 +26,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ]
             },
@@ -36,7 +37,8 @@
               "object_vars": {},
               "object_var_kinds": {},
               "member_uses": {},
-              "bare_uses": []
+              "bare_uses": [],
+              "implicit_calls": []
             },
             "effects": [
               {
@@ -63,17 +65,14 @@
             "procedures": [
               {
                 "name": "Ship",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               },
               {
                 "name": "OnAfterShip",
-                "attributes": [
-                  [
-                    "IntegrationEvent",
-                    "[IntegrationEvent(false, false)]"
-                  ]
-                ],
+                "role": {
+                  "Publisher": "Integration"
+                },
                 "is_local": true
               }
             ],
@@ -85,7 +84,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "ship": [
@@ -110,7 +110,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ]
             },
@@ -120,7 +121,8 @@
               "object_vars": {},
               "object_var_kinds": {},
               "member_uses": {},
-              "bare_uses": []
+              "bare_uses": [],
+              "implicit_calls": []
             },
             "effects": [
               {
@@ -175,57 +177,56 @@
             "procedures": [
               {
                 "name": "OnRun",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               },
               {
                 "name": "Dispatch",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               },
               {
                 "name": "Helper",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": true
               },
               {
                 "name": "Helper",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": true
               },
               {
                 "name": "TryPost",
-                "attributes": [
-                  [
-                    "TryFunction",
-                    "[TryFunction]"
-                  ]
-                ],
+                "role": "Ordinary",
                 "is_local": false
               },
               {
                 "name": "HandleShip",
-                "attributes": [
-                  [
-                    "EventSubscriber",
-                    "[EventSubscriber(ObjectType::Codeunit, Codeunit::\"Fixture Truck\", 'OnAfterShip', '', false, false)]"
-                  ]
-                ],
+                "role": {
+                  "Subscriber": {
+                    "kind": "Codeunit",
+                    "id": null,
+                    "object": "Fixture Truck",
+                    "event": "OnAfterShip"
+                  }
+                },
                 "is_local": true
               },
               {
                 "name": "HandleEntryInsert",
-                "attributes": [
-                  [
-                    "EventSubscriber",
-                    "[EventSubscriber(ObjectType::Table, Database::\"Fixture Entry\", 'OnAfterInsertEvent', '', false, false)]"
-                  ]
-                ],
+                "role": {
+                  "Subscriber": {
+                    "kind": "Table",
+                    "id": null,
+                    "object": "Fixture Entry",
+                    "event": "OnAfterInsertEvent"
+                  }
+                },
                 "is_local": true
               },
               {
                 "name": "Tidy",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               }
             ],
@@ -271,7 +272,8 @@
                     "truck": "Codeunit"
                   },
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "handleentryinsert": [
@@ -289,7 +291,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "handleship": [
@@ -305,7 +308,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "helper": [
@@ -321,7 +325,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 },
                 {
                   "call_sites": [
@@ -339,7 +344,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "onrun": [
@@ -355,7 +361,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "tidy": [
@@ -413,7 +420,8 @@
                     "card": "Page"
                   },
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "trypost": [
@@ -441,7 +449,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ]
             },
@@ -451,7 +460,8 @@
               "object_vars": {},
               "object_var_kinds": {},
               "member_uses": {},
-              "bare_uses": []
+              "bare_uses": [],
+              "implicit_calls": []
             },
             "effects": [
               {
@@ -657,17 +667,17 @@
             "procedures": [
               {
                 "name": "OnInsert",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               },
               {
                 "name": "OnValidate",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               },
               {
                 "name": "OnValidate",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               }
             ],
@@ -679,7 +689,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "onvalidate": [
@@ -697,7 +708,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 },
                 {
                   "call_sites": [
@@ -711,7 +723,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ]
             },
@@ -721,7 +734,8 @@
               "object_vars": {},
               "object_var_kinds": {},
               "member_uses": {},
-              "bare_uses": []
+              "bare_uses": [],
+              "implicit_calls": []
             },
             "effects": [
               {
@@ -783,17 +797,17 @@
             "procedures": [
               {
                 "name": "OnOpenPage",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               },
               {
                 "name": "ShownName",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": true
               },
               {
                 "name": "Title",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": true
               }
             ],
@@ -852,7 +866,8 @@
                         ]
                       ]
                     }
-                  ]
+                  ],
+                  "implicit_calls": []
                 }
               ],
               "shownname": [
@@ -862,7 +877,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ],
               "title": [
@@ -872,7 +888,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ]
             },
@@ -900,7 +917,8 @@
                     ]
                   ]
                 }
-              ]
+              ],
+              "implicit_calls": []
             },
             "effects": [
               {
@@ -951,7 +969,7 @@
             "procedures": [
               {
                 "name": "OnAfterGetRecord",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               }
             ],
@@ -994,7 +1012,8 @@
                       "number"
                     ]
                   },
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ]
             },
@@ -1004,7 +1023,8 @@
               "object_vars": {},
               "object_var_kinds": {},
               "member_uses": {},
-              "bare_uses": []
+              "bare_uses": [],
+              "implicit_calls": []
             },
             "effects": [
               {
@@ -1067,7 +1087,8 @@
               "object_vars": {},
               "object_var_kinds": {},
               "member_uses": {},
-              "bare_uses": []
+              "bare_uses": [],
+              "implicit_calls": []
             },
             "effects": [],
             "table_references": [
@@ -1097,7 +1118,7 @@
             "procedures": [
               {
                 "name": "Run",
-                "attributes": [],
+                "role": "Ordinary",
                 "is_local": false
               }
             ],
@@ -1115,7 +1136,8 @@
                   "object_vars": {},
                   "object_var_kinds": {},
                   "member_uses": {},
-                  "bare_uses": []
+                  "bare_uses": [],
+                  "implicit_calls": []
                 }
               ]
             },
@@ -1125,7 +1147,8 @@
               "object_vars": {},
               "object_var_kinds": {},
               "member_uses": {},
-              "bare_uses": []
+              "bare_uses": [],
+              "implicit_calls": []
             },
             "effects": [
               {

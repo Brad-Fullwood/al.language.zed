@@ -2,6 +2,95 @@
 
 use super::*;
 
+/// Deliver the reply after the command future was dropped, just as a
+/// cancellation arriving between a lens click and the editor's reply does.
+#[tokio::test]
+async fn cancelled_commands_still_receive_editor_replies_without_acting_on_them() {
+    use futures::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tower_lsp::jsonrpc::{Request, Response};
+    use tower_service::Service;
+
+    async fn cancel_after_send(
+        socket: &mut tower_lsp::ClientSocket,
+        command: impl std::future::Future<Output = ()>,
+        method: &str,
+    ) -> Request {
+        let request = tokio::select! {
+            () = command => panic!("command finished before {method}"),
+            next = socket.next() => next.unwrap(),
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("missing {method}"),
+        };
+        assert_eq!(request.method(), method);
+        request
+    }
+
+    let (mut service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    let init = Request::build("initialize")
+        .params(json!({"capabilities": {}}))
+        .id(1)
+        .finish();
+    assert!(service.call(init).await.unwrap().unwrap().is_ok());
+    let server = service.inner();
+    let sites = ["First", "Second"].map(|name| Location {
+        uri: Url::parse(&format!("file:///project/{name}.al")).unwrap(),
+        range: Range::default(),
+    });
+    let prompt = cancel_after_send(
+        &mut socket,
+        go_to(server, "subscriber", &sites),
+        "window/showMessageRequest",
+    )
+    .await;
+    let choice = prompt.params().unwrap()["actions"][1].clone();
+    assert!(choice["title"].as_str().unwrap().contains("Second.al"));
+    socket
+        .send(Response::from_ok(prompt.id().unwrap().clone(), choice))
+        .await
+        .unwrap();
+
+    // The late choice must not open Second.al. The next navigation is a
+    // fresh click on a single result.
+    let open = cancel_after_send(
+        &mut socket,
+        go_to(server, "subscriber", &sites[..1]),
+        "window/showDocument",
+    )
+    .await;
+    assert_eq!(open.params().unwrap()["uri"], sites[0].uri.as_str());
+    socket
+        .send(Response::from_ok(
+            open.id().unwrap().clone(),
+            json!({"success":true}),
+        ))
+        .await
+        .unwrap();
+    let edit = cancel_after_send(
+        &mut socket,
+        apply_edits(
+            server,
+            sites[0].uri.clone(),
+            vec![TextEdit::new(Range::default(), "begin".into())],
+            Some(4),
+            "Format",
+        ),
+        "workspace/applyEdit",
+    )
+    .await;
+    socket
+        .send(Response::from_ok(
+            edit.id().unwrap().clone(),
+            json!({"applied":false}),
+        ))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        futures::poll!(socket.next()).is_pending(),
+        "cancelled command sent another message"
+    );
+}
+
 /// A language server with a project of one file in `root`. The project has no
 /// launch configuration.
 async fn lens_service(

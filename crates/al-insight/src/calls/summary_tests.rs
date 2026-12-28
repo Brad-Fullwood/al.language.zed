@@ -196,6 +196,29 @@ fn build_from_summaries(
 }
 
 #[test]
+fn subscriber_in_a_dependency_summary_keeps_the_resolved_event() {
+    let sources = vec![
+        ("/deps/fixture/Hub.al".into(), r#"codeunit 50113 "Produce Service" {
+    [IntegrationEvent(false, false)]
+    local procedure "On Picked"() begin end;
+}"#.to_owned()),
+        ("/deps/fixture/Handler.al".into(), r#"codeunit 50114 Listeners {
+    [EventSubscriber(ObjectType::Codeunit, Codeunit:: /* before, after */ "Produce Service", 'On Picked', '', false, false)]
+    local procedure AfterPicking() begin end;
+}"#.to_owned()),
+    ];
+    let symbols = fixture_symbols(&sources);
+    let bytes = serde_json::to_vec(&summarize(&sources)).unwrap();
+    let decoded: Vec<_> = serde_json::from_slice(&bytes).unwrap();
+    let summaries = build_from_summaries(&decoded, &symbols);
+    let rows = crate::discovery::subscribers_of(&summaries.insight, "On Picked");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].resolved, "{rows:?}");
+    assert_eq!(rows[0].target_object, "Produce Service");
+    assert_eq!(rows[0].method_name, "AfterPicking");
+}
+
+#[test]
 fn summary_graph_equals_tree_graph_node_for_node_and_edge_for_edge() {
     let sources = fixture_sources();
     let symbols = fixture_symbols(&sources);

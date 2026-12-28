@@ -6,6 +6,7 @@ use al_syntax::{
 };
 use url::Url;
 
+use super::events::{resolve_publisher_object, PublisherObject};
 use super::{Position, Range, TextEdit, WorkspaceEdit};
 use al_workspace::{Workspace, WorkspaceStateError};
 
@@ -39,6 +40,10 @@ pub fn prepare_rename_checked(
     let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
         return Ok(None);
     };
+    let Some(cursor) = handler_cursor(node, &text, position) else {
+        return Ok(None);
+    };
+    let node = cursor.node;
     let Some(clean_name) = super::node_clean_name(node, text.as_bytes()) else {
         return Ok(None);
     };
@@ -54,7 +59,7 @@ pub fn prepare_rename_checked(
     }
     let targets = interface_family::interface_family(workspace, &decl)?;
     overloads::check(workspace, &targets, &clean_name)?;
-    Ok(Some((range, clean_name)))
+    Ok(Some((cursor.entry.unwrap_or(range), clean_name)))
 }
 
 /// Whether `uri` is a package object's source under the virtual file cache.
@@ -173,9 +178,15 @@ fn rename_edits(
         return Ok(None);
     };
 
+    let tree = binding::recover_scopes(workspace, uri, &text, tree);
     let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
         return Ok(None);
     };
+    let Some(cursor) = handler_cursor(node, &text, position) else {
+        return Ok(None);
+    };
+    let node = cursor.node;
+    let position = cursor.position;
     // The rename request can arrive without prepareRename. Preserve event
     // subscriber literals, but never turn a type keyword into a local use.
     if !al_syntax::binding::is_identifier_occurrence(node) && node.kind() != "string" {
@@ -204,28 +215,24 @@ fn rename_edits(
     if let Some(proc) =
         al_syntax::find_procedure_at(&tree, &text, position.into()).filter(|_| !member_access)
     {
-        let is_local_binding = proc
-            .parameters
-            .iter()
-            .any(|p| p.name.is_identifier(clean_name))
-            || {
-                let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &text);
-                resolver
-                    .resolve_type(clean_name, position.into())
-                    .map(|d| {
-                        matches!(
-                            d.scope,
-                            al_syntax::type_resolver::VariableScope::Local
-                                | al_syntax::type_resolver::VariableScope::Parameter
-                                | al_syntax::type_resolver::VariableScope::ReturnValue
-                        )
-                    })
-                    .unwrap_or(false)
-            };
+        // A same-named procedure call can occur beside a local variable.
+        // Narrow the edit only when the cursor actually bound to that local.
+        let resolver = al_syntax::TypeResolver::new(&tree, &text);
+        let is_local_binding = resolver
+            .resolve_type(clean_name, position.into())
+            .is_some_and(|decl| {
+                let start = al_syntax::ts_range_to_syntax(&decl.range, source_bytes).start;
+                matches!(
+                    decl.scope,
+                    al_syntax::type_resolver::VariableScope::Local
+                        | al_syntax::type_resolver::VariableScope::Parameter
+                        | al_syntax::type_resolver::VariableScope::ReturnValue
+                ) && cursor_decl.0 == uri.as_str()
+                    && (cursor_decl.1, cursor_decl.2) == (start.line, start.character)
+            });
         if is_local_binding {
             // `Tier` renamed to `Cust` beside `var Cust: Record Customer`
             // produced a procedure declaring `Cust` twice.
-            let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &text);
             if !new_name.clean.is_identifier(clean_name) {
                 if let Some(existing) =
                     resolver
@@ -435,7 +442,7 @@ mod new_name;
 mod overloads;
 #[cfg(test)]
 mod test_support;
-pub(crate) use handler_list::handler_list_uses;
+pub(crate) use handler_list::{handler_cursor, handler_list_uses};
 pub(crate) use new_name::needs_quoting;
 use new_name::RenameName;
 
@@ -454,7 +461,7 @@ pub(crate) struct SubscriberTarget {
     /// The object declaring the renamed symbol: its AL keyword (`codeunit`,
     /// `table`, …), its name and its id (`50101` in `codeunit 50101 Pub`).
     object_keyword: String,
-    object_name: String,
+    object_name: Option<String>,
     object_id: Option<i64>,
     /// The name being renamed, as the subscriber spells it.
     current_name: String,
@@ -486,7 +493,7 @@ fn subscriber_target_at(
                 return Some(SubscriberTarget {
                     argument: SubscriberArgumentKind::Event,
                     object_keyword,
-                    object_name,
+                    object_name: Some(object_name),
                     object_id,
                     current_name: clean_name.to_string(),
                 });
@@ -505,7 +512,7 @@ fn subscriber_target_at(
                 return Some(SubscriberTarget {
                     argument: SubscriberArgumentKind::Element,
                     object_keyword,
-                    object_name,
+                    object_name: Some(object_name),
                     object_id,
                     current_name: clean_name.to_string(),
                 });
@@ -521,7 +528,7 @@ fn subscriber_target_at(
                 return Some(SubscriberTarget {
                     argument: SubscriberArgumentKind::Object,
                     object_keyword: keyword,
-                    object_name: clean_name.to_string(),
+                    object_name: Some(clean_name.to_string()),
                     object_id: declared_object_id(ancestor, source),
                     current_name: clean_name.to_string(),
                 });
@@ -542,26 +549,10 @@ fn covers_name_field(declaration: tree_sitter::Node<'_>, node: tree_sitter::Node
     covers
 }
 
-/// Whether the procedure carries `[IntegrationEvent]` or `[BusinessEvent]`.
-///
-/// Without this guard an ordinary rename would rewrite any subscriber string
-/// that happened to match the name.
+/// Only a published event can have its name embedded in subscriber arguments.
 fn publishes_an_event(declaration: tree_sitter::Node<'_>, source: &[u8]) -> bool {
-    let mut cursor = declaration.walk();
-    let publishes = declaration.children(&mut cursor).any(|child| {
-        child.kind() == "attribute"
-            && child
-                .child_by_field_name("name")
-                .or_else(|| child.child(0))
-                .and_then(|n| n.utf8_text(source).ok())
-                .map(|name| {
-                    let name = name.trim();
-                    name.eq_ignore_ascii_case("IntegrationEvent")
-                        || name.eq_ignore_ascii_case("BusinessEvent")
-                })
-                .unwrap_or(false)
-    });
-    publishes
+    al_insight::calls::procedure_attribute_nodes(declaration, source)
+        .any(|(name, _)| al_symbols::EventType::from_attribute(name).is_some())
 }
 
 /// The AL keyword, name and id of the object declaration enclosing `node`.
@@ -665,11 +656,13 @@ pub(crate) fn subscriber_matches_publisher(
     let Some(object) = attribute.object.as_ref() else {
         return false;
     };
-    // The id guard keeps two objects without an id (`None == None`) from matching.
-    let id_matches = target
-        .object_id
-        .is_some_and(|id| object.name.parse::<i64>().ok() == Some(id));
-    object.name.is_identifier(&target.object_name) || id_matches
+    match object.numeric_id {
+        Some(id) => target.object_id == Some(id),
+        None => target
+            .object_name
+            .as_deref()
+            .is_some_and(|name| object.name.is_identifier(name)),
+    }
 }
 
 /// The publisher of the event declared at `decl`, a `decl_loc` key, as the
@@ -708,15 +701,17 @@ pub(crate) fn event_publisher(
                     && event.range.start_byte <= node.end_byte()
             })
         })?;
-    let object = attribute.object?;
+    let selector = PublisherObject::from(attribute.object?);
     let object_keyword = attribute.object_type.to_ascii_lowercase();
-    // The literal names the publisher by id or by name. Other subscribers can
-    // use the other form, so both are filled from the object when it is known.
+    // Only a resolved object can link a numeric ID to a subscriber by name.
     let (object_name, object_id) =
-        resolve_publisher_object(workspace, &object_keyword, &object.name).unwrap_or_else(|| {
-            let id = object.name.parse::<i64>().ok();
-            (object.name, id)
-        });
+        match resolve_publisher_object(workspace, &object_keyword, &selector) {
+            Some((name, id)) => (Some(name), id),
+            None => match selector {
+                PublisherObject::Name(name) => (Some(name), None),
+                PublisherObject::Id(id) => (None, Some(id)),
+            },
+        };
     Some(SubscriberTarget {
         argument: SubscriberArgumentKind::Event,
         object_keyword,
@@ -724,53 +719,6 @@ pub(crate) fn event_publisher(
         object_name,
         current_name: clean_name.to_string(),
     })
-}
-
-/// The name and id of the object of kind `keyword` that `argument` (an id
-/// such as `80` or a name such as `Sales-Post`) names: a workspace object
-/// first, then a package object. `None` when neither holds one.
-fn resolve_publisher_object(
-    workspace: &Workspace,
-    keyword: &str,
-    argument: &str,
-) -> Option<(String, Option<i64>)> {
-    let id = argument.parse::<i64>().ok();
-    let in_workspace = match id {
-        Some(id) => workspace.file_index.object_infos.iter().find_map(|infos| {
-            infos
-                .value()
-                .iter()
-                .find(|info| info.id == Some(id) && info.kind.eq_ignore_ascii_case(keyword))
-                .cloned()
-        }),
-        None => workspace
-            .file_index
-            .object_paths(argument)
-            .iter()
-            .find_map(|path| {
-                workspace
-                    .file_index
-                    .object_info_named(path, argument, Some(keyword))
-            }),
-    };
-    if let Some(info) = in_workspace {
-        return Some((info.name, info.id));
-    }
-    let kind = keyword.parse::<al_symbols::model::ObjectKind>().ok()?;
-    let entry = match id {
-        Some(id) => i32::try_from(id)
-            .ok()
-            .and_then(|id| workspace.symbols.get_by_id(kind, id).into_iter().next()),
-        None => workspace
-            .symbols
-            .get_by_name(argument)
-            .into_iter()
-            .find(|entry| entry.kind == kind),
-    }?;
-    Some((
-        entry.name.clone(),
-        (entry.id > 0).then_some(i64::from(entry.id)),
-    ))
 }
 
 /// The edits that rewrite the procedures at `targets` in the handler lists of
@@ -783,7 +731,25 @@ fn handler_list_edits(
     old_name: &str,
     new_name: &RenameName,
 ) -> Result<Vec<TextEdit>, RenameError> {
-    let uses = handler_list_uses(uri, text, tree, targets, old_name);
+    let uses = handler_list_uses(uri, text, tree, targets, old_name, Some(&new_name.clean));
+    if let Some(scope) = uses.collision_scope {
+        return Err(RenameError::Collision {
+            old_name: old_name.to_string(),
+            new_name: new_name.clean.clone(),
+            what: "handler name",
+            scope,
+        });
+    }
+    if let Some(line) = uses.ambiguous_line {
+        return Err(RenameError::UnresolvedCall {
+            procedure: old_name.to_string(),
+            path: uri
+                .to_file_path()
+                .map_or_else(|_| uri.to_string(), |p| p.display().to_string()),
+            line,
+        });
+    }
+    let uses = uses.ranges;
     if !uses.is_empty() && new_name.clean.contains(',') {
         return Err(RenameError::HandlerListComma {
             old_name: old_name.to_string(),
@@ -828,8 +794,7 @@ fn subscriber_edits(
         let Some(argument) = argument else { continue };
         // A numeric publisher names the object by id. A rename of the object
         // keeps that integer.
-        if target.argument == SubscriberArgumentKind::Object && argument.name.parse::<i64>().is_ok()
-        {
+        if target.argument == SubscriberArgumentKind::Object && argument.numeric_id.is_some() {
             continue;
         }
         if !argument.name.is_identifier(&target.current_name) {
@@ -1314,6 +1279,44 @@ mod tests {
         let uri = test_uri();
         open_and_index(&ws, &uri, USES_PACKAGE_OBJECTS);
         let at = Position { line, character };
+        assert!(prepare_rename(&ws, &uri, at).is_none());
+        assert!(rename(&ws, &uri, at, "Renamed").is_none());
+    }
+
+    #[test]
+    fn dataset_sources_in_a_package_are_navigable_but_read_only() {
+        let ws = Workspace::new();
+        add_package_objects(&ws);
+        let uri = test_uri();
+        let src = r#"report 50107 Summary
+{
+    dataset
+    {
+        dataitem(C; Customer)
+        {
+            column(CustomerName; Name) { }
+        }
+    }
+}"#;
+        open_and_index(&ws, &uri, src);
+        let at = Position {
+            line: 6,
+            character: src.lines().nth(6).unwrap().rfind("Name").unwrap() as u32,
+        };
+        let found = crate::queries::definition::definition(&ws, &uri, at)
+            .unwrap()
+            .expect("package field");
+        assert_eq!(found.len(), 1);
+        assert_ne!(found[0].uri, uri);
+        let outline = std::fs::read_to_string(found[0].uri.to_file_path().unwrap()).unwrap();
+        let declaration = outline
+            .lines()
+            .nth(found[0].range.start.line as usize)
+            .unwrap();
+        assert!(
+            declaration.contains("Name") && declaration.contains("Text"),
+            "{declaration}"
+        );
         assert!(prepare_rename(&ws, &uri, at).is_none());
         assert!(rename(&ws, &uri, at, "Renamed").is_none());
     }
@@ -2264,6 +2267,79 @@ page 50100 Worker
         );
     }
 
+    #[test]
+    fn rename_qualified_numeric_name_preserves_namespace_and_bare_id() {
+        let ws = Workspace::new();
+        let publisher_uri = Url::parse("file:///test/src/Pub.al").unwrap();
+        let subscriber_uri = Url::parse("file:///test/src/Sub.al").unwrap();
+        let by_id = Url::parse("file:///test/src/Id.al").unwrap();
+        let publisher = format!(
+            "namespace Fruit.Events;\n{}",
+            PUBLISHER.replace("50100 \"Sales Post\"", "50102 \"50100\"")
+        );
+        let named = SUBSCRIBER.replace(
+            r#"Codeunit::"Sales Post""#,
+            r#"Codeunit::Fruit.Events."50100""#,
+        );
+        let files = [
+            (publisher_uri.clone(), publisher.as_str()),
+            (subscriber_uri.clone(), named.as_str()),
+            (by_id.clone(), NUMERIC_SUBSCRIBER),
+        ];
+        for (uri, text) in &files {
+            open_and_index(&ws, uri, text);
+        }
+        for (pos, old, new) in [
+            (
+                Position {
+                    line: 1,
+                    character: 18,
+                },
+                "50100",
+                "Orchard",
+            ),
+            (
+                Position {
+                    line: 4,
+                    character: 24,
+                },
+                "OnAfterPostSalesDoc",
+                "OnPacked",
+            ),
+        ] {
+            let renamed = client_rename(&ws, &files, &publisher_uri, pos, |placeholder| {
+                assert_eq!(placeholder, old);
+                new.to_owned()
+            });
+            assert_eq!(text_for(&renamed, &subscriber_uri), named.replace(old, new));
+            assert!(renamed.iter().all(|(uri, _)| uri != &by_id));
+        }
+    }
+
+    #[test]
+    fn rename_event_at_id_does_not_touch_a_quoted_numeric_name() {
+        let ws = Workspace::new();
+        let publisher_uri = Url::parse("file:///test/src/Pub.al").unwrap();
+        let subscriber_uri = Url::parse("file:///test/src/Sub.al").unwrap();
+        let named = SUBSCRIBER.replace(r#"Codeunit::"Sales Post""#, r#"Codeunit::"50100""#);
+        open_and_index(&ws, &publisher_uri, PUBLISHER);
+        open_and_index(&ws, &subscriber_uri, &named);
+        let edit = rename(
+            &ws,
+            &publisher_uri,
+            Position {
+                line: 3,
+                character: 24,
+            },
+            "OnPacked",
+        )
+        .unwrap();
+        assert!(
+            edit.changes.iter().all(|(uri, _)| uri != &subscriber_uri),
+            "{edit:?}"
+        );
+    }
+
     /// A subscriber that names the publisher by id is still a subscriber of its
     /// events, so renaming an event rewrites its event-name string.
     #[test]
@@ -2309,7 +2385,8 @@ page 50100 Worker
     #[test]
     fn an_unknown_publisher_object_keeps_the_literal() {
         let ws = Workspace::new();
-        let target = super::resolve_publisher_object(&ws, "codeunit", "50999");
+        let target =
+            super::resolve_publisher_object(&ws, "codeunit", &super::PublisherObject::Id(50999));
         assert!(target.is_none());
     }
 

@@ -132,3 +132,161 @@ fn references_of_a_handler_include_the_lists() {
     found.sort();
     assert_eq!(found, ["MyMessage", "MyMessage", "mymessage"]);
 }
+
+#[test]
+fn a_list_entry_starts_the_same_rename_and_references_as_its_local_handler() {
+    let source = DEMO
+        .replace("OK,mymessage,My", "OK, mymessage , My")
+        .replace("procedure MyMessage", "local procedure MyMessage");
+    let both = format!("{source}{OTHER}");
+    let project = Project::new(&[&both, OTHER]);
+    let entry = "message , My";
+    assert_eq!(
+        project.references(entry),
+        project.references("MyMessage(Msg")
+    );
+    let texts = renamed(&[&both, OTHER], entry, "HandleTest");
+    let expected = source
+        .replace("('MyMessage')]", "('HandleTest')]")
+        .replace(" mymessage ,", " HandleTest ,")
+        .replace("procedure MyMessage(", "procedure HandleTest(");
+    assert_eq!(texts, [format!("{expected}{OTHER}"), OTHER.to_string()]);
+    assert!(matches!(
+        project.rename(entry, "A,B"),
+        Err(RenameError::HandlerListComma { .. })
+    ));
+}
+
+#[test]
+fn list_separators_unresolved_names_and_message_text_cannot_start_a_rename() {
+    let source = DEMO.replace("OK,mymessage", "OK, Missing , mymessage");
+    let project = Project::new(&[&source, OTHER]);
+    for needle in [
+        ", Missing",
+        " Missing",
+        "Missing",
+        " , mymessage",
+        "MyMessage');",
+    ] {
+        assert!(project.references(needle).is_empty(), "{needle}");
+        assert!(
+            project.rename(needle, "Changed").unwrap().is_none(),
+            "{needle}"
+        );
+    }
+}
+
+#[test]
+fn two_handler_overloads_cannot_claim_the_same_list_entry() {
+    let source = DEMO.replace("\"My Confirm\"(", "MyMessage(");
+    let project = Project::new(&[&source, OTHER]);
+    let entry = "mymessage,";
+    assert!(project.references(entry).is_empty());
+    assert!(project.rename(entry, "Changed").unwrap().is_none());
+    for declaration in ["MyMessage(Msg", "MyMessage(Question"] {
+        assert_eq!(project.references(declaration), ["MyMessage"]);
+        assert!(matches!(
+            project.rename(declaration, "Changed"),
+            Err(RenameError::UnresolvedCall { .. })
+        ));
+    }
+}
+
+#[test]
+fn prepare_selects_only_the_escaped_entry_in_utf16() {
+    use crate::queries::{rename::prepare_rename_checked, Position, Range};
+    use al_workspace::Workspace;
+    use url::Url;
+
+    let source = DEMO.replace("('It''s OK,", "('😀, It''s OK ,");
+    let workspace = Workspace::new();
+    let uri = Url::parse("file:///test/Handlers.al").unwrap();
+    workspace
+        .documents
+        .open(uri.clone(), source.clone())
+        .unwrap();
+    workspace
+        .file_index
+        .add_file(uri.to_file_path().unwrap(), source.clone());
+    let before = &source[..source.find("It''s OK").unwrap()];
+    let line = before.matches('\n').count() as u32;
+    let column = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+    let at = |offset: u32| Position {
+        line,
+        character: column + offset,
+    };
+    let range = Range {
+        start: at(0),
+        end: at(8),
+    };
+    assert_eq!(
+        prepare_rename_checked(&workspace, &uri, at(3)).unwrap(),
+        Some((range, "It's OK".to_string()))
+    );
+    assert_eq!(
+        prepare_rename_checked(&workspace, &uri, range.end).unwrap(),
+        None
+    );
+    let texts = renamed(&[&source], "It''s OK", "Fine");
+    assert_eq!(
+        texts[0],
+        source
+            .replace("It''s OK", "Fine")
+            .replace("\"It's OK\"", "\"Fine\"")
+    );
+}
+
+#[test]
+fn a_handler_cannot_take_another_handlers_name_even_with_different_parameters() {
+    for source in [DEMO.to_owned(), DEMO.replace(",My Confirm", "")] {
+        let project = Project::new(&[&source, OTHER]);
+        for start in ["mymessage", "MyMessage(Msg"] {
+            assert!(
+                matches!(
+                    project.rename(start, "MY Confirm"),
+                    Err(RenameError::Collision { .. })
+                ),
+                "{start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rename_cannot_capture_an_unresolved_list_entry_in_its_codeunit() {
+    let source = DEMO.replace(",My Confirm", ",Missing");
+    let project = Project::new(&[&source]);
+    assert!(matches!(
+        project.rename("mymessage", "Missing"),
+        Err(RenameError::Collision { .. })
+    ));
+    let both = format!("{OTHER}{source}");
+    let texts = renamed(&[&both], "MyMessage(Msg", "Missing");
+    assert_eq!(
+        texts[0],
+        format!("{}{source}", OTHER.replace("MyMessage", "Missing"))
+    );
+}
+
+#[test]
+fn case_only_handler_rename_preserves_other_entries_and_scopes() {
+    let texts = renamed(&[DEMO, OTHER], "mymessage,", "MYMESSAGE");
+    let expected = DEMO
+        .replace("('MyMessage')]", "('MYMESSAGE')]")
+        .replace(",mymessage,", ",MYMESSAGE,")
+        .replace("procedure MyMessage(", "procedure MYMESSAGE(");
+    assert_eq!(texts, [expected, OTHER.to_string()]);
+}
+
+#[test]
+fn a_test_or_plain_procedure_is_not_a_handler() {
+    for source in [DEMO.to_owned(), DEMO.replacen("[Test]", "", 1)] {
+        let source = source.replace("mymessage", "First");
+        let project = Project::new(&[&source]);
+        assert!(project.references("First,").is_empty());
+        assert!(project.rename("First,", "Changed").unwrap().is_none());
+        assert_eq!(project.references("First()"), ["First"]);
+        let texts = renamed(&[&source], "First()", "Changed");
+        assert_eq!(texts[0], source.replace("First()", "Changed()"));
+    }
+}

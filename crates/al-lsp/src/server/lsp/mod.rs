@@ -9,6 +9,8 @@ use tower_lsp::lsp_types::request::{GotoImplementationParams, GotoImplementation
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
+mod restores;
+
 use super::commands;
 use super::completions;
 use super::definition;
@@ -30,7 +32,7 @@ fn content_modified_error() -> tower_lsp::jsonrpc::Error {
     tower_lsp::jsonrpc::Error {
         // LSP ContentModified: the client may retry against its current text.
         code: tower_lsp::jsonrpc::ErrorCode::ServerError(-32801),
-        message: "workspace changed while diagnostics were being computed".into(),
+        message: "workspace changed while the request was being processed".into(),
         data: None,
     }
 }
@@ -39,9 +41,11 @@ fn content_modified_error() -> tower_lsp::jsonrpc::Error {
 /// prevents bridge calls (up to 5s) from blocking hover/completion.
 const DIAGNOSTICS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Quiet time before the whole-project compiler and analyzer pass runs after a
-/// save, a file change on disk or a settings change. Several saves in a row
-/// (save all, a formatter) cost one pass.
+/// Group notifications from Save All, formatting, and disk watchers. A save
+/// has already signalled the end of typing, so it need not wait a full second.
+const PROJECT_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Changes to settings or to the open file set can arrive over a longer burst.
 const PROJECT_SEMANTIC_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Debounce delay for the whole-workspace republish used by
@@ -56,6 +60,13 @@ const WORKSPACE_DIAGNOSTICS_DEBOUNCE: std::time::Duration = std::time::Duration:
 /// How many times a read request recomputes its answer after the workspace
 /// generation moved under it. See [`AlServer::offload_after_ready`].
 const MAX_OFFLOAD_ATTEMPTS: u32 = 3;
+
+/// Local highlights and outlines read the active tab and need not wait
+/// for the disk of a different tab that just closed.
+enum ReadScope {
+    Document,
+    Workspace,
+}
 
 /// The files the server asks the client to watch: the `.al` sources, and the
 /// project files [`al_workspace::refresh_manifest_files`] reads.
@@ -203,16 +214,27 @@ impl AlLsp {
         self.queue_diagnostics(uri, None).await;
     }
 
-    /// Opens use their exact snapshot immediately. Edits read the settled
-    /// snapshot after the debounce. Both share the same per-file cancellation
-    /// slot, including on close, save and session shutdown.
-    async fn queue_diagnostics(&self, uri: Url, opened: Option<(Arc<String>, i32)>) {
+    /// Opens and saves use their exact snapshot immediately. Edits read the
+    /// settled snapshot after the debounce. All share the same cancellation
+    /// slot, including on close and session shutdown.
+    async fn queue_diagnostics(
+        &self,
+        uri: Url,
+        immediate: Option<(Arc<String>, i32, diagnostics::FileTrigger)>,
+    ) {
         if crate::server::diagnostics::is_cache_path(&uri) {
             tracing::debug!(uri = %uri, "schedule_diagnostics: skipping cache file");
             return;
         }
 
         let mut guard = self.diag_tasks.lock().await;
+        // A save can yield while queuing the project pass. A new edit or
+        // reopen keeps its task even if the old save arrives here last.
+        if let Some((text, version, _)) = &immediate {
+            if !diagnostics::snapshot_is_current(&self.workspace, &uri, text, *version) {
+                return;
+            }
+        }
         guard.retain(|_, handle| !handle.is_finished());
         if let Some(old) = guard.remove(&uri) {
             old.abort();
@@ -221,53 +243,139 @@ impl AlLsp {
         let server = Arc::clone(&self.0);
         let uri_key = uri.clone();
         let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
-            let opening = opened.is_some();
-            let (text, version) = match opened {
+            let (text, version, trigger) = match immediate {
                 Some(snapshot) => snapshot,
                 None => {
                     tokio::time::sleep(DIAGNOSTICS_DEBOUNCE).await;
-                    let Some(snapshot) =
+                    let Some((text, version)) =
                         server.workspace.documents.get_text_and_client_version(&uri)
                     else {
                         return;
                     };
-                    snapshot
+                    (text, version, diagnostics::FileTrigger::Change)
                 }
             };
-            diagnostics::publish_queued_diagnostics(&server, &uri, text, version, opening).await;
+            diagnostics::publish_queued_diagnostics(&server, &uri, text, version, trigger).await;
         }));
 
         guard.insert(uri_key, handle);
     }
 }
 
+// Weak references let the editor close or replace even a large buffer
+// while another compilation is in progress. Versions can repeat on reopen.
+type SavedFiles = std::collections::HashMap<Url, (std::sync::Weak<String>, i32)>;
+
+enum ProjectChange {
+    Refresh,
+    Disk,
+    Save(Url, Arc<String>, i32),
+}
+
+pub(crate) struct ScheduledProjectAnalysis {
+    handle: tokio::task::JoinHandle<()>,
+    // Taken atomically under project_semantic_task when the pass starts.
+    // Until then a newer notification inherits every outstanding save.
+    pending: Option<SavedFiles>,
+    disk_changed: bool,
+}
+
 impl AlLsp {
-    /// Run the whole-project compiler and analyzer pass after `delay` of
-    /// quiet. A newer request replaces one that is still waiting, also one
-    /// waiting for a running pass to end. One that has started runs to the
-    /// end, since the bridge would finish the call anyway, and the new one
-    /// runs after it. So at most one pass runs and one waits.
     pub(crate) async fn schedule_project_semantic(&self, delay: std::time::Duration) {
+        self.queue_project_check(delay, ProjectChange::Refresh)
+            .await;
+    }
+
+    async fn queue_project_check(&self, delay: std::time::Duration, change: ProjectChange) {
         let mut slot = self.project_semantic_task.lock().await;
-        if let Some((previous, started)) = slot.take() {
-            if !started.load(Ordering::Acquire) {
-                previous.abort();
+        let (mut pending, previous_disk_change) = slot
+            .take()
+            .and_then(|previous| {
+                let saves = previous.pending?;
+                previous.handle.abort();
+                Some((saves, previous.disk_changed))
+            })
+            .unwrap_or_default();
+        let disk_changed = previous_disk_change || !matches!(change, ProjectChange::Refresh);
+        if let ProjectChange::Save(uri, text, version) = change {
+            if diagnostics::snapshot_is_current(&self.workspace, &uri, &text, version) {
+                pending.insert(uri, (Arc::downgrade(&text), version));
             }
         }
+        let delay = if disk_changed {
+            delay.min(PROJECT_SAVE_DEBOUNCE)
+        } else {
+            delay
+        };
         let server = Arc::clone(&self.0);
-        let started = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&started);
-        let running = Arc::clone(&self.project_semantic_running);
         let handle = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let _running = running.lock().await;
-            if server.session.is_cancelled() {
+            let check = server.run_queued_project_check();
+            if !disk_changed {
+                check.await;
                 return;
             }
-            flag.store(true, Ordering::Release);
-            diagnostics::run_project_semantic_analysis(&server, None).await;
+
+            // A warm compiler pass publishes native results too. If it fails
+            // or is still busy (including a cold startup ahead of us), show
+            // native feedback without waiting for that compiler or another
+            // edit. Dropping the preview stops its walk between files.
+            let preview = async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                diagnostics::publish_workspace_diagnostics(&server).await;
+            };
+            tokio::pin!(check);
+            tokio::select! {
+                published = &mut check => {
+                    if !published && !server.session.is_cancelled() {
+                        diagnostics::publish_workspace_diagnostics(&server).await;
+                    }
+                }
+                () = crate::server::cancel::cancellable(preview) => { check.await; }
+            }
         });
-        *slot = Some((handle, started));
+        *slot = Some(ScheduledProjectAnalysis {
+            handle,
+            pending: Some(pending),
+            disk_changed,
+        });
+    }
+}
+
+impl AlServer {
+    /// True if no native fallback is needed. One compiler call can run
+    /// while the next burst accumulates behind its permit.
+    async fn run_queued_project_check(&self) -> bool {
+        let _running = self.project_semantic_running.lock().await;
+        // An abort can race with acquiring the running permit. Only the
+        // task still in the slot can claim its saves and start a pass.
+        let Some(saves) = self
+            .project_semantic_task
+            .lock()
+            .await
+            .as_mut()
+            .filter(|check| check.handle.id() == tokio::task::id())
+            .and_then(|check| check.pending.take())
+        else {
+            return true;
+        };
+        if self.session.is_cancelled() {
+            return true;
+        }
+        let published = diagnostics::run_project_semantic_analysis(self, None).await;
+        // A missing toolchain or invalid analyzer setting can prevent the
+        // pass. A successful compilation may also skip a file outside the
+        // project. Preserve the ordinary per-file path in both cases.
+        for (uri, (text, version)) in saves {
+            if self.session.is_cancelled() {
+                return true;
+            }
+            let Some(text) = text.upgrade() else { continue };
+            if !published || !diagnostics::compiled_buffer_is_current(self, &uri, &text).await {
+                diagnostics::publish_diagnostics(self, &uri, text, version).await;
+            }
+        }
+        published
     }
 }
 
@@ -350,7 +458,7 @@ pub struct AlServer {
     /// burst no longer recomputes every indexed file per keystroke.
     pub(crate) workspace_diag_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The pending or running whole-project compiler and analyzer pass.
-    pub(crate) project_semantic_task: Mutex<Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>>,
+    pub(crate) project_semantic_task: Mutex<Option<ScheduledProjectAnalysis>>,
     /// Held while a whole-project pass runs. A scheduled pass waits for it
     /// before it counts as started.
     pub(crate) project_semantic_running: Arc<Mutex<()>>,
@@ -385,8 +493,7 @@ pub struct AlServer {
     /// dropped and then removes its entry, and `did_close` removes the entry.
     pub(crate) code_action_cancels:
         std::sync::Mutex<std::collections::HashMap<Url, al_project::cancel::CancelFlag>>,
-    /// Tests hold the code action producers here: two waits, one when they
-    /// start and one before they run.
+    /// Pause tests between computing action ranges and assigning versions.
     #[cfg(test)]
     pub(crate) code_action_hold: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     /// Tests hold the code lens count here: two waits, one when it starts
@@ -414,6 +521,8 @@ pub struct AlServer {
     /// Whether the client shows `$/progress` work-done progress
     /// (`window.workDoneProgress`).
     pub(crate) work_done_progress: AtomicBool,
+    /// At most one outstanding work-done progress exchange per editor.
+    pub(crate) project_progress: Arc<Mutex<()>>,
     /// Whether the client re-requests inlay hints on
     /// `workspace/inlayHint/refresh` (`workspace.inlayHint.refreshSupport`).
     pub(crate) inlay_hint_refresh: AtomicBool,
@@ -426,6 +535,7 @@ pub struct AlServer {
     /// held for the file. The last project pass read the index's text, so
     /// closing such a buffer needs a new pass even when it was not edited.
     opened_unlike_index: std::sync::Mutex<std::collections::HashSet<Url>>,
+    restores: restores::Restores,
     /// URIs that received non-empty project-scope diagnostics in the previous
     /// complete publication. The next generation clears only entries that
     /// became clean instead of sending empty arrays for every indexed file.
@@ -507,9 +617,11 @@ impl AlServer {
             watched_files_registration: AtomicBool::new(false),
             document_symbol_hierarchical: AtomicBool::new(false),
             work_done_progress: AtomicBool::new(false),
+            project_progress: Arc::default(),
             inlay_hint_refresh: AtomicBool::new(false),
             versioned_edits: AtomicBool::new(false),
             opened_unlike_index: std::sync::Mutex::new(std::collections::HashSet::new()),
+            restores: restores::Restores::default(),
             workspace_diagnostic_uris: Arc::new(Mutex::new(std::collections::HashSet::new())),
             semantic_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
             transaction_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -622,6 +734,20 @@ impl AlServer {
         Ok(())
     }
 
+    /// The package index may still be loading, but a local answer must see
+    /// every edit queued before this request. Join the same fair lock as
+    /// didChange, then release it before running the query.
+    async fn startup_snapshot(&self, uri: &Url) -> Option<(Arc<String>, i32)> {
+        if !matches!(
+            *self.workspace_init_state.borrow(),
+            WorkspaceInitState::Initializing
+        ) {
+            return None;
+        }
+        let _generation = self.workspace.generation_lock.read().await;
+        self.workspace.documents.get_text_and_client_version(uri)
+    }
+
     /// Wait for a usable workspace generation, then release the read guard and
     /// return the document snapshot the request will be served from.
     ///
@@ -631,7 +757,9 @@ impl AlServer {
     /// bridge hover stalled typing and every other request. The snapshot lets
     /// the caller detect a document that moved on under it instead.
     async fn snapshot_after_ready(&self, uri: &Url) -> Result<Option<(Arc<String>, i32)>> {
-        let generation = self.await_ready().await?;
+        // The first request after a tab closes can depend on a declaration
+        // that is still being restored from disk in that other tab.
+        let generation = self.await_indexed(Some(uri)).await?;
         let snapshot = self.workspace.documents.get_text_and_client_version(uri);
         drop(generation);
         Ok(snapshot)
@@ -657,7 +785,12 @@ impl AlServer {
     /// against the new generation instead. The retry is bounded, and once the
     /// bound is reached the newest computed result is returned: a read request
     /// must produce an answer even while the workspace keeps churning.
-    async fn offload_after_ready<T, F>(&self, what: &'static str, work: F) -> Result<T>
+    async fn offload_after_ready<T, F>(
+        &self,
+        what: &'static str,
+        scope: ReadScope,
+        work: F,
+    ) -> Result<T>
     where
         F: Fn() -> T + Send + Sync + 'static,
         T: Send + 'static,
@@ -665,7 +798,10 @@ impl AlServer {
         let work = Arc::new(work);
         let mut newest = None;
         for attempt in 1..=MAX_OFFLOAD_ATTEMPTS {
-            let generation = self.await_ready().await?;
+            let generation = match scope {
+                ReadScope::Document => self.await_ready().await?,
+                ReadScope::Workspace => self.await_indexed(None).await?,
+            };
             let revision = self.workspace.generation_revision();
             drop(generation);
 
@@ -1660,7 +1796,10 @@ impl LanguageServer for AlLsp {
         let staging = Arc::clone(&self.workspace);
         let started = std::time::Instant::now();
         let staged = match tokio::task::spawn_blocking(move || {
-            events.retain(|(path, _)| al_source::file_index::is_scanned_path(&scan_root, path));
+            events.retain(|(path, _)| {
+                al_source::file_index::is_scanned_path(&scan_root, path)
+                    || al_source::file_index::is_scanned_manifest(&scan_root, path)
+            });
             let staged = al_workspace::stage_disk_changes(&staging, events);
             #[cfg(test)]
             if let Some(pause) = crate::server::cancel::test_pause::pause_for_workspace(&staging) {
@@ -1728,8 +1867,8 @@ impl LanguageServer for AlLsp {
         let scope = self.workspace.config.read().await.diagnostics_scope;
         workspace::warn_incomplete_index(&self.workspace, &self.client, &self.init_controls).await;
         if scope == al_project::config::DiagnosticsScope::Project {
-            self.schedule_workspace_diagnostics().await;
-            self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
+            self.cancel_workspace_diagnostics().await;
+            self.queue_project_check(PROJECT_SAVE_DEBOUNCE, ProjectChange::Disk)
                 .await;
         }
     }
@@ -1761,7 +1900,7 @@ impl LanguageServer for AlLsp {
             .lock()
             .await
             .take()
-            .map(|(task, _)| task);
+            .map(|check| check.handle);
         for task in pending_diagnostics
             .into_iter()
             .chain(pending_transactions)
@@ -1809,25 +1948,6 @@ impl LanguageServer for AlLsp {
         let client_version = params.text_document.version;
         tracing::debug!(uri = %uri, len = params.text_document.text.len(), "did_open");
 
-        // The disk can change before the watcher batch reaches the index,
-        // and a client without file watching sends no batch at all.
-        let unlike_index = uri.to_file_path().map_or(true, |path| {
-            self.workspace
-                .file_index
-                .cached_parse_entry(&path)
-                .is_none_or(|entry| entry.0 != params.text_document.text)
-        });
-        {
-            let mut opened = self
-                .opened_unlike_index
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if unlike_index {
-                opened.insert(uri.clone());
-            } else {
-                opened.remove(&uri);
-            }
-        }
         if let Err(error) = self.workspace.documents.open_with_client_version(
             uri.clone(),
             params.text_document.text,
@@ -1849,15 +1969,43 @@ impl LanguageServer for AlLsp {
             drop(publication);
             return;
         }
+        let superseded_close = self.restores.supersede(&uri);
         // The file's last Microsoft diagnostics stay until the pass this open
         // starts replaces them, so they do not blink out on open.
         if let Some((text, version)) = self.workspace.documents.get_text_and_client_version(&uri) {
-            al_workspace::on_document_change(&self.workspace, &uri, &text);
+            // A saved tab normally has an exact parse in the file index.
+            // The disk can change before the watcher batch reaches us, and
+            // a client may also restore an unsaved buffer on first open.
+            let reused = uri.to_file_path().is_ok_and(|path| {
+                let index = &self.workspace.file_index;
+                !al_workspace::is_virtual_package_file(&path)
+                    && index.holds_text(&path, &text)
+                    && al_workspace::reuse_indexed_parse(&self.workspace, index, &uri, &path)
+            });
+            {
+                let mut opened = self
+                    .opened_unlike_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // A superseded close can leave a matching unsaved overlay in
+                // the index. It is not evidence of the last saved content.
+                if reused && !superseded_close {
+                    opened.remove(&uri);
+                } else {
+                    opened.insert(uri.clone());
+                }
+            }
+            if reused {
+                self.workspace.mark_generation_changed();
+            } else {
+                al_workspace::on_document_change(&self.workspace, &uri, &text);
+            }
             // tower-lsp has four request slots. Holding one through each
             // compiler pass delays the fifth open (and unrelated commands).
             // Register before releasing the generation so a following edit
             // or close can always cancel this exact snapshot.
-            self.queue_diagnostics(uri, Some((text, version))).await;
+            self.queue_diagnostics(uri, Some((text, version, diagnostics::FileTrigger::Open)))
+                .await;
             drop(generation);
         } else {
             drop(generation);
@@ -2000,7 +2148,7 @@ impl LanguageServer for AlLsp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&uri);
-        if !self.workspace.documents.close(&uri) {
+        let Some((closed_text, closed_version)) = closed_text else {
             drop(generation);
             tracing::warn!(uri = %uri, "did_close received for a document that is not open");
             self.client
@@ -2012,7 +2160,15 @@ impl LanguageServer for AlLsp {
                 )
                 .await;
             return;
-        }
+        };
+        // Mark the handoff before removing the versioned buffer. A worker
+        // already running on another thread must never treat it as disk text.
+        let restore = uri
+            .to_file_path()
+            .ok()
+            .filter(|path| !al_workspace::is_virtual_package_file(path))
+            .map(|path| (path, self.restores.begin(&uri)));
+        self.workspace.documents.close(&uri);
         // In project scope a closed file keeps its Microsoft diagnostics, as
         // in the Problems list of VS Code. In document scope it shows none.
         if self.workspace.config.read().await.diagnostics_scope
@@ -2042,77 +2198,53 @@ impl LanguageServer for AlLsp {
             old.abort();
         }
 
-        // Evict only the composed object associated with this file.
-        al_workspace::on_document_close(&self.workspace, &uri);
-
-        if let Ok(path) = uri.to_file_path() {
-            if al_workspace::is_virtual_package_file(&path) {
-                // A package source file is not restored into the workspace
-                // file index from disk.
-                drop(generation);
-                diagnostics::publish_clear(&self.workspace, &self.client, uri).await;
-                return;
-            }
-            // Disk I/O can be slow or blocked by an external filesystem. Do
-            // not freeze didOpen/didChange while restoring the saved source.
+        if let Some((path, restore)) = restore {
+            // The buffer is gone, but a matching disk source still owns the
+            // same parse, declarations and call graph. Preserve them until we
+            // know the index must actually change.
+            self.workspace.mark_generation_changed();
             drop(generation);
-            let read_path = path.clone();
-            let disk_source =
-                tokio::task::spawn_blocking(move || al_source::file_index::read_source(&read_path))
-                    .await;
+            let (generation, disk_source) = loop {
+                let read_path = path.clone();
+                let workspace = Arc::clone(&self.workspace);
+                let staged = tokio::task::spawn_blocking(move || {
+                    al_workspace::StagedDiskChange::read(&workspace, read_path, false)
+                })
+                .await;
+                let generation = self.workspace.generation_lock.write().await;
+                if !restore.is_current() || self.workspace.documents.contains(&uri) {
+                    // Even a second close may already have completed.
+                    tracing::debug!(uri = %uri, "did_close restore superseded by a later did_open");
+                    return;
+                }
+                if staged
+                    .as_ref()
+                    .is_ok_and(|read| !read.is_current(&self.workspace))
+                {
+                    // A watcher or a reindex replaced this entry during I/O.
+                    // Retry off the lock, including when the first read failed.
+                    continue;
+                }
+                break (generation, staged);
+            };
 
-            let generation = self.workspace.generation_lock.write().await;
-            if self.workspace.documents.contains(&uri) {
-                // The editor reopened this URI while the saved source was being
-                // read. Its new overlay is authoritative; applying the stale
-                // close generation would overwrite it and clear fresh diagnostics.
-                drop(generation);
-                tracing::debug!(uri = %uri, "did_close restore superseded by a later did_open");
-                return;
-            }
-
-            // A buffer opened with the saved text and never edited gave every
-            // project pass the same text as the disk, so closing it changes
-            // nothing the project pass reports.
-            let mut unchanged = false;
             let error_message = match disk_source {
-                Ok(Ok(Some(source))) => {
-                    unchanged = closed_text.as_ref().is_some_and(|(text, version)| {
-                        *version == 0 && text.as_str() == source.text.as_str()
-                    });
-                    // didClose discards the editor overlay. Restore the saved
-                    // project generation instead of leaving unsaved text in
-                    // workspace symbols, references, and diagnostics.
-                    self.workspace.file_index.add_source(path, source);
-                    // Invalidate the restored object's composed generation too;
-                    // its identity can differ from the discarded overlay.
-                    al_workspace::on_document_close(&self.workspace, &uri);
-                    None
-                }
-                Ok(Ok(None)) => {
-                    self.workspace.file_index.remove_file(&path);
-                    al_workspace::on_document_close(&self.workspace, &uri);
-                    None
-                }
-                Ok(Err(error)) => {
-                    self.workspace.file_index.remove_file(&path);
-                    self.workspace.file_index.record_unread_file(&path, &error);
-                    al_workspace::on_document_close(&self.workspace, &uri);
+                Ok(staged) => staged.restore_closed(&self.workspace, &uri).err().map(|error| {
                     tracing::error!(%error, "closed AL document could not be restored from disk");
-                    Some(format!(
-                        "Closed AL document was removed from the index because its saved source could not be read: {error}"
-                    ))
-                }
+                    format!("Closed AL document was removed from the index because its saved source could not be read: {error}")
+                }),
                 Err(error) => {
-                    self.workspace.file_index.remove_file(&path);
                     al_workspace::on_document_close(&self.workspace, &uri);
+                    self.workspace.file_index.remove_file(&path);
                     tracing::error!(%error, "closed-document restore worker failed");
                     Some(format!(
                         "Closed AL document was removed from the index because its restore worker failed: {error}"
                     ))
                 }
             };
-
+            let unchanged =
+                closed_version == 0 && self.workspace.file_index.holds_text(&path, &closed_text);
+            drop(restore);
             // An unchanged saved file still belongs in the project's Problems
             // list. Avoid clearing it between the open and closed reports.
             // Discard a transient buffer's compiler findings before the
@@ -2136,6 +2268,7 @@ impl LanguageServer for AlLsp {
                 }
             }
         } else {
+            al_workspace::on_document_close(&self.workspace, &uri);
             drop(generation);
             diagnostics::publish_clear(&self.workspace, &self.client, uri).await;
         }
@@ -2150,28 +2283,52 @@ impl LanguageServer for AlLsp {
             pending.abort();
         }
 
-        // Always publish diagnostics on save — both Continuous and OnSave modes benefit
-        // from a save-time refresh. In OnSave mode this is the *only* time diagnostics run
-        // (did_change is gated by the trigger check above).
-        if let Some((text, version)) = self.workspace.documents.get_text_and_client_version(&uri) {
+        // A save can arrive directly behind didChange. Read the version
+        // after the edit publishes and release the generation before any
+        // compiler work or notification to the editor.
+        let (document, project, batch) = {
+            let _generation = self.workspace.generation_lock.read().await;
+            let config = self.workspace.config.read().await;
+            (
+                self.workspace.documents.get_text_and_client_version(&uri),
+                config.diagnostics_scope == al_project::config::DiagnosticsScope::Project,
+                diagnostics::project_analysis_enabled(&config),
+            )
+        };
+        if project {
+            self.cancel_workspace_diagnostics().await;
+        }
+        if let Some((text, version)) = document {
+            if batch
+                && uri.to_file_path().is_ok_and(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("al"))
+                })
+            {
+                // Record the save before starting local lint. A slow rule
+                // in just one file must not split Save All into two passes.
+                self.queue_project_check(
+                    PROJECT_SAVE_DEBOUNCE,
+                    ProjectChange::Save(uri.clone(), Arc::clone(&text), version),
+                )
+                .await;
+                // Waiting here for lint would occupy a transport request
+                // slot and block the remaining files in a large Save All.
+                self.queue_diagnostics(
+                    uri,
+                    Some((text, version, diagnostics::FileTrigger::ProjectSave)),
+                )
+                .await;
+                return;
+            }
             diagnostics::publish_diagnostics(self, &uri, text, version).await;
         } else {
             tracing::warn!(uri = %uri, "did_save: document not in store, skipping diagnostics");
         }
-
-        // Project scope republishes the whole workspace generation on save.
-        // Per-keystroke edits only refresh the changed file (see
-        // `schedule_diagnostics`), so save is the point where cross-file
-        // consequences of the edit become visible.
-        if self.workspace.config.read().await.diagnostics_scope
-            == al_project::config::DiagnosticsScope::Project
-        {
-            self.cancel_workspace_diagnostics().await;
-            diagnostics::publish_workspace_diagnostics(self).await;
+        if project {
+            self.queue_project_check(PROJECT_SAVE_DEBOUNCE, ProjectChange::Disk)
+                .await;
         }
-        // A save can change what other files compile against.
-        self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
-            .await;
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
@@ -2460,26 +2617,23 @@ impl LanguageServer for AlLsp {
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = &params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
-        // A declaration can often be completed from the buffer and the
+        // Declarations and local arguments can use the buffer and the
         // compiler catalog while packages are still being indexed. Never
         // offer a partial list of workspace objects from that generation.
-        if matches!(
-            *self.workspace_init_state.borrow(),
-            WorkspaceInitState::Initializing
-        ) {
-            if let Some(snapshot) = self.workspace.documents.get_text_and_client_version(uri) {
-                if let Some(entries) = al_analysis::queries::completions::completions_before_index(
-                    &snapshot.0,
-                    position.into(),
-                )
-                .map_err(|error| internal_error(error.to_string()))?
-                {
-                    let result = completions::response(Some(&snapshot.0), position, entries);
-                    if !self.snapshot_is_current(uri, &Some(snapshot)) {
-                        return Ok(None);
-                    }
-                    return Ok(result);
+        if let Some(snapshot) = self.startup_snapshot(uri).await {
+            if let Some(entries) = al_analysis::queries::completions::completions_before_index(
+                &self.workspace,
+                uri,
+                &snapshot.0,
+                position.into(),
+            )
+            .map_err(|error| internal_error(error.to_string()))?
+            {
+                let result = completions::response(Some(&snapshot.0), position, entries);
+                if !self.snapshot_is_current(uri, &Some(snapshot)) {
+                    return Ok(None);
                 }
+                return Ok(result);
             }
         }
         // See `snapshot_after_ready`: the guard must not span the bridge await.
@@ -2508,8 +2662,8 @@ impl LanguageServer for AlLsp {
         &self,
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
-        let _generation = self.await_ready().await?;
         let uri = &params.text_document_position_params.text_document.uri;
+        let _generation = self.await_indexed(Some(uri)).await?;
         let position = params.text_document_position_params.position;
         let start = std::time::Instant::now();
         let result = definition::handle_definition(self, uri, position).map_err(internal_error)?;
@@ -2530,7 +2684,7 @@ impl LanguageServer for AlLsp {
         let position = params.text_document_position_params.position;
         let workspace = Arc::clone(&self.workspace);
         let locations = self
-            .offload_after_ready("go-to-implementation", move || {
+            .offload_after_ready("go-to-implementation", ReadScope::Workspace, move || {
                 al_analysis::queries::implementation::find_implementations(
                     &workspace,
                     &uri,
@@ -2560,7 +2714,7 @@ impl LanguageServer for AlLsp {
         let workspace = Arc::clone(&self.workspace);
         let position = request.position.into();
         let highlights = self
-            .offload_after_ready("documentHighlight", move || {
+            .offload_after_ready("documentHighlight", ReadScope::Document, move || {
                 document_highlights(&workspace, &uri, position)
             })
             .await?
@@ -2595,7 +2749,7 @@ impl LanguageServer for AlLsp {
         let workspace = Arc::clone(&self.workspace);
         let uri_for_log = uri.clone();
         let result = self
-            .offload_after_ready("references", move || {
+            .offload_after_ready("references", ReadScope::Workspace, move || {
                 let core_pos = position.into();
                 let locations = al_analysis::queries::references::references(
                     &workspace,
@@ -2635,7 +2789,7 @@ impl LanguageServer for AlLsp {
         let uri_for_log = uri.clone();
         let hierarchical = self.document_symbol_hierarchical.load(Ordering::Relaxed);
         let result = self
-            .offload_after_ready("document-symbol", move || {
+            .offload_after_ready("document-symbol", ReadScope::Document, move || {
                 al_analysis::queries::symbols::document_symbols(&workspace, &uri).map(|symbols| {
                     if hierarchical {
                         DocumentSymbolResponse::Nested(
@@ -2709,6 +2863,9 @@ impl LanguageServer for AlLsp {
     ) -> Result<Option<SemanticTokensResult>> {
         let uri = params.text_document.uri.clone();
         let start = std::time::Instant::now();
+        // Join the fair queue behind earlier didOpen/didChange writers.
+        // Release the guard before the tree walk so later edits can proceed.
+        drop(self.workspace.generation_lock.read().await);
         // The tokens come from the open document's own parse, so they are
         // served while the workspace is still loading: the first file opened
         // gets its colors at once instead of after initialization. The work
@@ -2755,6 +2912,17 @@ impl LanguageServer for AlLsp {
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
+        if let Some(snapshot) = self.startup_snapshot(uri).await {
+            if let Some(help) = al_analysis::queries::signature::signature_help_before_index(
+                &self.workspace,
+                uri,
+                position.into(),
+            ) {
+                return Ok(self
+                    .snapshot_is_current(uri, &Some(snapshot))
+                    .then(|| handlers::signature_response(help)));
+            }
+        }
         let snapshot = self.snapshot_after_ready(uri).await?;
         let start = std::time::Instant::now();
         let lookup =
@@ -2775,6 +2943,9 @@ impl LanguageServer for AlLsp {
             }
             result = lookup()?;
         }
+        if !self.snapshot_is_current(uri, &snapshot) {
+            return Ok(None);
+        }
         let elapsed = start.elapsed();
         tracing::debug!(uri = %uri, line = position.line, col = position.character, found = result.is_some(), elapsed_us = elapsed.as_micros() as u64, "signature_help");
         Ok(result)
@@ -2785,7 +2956,15 @@ impl LanguageServer for AlLsp {
         // need no generation guard. Make Local scans every indexed file, so
         // holding the guard across it made a `didChange` wait for the scan and
         // every later request wait behind that writer.
-        drop(self.await_ready().await?);
+        let ready = self.await_indexed(Some(&params.text_document.uri)).await?;
+        let Some(requested_text) = self
+            .workspace
+            .documents
+            .get_text_arc(&params.text_document.uri)
+        else {
+            return Ok(None);
+        };
+        drop(ready);
         // Read the switch here, where the request can wait for a settings
         // update. The worker's `try_read` treats a held writer as "enabled".
         if !self.workspace.config.read().await.enable_code_actions {
@@ -2818,11 +2997,6 @@ impl LanguageServer for AlLsp {
         let start = std::time::Instant::now();
         let task_uri = uri.clone();
         let result = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(hold) = server.code_action_hold.lock().unwrap().clone() {
-                hold.wait();
-                hold.wait();
-            }
             al_project::cancel::run_with(&flag, || {
                 // Honour the client's `only` filter: a request for `quickfix`
                 // must not come back with the `source` actions.
@@ -2840,6 +3014,16 @@ impl LanguageServer for AlLsp {
             tracing::warn!(%error, "code action worker failed");
             None
         });
+        // The worker can finish after typing or closing and reopening the
+        // same tab. Even equal client versions need not be the same buffer.
+        if self
+            .workspace
+            .documents
+            .get_text_arc(&uri)
+            .is_none_or(|now| !Arc::ptr_eq(&requested_text, &now))
+        {
+            return Ok(None);
+        }
         let uri = &uri;
         let elapsed = start.elapsed();
         let count = result.as_ref().map(|v| v.len()).unwrap_or(0);
@@ -2903,7 +3087,7 @@ impl LanguageServer for AlLsp {
         // answer, and the debounced push pass corrects whatever moved since.
         let mut reports = Vec::new();
         for attempt in 1..=MAX_OFFLOAD_ATTEMPTS {
-            let generation = self.await_ready().await?;
+            let generation = self.await_indexed(None).await?;
             let revision = self.workspace.generation_revision();
             drop(generation);
             reports = diagnostics::compute_workspace_diagnostics(self)
@@ -2946,8 +3130,8 @@ impl LanguageServer for AlLsp {
     }
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
-        let _generation = self.await_ready().await?;
         let uri = &params.text_document_position.text_document.uri;
+        let _generation = self.await_indexed(Some(uri)).await?;
         let position = params.text_document_position.position;
         let new_name = params.new_name.clone();
         let start = std::time::Instant::now();
@@ -2982,8 +3166,8 @@ impl LanguageServer for AlLsp {
         &self,
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
-        let _generation = self.await_ready().await?;
         let uri = &params.text_document.uri;
+        let _generation = self.await_indexed(Some(uri)).await?;
         let position = params.position;
         let start = std::time::Instant::now();
         let result = definition::handle_prepare_rename(self, uri, position)
@@ -3004,7 +3188,7 @@ impl LanguageServer for AlLsp {
         let workspace_handle = Arc::clone(&self.workspace);
         let query = params.query.clone();
         let result = self
-            .offload_after_ready("workspace-symbol", move || {
+            .offload_after_ready("workspace-symbol", ReadScope::Workspace, move || {
                 workspace::handle_workspace_symbol(&workspace_handle, &query)
             })
             .await?;
@@ -3019,12 +3203,18 @@ impl LanguageServer for AlLsp {
         let range = params.range;
         // `ensure_builtins_loaded` awaits the semantic bridge; the generation
         // guard is released before that await (see `snapshot_after_ready`).
-        let _snapshot = self.snapshot_after_ready(uri).await?;
+        let snapshot = self.snapshot_after_ready(uri).await?;
         self.ensure_builtins_loaded().await?;
+        if !self.snapshot_is_current(uri, &snapshot) {
+            return Ok(None);
+        }
         let start = std::time::Instant::now();
         let result = handlers::handle_inlay_hint(self, uri, range)
             .await
             .map_err(internal_error)?;
+        if !self.snapshot_is_current(uri, &snapshot) {
+            return Ok(None);
+        }
         let elapsed = start.elapsed();
         let count = result.as_ref().map(|v| v.len()).unwrap_or(0);
         tracing::debug!(uri = %uri, hints = count, elapsed_us = elapsed.as_micros() as u64, "inlay_hint");
@@ -3032,13 +3222,10 @@ impl LanguageServer for AlLsp {
     }
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
-        // The reference counts read the document store and the file index,
-        // which need no generation guard, and walk the files whose counts
-        // are not kept. Held across that walk, the guard made a `didChange`
-        // wait for it. The walk runs on the blocking pool under the
-        // request's cancel flag, which a cancelled request sets.
-        drop(self.await_ready().await?);
+        // Another tab may still be replacing a discarded edit in the index.
+        // Wait for that publication, then let didChange run during the count.
         let uri = &params.text_document.uri;
+        drop(self.await_indexed(Some(uri)).await?);
         let start = std::time::Instant::now();
         let workspace = Arc::clone(&self.workspace);
         let task_uri = uri.clone();
@@ -3152,8 +3339,16 @@ impl LanguageServer for AlLsp {
         // publishing a replacement generation.
         // `al.reindex` and `al.getStatus` also run when initialization failed:
         // a reindex is the way out of the Failed state without a restart.
-        if !matches!(params.command.as_str(), "al.reindex" | "al.getStatus") {
-            drop(self.await_ready().await?);
+        match params.command.as_str() {
+            "al.reindex" | "al.getStatus" => {}
+            // A click on an existing lens can arrive before the editor asks
+            // for fresh counts. Give it the same view of discarded buffers.
+            "al.findReferences" | "al.showSubscribers" | "al.showEventSource" => {
+                let (uri, _) = commands::lens_target(&params.arguments, &params.command)
+                    .map_err(internal_error)?;
+                drop(self.await_indexed(Some(&uri)).await?);
+            }
+            _ => drop(self.await_ready().await?),
         }
         // A command can build, run tests or download from feeds, so it uses
         // the trust decision as it stands now.
@@ -3457,6 +3652,8 @@ mod code_lens_tests;
 mod completion_tests;
 #[cfg(test)]
 mod review_a2_tests;
+#[cfg(test)]
+mod semantic_tokens_tests;
 #[cfg(test)]
 mod startup_diagnostics_tests;
 #[cfg(test)]

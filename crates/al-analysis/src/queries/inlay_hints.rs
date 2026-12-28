@@ -1,12 +1,19 @@
 //! Inlay hints query.
 //!
-//! Provides parameter name hints for function calls. Resolves overloads
-//! using type-aware scoring when multiple signatures exist.
+//! Parameter names follow the same receiver, scope and overload rules as
+//! signature help, including the type of the final argument when available.
 //!
 //! Also provides return type hints for procedure declarations when
 //! `al.inlayhints.returnTypes` is enabled.
 
-use al_syntax::IdentifierText;
+use super::{
+    call_context::{argument_expressions, CallContext},
+    signature,
+};
+use al_syntax::{
+    context::{call_site_from_arguments, call_site_with_tree},
+    IdentifierText,
+};
 use url::Url;
 
 use crate::queries::{AlInlayHint, AlInlayHintKind, AlInlayHintLabel, Position, Range};
@@ -34,7 +41,8 @@ pub fn inlay_hints_with_config(
     range: Range,
     config: &al_project::config::InlayHintConfig,
 ) -> Result<Option<Vec<AlInlayHint>>, String> {
-    if !config.parameter_names && !config.return_types {
+    if (!config.parameter_names && !config.return_types) || !in_requested_range(&range, range.start)
+    {
         return Ok(None);
     }
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
@@ -42,43 +50,15 @@ pub fn inlay_hints_with_config(
     };
     let root = tree.root_node();
     let source = text.as_bytes();
-    // Built once per request: every hint needs the text of its own line, and
-    // the client re-asks for the whole viewport on each scroll.
-    let lines = al_syntax::SourceLines::new(source);
+    let mut site = CallContext::new(workspace, uri, &text, &tree, Position::default());
     let mut hints = Vec::new();
 
     if config.parameter_names {
-        // Prefer the cached symbols already populated by the file index to
-        // avoid re-extracting on every keystroke. Fall back to a fresh
-        // extraction only when the cache is empty (e.g., a virtual document
-        // not stored on disk).
-        let file_path = uri.to_file_path().ok();
-        let doc_symbols: Vec<super::AlDocumentSymbol> = file_path
-            .as_ref()
-            .and_then(|p| workspace.file_index.get_cached_symbols(p))
-            .map(|syms| syms.into_iter().map(Into::into).collect())
-            .unwrap_or_else(|| {
-                al_syntax::extract_document_symbols(&tree, &text)
-                    .into_iter()
-                    .map(Into::into)
-                    .collect()
-            });
-        collect_inlay_hints(
-            root,
-            source,
-            &lines,
-            &text,
-            &tree,
-            workspace,
-            &doc_symbols,
-            &range,
-            &mut hints,
-        )
-        .map_err(|error| error.to_string())?;
+        collect_inlay_hints(&mut site, &range, &mut hints).map_err(|error| error.to_string())?;
     }
 
     if config.return_types {
-        collect_return_type_hints(root, source, &lines, &range, &mut hints);
+        collect_return_type_hints(root, source, site.resolver.line_index(), &range, &mut hints);
     }
 
     if hints.is_empty() {
@@ -90,481 +70,156 @@ pub fn inlay_hints_with_config(
     }
 }
 
-/// The inclusive last source row a node occupies. tree-sitter's
-/// `end_position()` points one byte past the node, so its `row` lands on the
-/// *next* line (at column 0) only when the node ends exactly at a line break;
-/// for a node ending mid-line (e.g. an `argument_list` at its `)`), the row is
-/// already the node's own last line. Normalizing to the inclusive last row lets
-/// a range filter keep a call whose arguments end on `range.start.line` instead
-/// of dropping its parameter hints.
-fn inclusive_last_row(node: tree_sitter::Node<'_>) -> u32 {
-    let end = node.end_position();
-    if end.column == 0 {
-        (end.row as u32).saturating_sub(1)
-    } else {
-        end.row as u32
-    }
+// LSP ranges are half-open. A call can span several viewports, so check
+// each hint's UTF-16 anchor independently of the coarse tree traversal.
+fn in_requested_range(range: &Range, position: Position) -> bool {
+    let key = |p: Position| (p.line, p.character);
+    (key(range.start)..key(range.end)).contains(&key(position))
 }
 
-// The inputs belong to distinct ownership domains and do not form a reusable context.
-#[allow(clippy::too_many_arguments)]
-fn collect_inlay_hints(
-    root: tree_sitter::Node<'_>,
-    source: &[u8],
-    lines: &al_syntax::SourceLines<'_>,
-    text: &str,
-    tree: &tree_sitter::Tree,
-    workspace: &Workspace,
-    doc_symbols: &[super::AlDocumentSymbol],
+/// Jump past siblings that end before the viewport. Reuse a single
+/// tree cursor rather than allocating a walk for every token in the file.
+fn nodes_in_rows<'a>(
+    root: tree_sitter::Node<'a>,
     range: &Range,
-    hints: &mut Vec<AlInlayHint>,
-) -> Result<(), WorkspaceStateError> {
-    // TypeResolver is built once and shared across all argument nodes; a fresh
-    // resolver per argument would mean N full-AST scans per inlay-hints request.
-    let resolver = al_syntax::TypeResolver::new(tree, text);
-
+) -> impl Iterator<Item = tree_sitter::Node<'a>> + 'a {
+    let first = tree_sitter::Point::new(range.start.line as usize, 0);
+    let last = range
+        .end
+        .line
+        .saturating_sub(u32::from(range.end.character == 0)) as usize;
+    let mut cursor = root.walk();
     let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let node_start = node.start_position().row as u32;
-        let node_end = inclusive_last_row(node);
-        if node_end < range.start.line || node_start > range.end.line {
-            continue;
-        }
-
-        if node.kind() == "argument_list" {
-            if let Some(parent) = node.parent() {
-                let call_info = extract_call_info(parent, source);
-                if let Some((func_name, receiver_name)) = call_info {
-                    let position = Position {
-                        line: node.start_position().row as u32,
-                        character: al_syntax::byte_col_to_utf16_col(
-                            lines.line(node.start_position().row),
-                            node.start_position().column,
-                        ),
-                    };
-                    let arg_types = infer_argument_types(node, source, &resolver, position);
-                    let param_names = lookup_parameter_names(
-                        workspace,
-                        doc_symbols,
-                        &func_name,
-                        receiver_name.as_deref(),
-                        text,
-                        tree,
-                        &resolver,
-                        position,
-                        &arg_types,
-                    )?;
-                    if !param_names.is_empty() {
-                        add_parameter_hints(node, lines, &param_names, hints);
+    std::iter::from_fn(move || {
+        let node = stack.pop()?;
+        if node.child_count() != 0 {
+            cursor.reset(node);
+            let found = if node.start_position().row < first.row {
+                cursor.goto_first_child_for_point(first).is_some()
+            } else {
+                cursor.goto_first_child()
+            };
+            if found {
+                loop {
+                    let child = cursor.node();
+                    if child.start_position().row > last {
+                        break;
+                    }
+                    if child.is_named() {
+                        stack.push(child);
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
                     }
                 }
             }
         }
+        Some(node)
+    })
+}
 
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
+// Tree-sitter can skip an extra comma or insert a zero-width expression.
+// The standard argument iterator then loses slot alignment. Use the same
+// intact prefix for overload selection and labels, even in a narrow viewport.
+fn hint_arguments<'tree: 'cursor, 'cursor>(
+    args: tree_sitter::Node<'tree>,
+    cursor: &'cursor mut tree_sitter::TreeCursor<'tree>,
+) -> impl Iterator<Item = tree_sitter::Node<'tree>> + 'cursor {
+    let mut limit = args.end_byte();
+    let mut node = args;
+    while node.has_error() {
+        let mut walk = node.walk();
+        let Some(child) = node.children(&mut walk).find(|child| child.has_error()) else {
+            break;
+        };
+        if child.kind() != "expression_list" {
+            limit = child.start_byte();
+            break;
+        }
+        node = child;
+    }
+    argument_expressions(args, cursor).take_while(move |arg| {
+        !arg.has_error() && !arg.byte_range().is_empty() && arg.end_byte() <= limit
+    })
+}
+
+// A gap ends reliable labels, but commas still rule out shorter overloads.
+// Use the AL scanner to exclude commas in nested calls, strings and comments.
+fn recovered_slot_count(
+    site: &CallContext<'_>,
+    args: tree_sitter::Node<'_>,
+    before_name_len: usize,
+) -> Option<usize> {
+    let close = args.child(args.child_count().checked_sub(1)?)?;
+    if close.kind() != ")" {
+        return None;
+    }
+    let full = call_site_with_tree(&site.text[..close.start_byte()], Some(site.tree))?;
+    (full.before_name.len() == before_name_len).then_some(full.previous_arguments.len() + 1)
+}
+
+fn collect_inlay_hints(
+    site: &mut CallContext<'_>,
+    range: &Range,
+    hints: &mut Vec<AlInlayHint>,
+) -> Result<(), WorkspaceStateError> {
+    let builtins = signature::builtin_types(site.workspace)?;
+    site.use_document_symbols();
+    let lines = site.resolver.line_index();
+    for args in nodes_in_rows(site.tree.root_node(), range).filter(|n| n.kind() == "argument_list")
+    {
+        // Empty calls have no hint anchor. Avoid resolving the receiver,
+        // loading its methods and constructing labels for these.
+        if args.named_child_count() == 0 {
+            continue;
+        }
+        let Some(mut call) = call_site_from_arguments(args, site.text) else {
+            continue;
+        };
+        let start = args.start_position();
+        site.position = Position {
+            line: start.row as u32,
+            character: al_syntax::byte_col_to_utf16_col(lines.line(start.row), start.column),
+        };
+        // Only these record methods change their parameter names with
+        // the field or slot. Ask signature help at the last argument, so
+        // TestField can distinguish ErrorInfo and SetFilter can expand.
+        let name = call.name.unquote_identifier();
+        if name.is_identifier("TestField") || name.is_identifier("SetFilter") {
+            let mut cursor = args.walk();
+            let mut values = hint_arguments(args, &mut cursor);
+            let Some(first) = values.next() else { continue };
+            call.first_argument = &site.text[first.byte_range()];
+            call.active_parameter = values.count() as u32;
+        }
+        let Some(help) = signature::help_at(site, &call, Some(&builtins)) else {
+            continue;
+        };
+        let chosen = if help.signatures.len() == 1 {
+            0
+        } else {
+            let mut arguments: Vec<_> = hint_arguments(args, &mut args.walk())
+                .map(|expression| expression.byte_range())
+                .collect();
+            if args.has_error() {
+                if let Some(slots) = recovered_slot_count(site, args, call.before_name.len()) {
+                    // Empty ranges are unknown arguments to the shared scorer.
+                    let end = args.end_byte();
+                    arguments.resize(arguments.len().max(slots), end..end);
+                }
+            }
+            site.completed_signature(&arguments, &help.signatures)
+                .unwrap_or(help.active_signature.unwrap_or(0) as usize)
+        };
+        // Pair with the real expressions below. A repeated parameter may
+        // supply many hints without growing the signature or its label.
+        let signature = &help.signatures[chosen];
+        let names = (0..).map_while(|i| signature.parameter_at(i).map(|p| p.name.as_str()));
+        add_parameter_hints(args, lines, names, range, hints);
     }
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-struct InferredType {
-    base: String,
-    subtype: Option<String>,
-}
-
-struct OverloadCandidate {
-    names: Vec<String>,
-    types: Vec<String>,
-}
-
-fn infer_argument_type(
-    node: tree_sitter::Node<'_>,
-    source: &[u8],
-    resolver: &al_syntax::TypeResolver<'_>,
-    position: Position,
-) -> Option<InferredType> {
-    // Non-UTF8 node text means invalid expression — skip
-    let expr = node.utf8_text(source).unwrap_or("");
-    let expr = expr.trim();
-
-    if let Some(idx) = expr.find("::") {
-        let base = expr[..idx].unquote_identifier();
-        if !base.is_empty() {
-            return Some(InferredType {
-                base: base.to_string(),
-                subtype: None,
-            });
-        }
-    }
-    if expr.starts_with('\'') {
-        return Some(InferredType {
-            base: "Text".to_string(),
-            subtype: None,
-        });
-    }
-    if !expr.is_empty()
-        && expr
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_digit() || b == b'-')
-    {
-        let numeric_part = expr.trim_start_matches('-');
-        if numeric_part
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.')
-        {
-            let base = if expr.contains('.') {
-                "Decimal"
-            } else {
-                "Integer"
-            };
-            return Some(InferredType {
-                base: base.to_string(),
-                subtype: None,
-            });
-        }
-    }
-    if expr.eq_ignore_ascii_case("true") || expr.eq_ignore_ascii_case("false") {
-        return Some(InferredType {
-            base: "Boolean".to_string(),
-            subtype: None,
-        });
-    }
-    let var_name = expr.unquote_identifier();
-    if let Some(decl) = resolver.resolve_type(&var_name, position.into()) {
-        return Some(InferredType {
-            base: decl.type_name,
-            subtype: decl.type_subtype,
-        });
-    }
-    None
-}
-
-fn infer_argument_types(
-    arg_list: tree_sitter::Node<'_>,
-    source: &[u8],
-    resolver: &al_syntax::TypeResolver<'_>,
-    position: Position,
-) -> Vec<Option<InferredType>> {
-    let expr_parent = arg_list
-        .children(&mut arg_list.walk())
-        .find(|c| c.kind() == "expression_list")
-        .unwrap_or(arg_list);
-    let mut cursor = expr_parent.walk();
-    let mut types = Vec::new();
-    for child in expr_parent.children(&mut cursor) {
-        let kind = child.kind();
-        if !child.is_named() || kind == "comma" || kind == "(" || kind == ")" || kind == "semicolon"
-        {
-            continue;
-        }
-        types.push(infer_argument_type(child, source, resolver, position));
-    }
-    types
-}
-
-fn parse_type_string(type_str: &str) -> (&str, Option<&str>) {
-    let trimmed = type_str.trim();
-    if let Some(quote_start) = trimmed.find('"') {
-        let base = trimmed[..quote_start].trim();
-        let rest = &trimmed[quote_start + 1..];
-        if let Some(quote_end) = rest.find('"') {
-            return (base, Some(&rest[..quote_end]));
-        }
-    }
-    (trimmed.split_whitespace().next().unwrap_or(trimmed), None)
-}
-
-fn score_overload(candidate: &OverloadCandidate, arg_types: &[Option<InferredType>]) -> u32 {
-    let arg_count = arg_types.len();
-    let mut score = 0u32;
-    if candidate.types.len() == arg_count {
-        score += 1000;
-    } else if candidate.types.len() > arg_count {
-        score += 100;
-    }
-    for (i, arg_type) in arg_types.iter().enumerate() {
-        if let Some(param_type_str) = candidate.types.get(i) {
-            if let Some(inferred) = arg_type {
-                let (param_base, param_subtype) = parse_type_string(param_type_str);
-                if param_base.is_identifier(&inferred.base) {
-                    score += 50;
-                    if let (Some(p_sub), Some(a_sub)) = (param_subtype, inferred.subtype.as_deref())
-                    {
-                        if p_sub.is_identifier(a_sub) {
-                            score += 25;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    score
-}
-
-fn select_best_overload(
-    candidates: &[OverloadCandidate],
-    arg_types: &[Option<InferredType>],
-) -> Option<Vec<String>> {
-    candidates
-        .iter()
-        .max_by_key(|c| score_overload(c, arg_types))
-        .map(|c| c.names.clone())
-}
-
-fn extract_call_info(
-    node: tree_sitter::Node<'_>,
-    source: &[u8],
-) -> Option<(String, Option<String>)> {
-    match node.kind() {
-        "member_call_suffix" | "scope_call_suffix" => {
-            let member = node.child_by_field_name("member")?;
-            // Invalid UTF-8 (or an empty name after trimming quotes) is not a
-            // usable function name — bail out instead of running the whole
-            // lookup pipeline with "".
-            let method_name = member.utf8_text(source).ok()?.unquote_identifier();
-            if method_name.is_empty() {
-                return None;
-            }
-            let receiver = extract_receiver_before(node, source);
-            Some((method_name.to_string(), receiver))
-        }
-        "call_suffix" => {
-            let prev = node.prev_sibling()?;
-            let name = prev.utf8_text(source).ok()?.unquote_identifier();
-            if name.is_empty() {
-                return None;
-            }
-            Some((name.to_string(), None))
-        }
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                let kind = child.kind();
-                if kind == "identifier" || kind == "quoted_identifier" || kind == "name" {
-                    let t = child.utf8_text(source).ok()?.unquote_identifier();
-                    if t.is_empty() {
-                        return None;
-                    }
-                    return Some((t.to_string(), None));
-                }
-            }
-            None
-        }
-    }
-}
-
-fn extract_receiver_before(suffix_node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    let prev = suffix_node.prev_sibling()?;
-    match prev.kind() {
-        "primary_expression" => Some(
-            prev.utf8_text(source)
-                .unwrap_or("")
-                .unquote_identifier()
-                .to_string(),
-        ),
-        "member_suffix" | "member_call_suffix" => {
-            let member = prev.child_by_field_name("member")?;
-            Some(
-                member
-                    .utf8_text(source)
-                    .unwrap_or("")
-                    .unquote_identifier()
-                    .to_string(),
-            )
-        }
-        _ => None,
-    }
-}
-
-// The document, the call and the resolver state are separate inputs of one
-// lookup, and the production caller already holds each one as a local.
-#[allow(clippy::too_many_arguments)]
-fn lookup_parameter_names(
-    workspace: &Workspace,
-    doc_symbols: &[super::AlDocumentSymbol],
-    func_name: &str,
-    receiver_name: Option<&str>,
-    text: &str,
-    tree: &tree_sitter::Tree,
-    resolver: &al_syntax::TypeResolver<'_>,
-    position: Position,
-    arg_types: &[Option<InferredType>],
-) -> Result<Vec<String>, WorkspaceStateError> {
-    let candidates = overload_candidates_from_symbols(doc_symbols, func_name);
-    if !candidates.is_empty() {
-        if let Some(best) = select_best_overload(&candidates, arg_types) {
-            return Ok(best);
-        }
-    }
-
-    if let Some(recv) = receiver_name {
-        if let Some(names) = lookup_via_receiver(
-            workspace, func_name, recv, text, tree, resolver, position, arg_types,
-        )? {
-            return Ok(names);
-        }
-    }
-
-    let symbols = workspace.symbols.get_by_name(func_name);
-    let candidates: Vec<OverloadCandidate> = symbols
-        .iter()
-        .flat_map(|e| e.methods.iter())
-        .filter(|m| m.name.is_identifier(func_name))
-        .map(|m| OverloadCandidate {
-            names: m.parameters.iter().map(|p| p.name.clone()).collect(),
-            types: m.parameters.iter().map(|p| p.type_name.clone()).collect(),
-        })
-        .collect();
-    if let Some(best) = select_best_overload(&candidates, arg_types) {
-        return Ok(best);
-    }
-
-    let builtins = workspace
-        .builtins
-        .read()
-        .map_err(|_| WorkspaceStateError::Poisoned {
-            component: "builtins",
-        })?;
-    let candidates: Vec<OverloadCandidate> = builtins
-        .iter()
-        .flat_map(|bt| bt.methods.iter())
-        .filter(|m| m.name.is_identifier(func_name))
-        .map(|m| OverloadCandidate {
-            names: m.parameters.iter().map(|p| p.name.clone()).collect(),
-            types: m.parameters.iter().map(|p| p.type_name.clone()).collect(),
-        })
-        .collect();
-    drop(builtins);
-    if let Some(best) = select_best_overload(&candidates, arg_types) {
-        return Ok(best);
-    }
-
-    if let Some(names) = lookup_embedded_builtin(func_name) {
-        return Ok(names);
-    }
-
-    Ok(Vec::new())
-}
-
-// Member-call resolution needs workspace + func + receiver + the tree-walk
-// state. Bundling into a struct adds an indirection layer without removing
-// any of the inputs.
-#[allow(clippy::too_many_arguments)]
-fn lookup_via_receiver(
-    workspace: &Workspace,
-    func_name: &str,
-    receiver_name: &str,
-    _text: &str,
-    _tree: &tree_sitter::Tree,
-    resolver: &al_syntax::TypeResolver<'_>,
-    position: Position,
-    arg_types: &[Option<InferredType>],
-) -> Result<Option<Vec<String>>, WorkspaceStateError> {
-    let Some(decl) = resolver.resolve_type(receiver_name, position.into()) else {
-        return Ok(None);
-    };
-
-    let cache = workspace
-        .semantic_cache
-        .read()
-        .map_err(|_| WorkspaceStateError::Poisoned {
-            component: "semantic cache",
-        })?;
-    let type_names: Vec<&str> = {
-        let mut names = vec![decl.type_name.as_str()];
-        if let Some(sub) = decl.type_subtype.as_deref() {
-            names.push(sub);
-        }
-        names
-    };
-    let candidates: Vec<OverloadCandidate> = type_names
-        .iter()
-        .filter_map(|tn| cache.get_type(tn))
-        .flat_map(|bt| bt.methods.iter())
-        .filter(|m| m.name.is_identifier(func_name))
-        .map(|m| OverloadCandidate {
-            names: m.parameters.iter().map(|p| p.name.clone()).collect(),
-            types: m.parameters.iter().map(|p| p.type_name.clone()).collect(),
-        })
-        .collect();
-    drop(cache);
-    if let Some(best) = select_best_overload(&candidates, arg_types) {
-        return Ok(Some(best));
-    }
-
-    if let Some(subtype) = &decl.type_subtype {
-        let candidates: Vec<OverloadCandidate> = workspace
-            .symbols
-            .get_by_name(subtype)
-            .iter()
-            .flat_map(|e| e.methods.iter())
-            .filter(|m| m.name.is_identifier(func_name))
-            .map(|m| OverloadCandidate {
-                names: m.parameters.iter().map(|p| p.name.clone()).collect(),
-                types: m.parameters.iter().map(|p| p.type_name.clone()).collect(),
-            })
-            .collect();
-        if let Some(best) = select_best_overload(&candidates, arg_types) {
-            return Ok(Some(best));
-        }
-    }
-
-    if let Some(subtype) = &decl.type_subtype {
-        if let Some(file_path) = workspace.file_index.object_path(subtype) {
-            if let Some(target_symbols) = workspace.file_index.get_cached_symbols(&file_path) {
-                let target_symbols: Vec<super::AlDocumentSymbol> =
-                    target_symbols.into_iter().map(Into::into).collect();
-                let candidates = overload_candidates_from_symbols(&target_symbols, func_name);
-                if let Some(best) = select_best_overload(&candidates, arg_types) {
-                    return Ok(Some(best));
-                }
-            }
-        }
-    }
-
-    Ok(lookup_embedded_builtin(func_name))
-}
-
-fn lookup_embedded_builtin(func_name: &str) -> Option<Vec<String>> {
-    let func = al_syntax::language_data::builtin_function_by_name(func_name)?;
-    Some(func.parameters.iter().map(|p| p.name.clone()).collect())
-}
-
-use super::parse_detail_params;
-
-/// Collect `OverloadCandidate` entries from a slice of `AlDocumentSymbol` for the given
-/// function name. Shared by `lookup_parameter_names` (local file) and
-/// `lookup_via_receiver` (resolved-type file) to avoid duplicating the nested loop.
-fn overload_candidates_from_symbols(
-    symbols: &[super::AlDocumentSymbol],
-    func_name: &str,
-) -> Vec<OverloadCandidate> {
-    let mut candidates = Vec::new();
-    for sym in symbols {
-        if let Some(children) = &sym.children {
-            for child in children {
-                if child.name.is_identifier(func_name) && super::is_procedure_symbol(child.kind) {
-                    if let Some(detail) = &child.detail {
-                        let params = parse_detail_params(detail);
-                        if !params.is_empty() {
-                            candidates.push(OverloadCandidate {
-                                names: params.iter().map(|(_, n, _)| n.clone()).collect(),
-                                types: params.iter().map(|(_, _, t)| t.clone()).collect(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-    candidates
-}
-
-/// Walk the tree and emit return type hints for procedures/triggers that declare
-/// a return type. The hint appears immediately after the closing `)` of the
-/// parameter list and shows `: <ReturnType>`.
 fn collect_return_type_hints(
     root: tree_sitter::Node<'_>,
     source: &[u8],
@@ -572,14 +227,7 @@ fn collect_return_type_hints(
     range: &Range,
     hints: &mut Vec<AlInlayHint>,
 ) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let node_start = node.start_position().row as u32;
-        let node_end = inclusive_last_row(node);
-        if node_end < range.start.line || node_start > range.end.line {
-            continue;
-        }
-
+    for node in nodes_in_rows(root, range) {
         let kind = node.kind();
         if kind == "procedure_declaration"
             || kind == "trigger_declaration"
@@ -611,7 +259,7 @@ fn collect_return_type_hints(
                             });
 
                         if let Some(pos) = hint_pos {
-                            if pos.line >= range.start.line && pos.line <= range.end.line {
+                            if in_requested_range(range, pos) {
                                 hints.push(AlInlayHint {
                                     position: pos,
                                     label: AlInlayHintLabel::String(format!(": {rt_text}")),
@@ -625,52 +273,35 @@ fn collect_return_type_hints(
                 }
             }
         }
-
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
     }
 }
 
-fn add_parameter_hints(
+fn add_parameter_hints<'a>(
     arg_list: tree_sitter::Node<'_>,
     lines: &al_syntax::SourceLines<'_>,
-    param_names: &[String],
+    param_names: impl IntoIterator<Item = &'a str>,
+    range: &Range,
     hints: &mut Vec<AlInlayHint>,
 ) {
-    let expr_parent = arg_list
-        .children(&mut arg_list.walk())
-        .find(|c| c.kind() == "expression_list")
-        .unwrap_or(arg_list);
-    let mut cursor = expr_parent.walk();
-    let mut arg_idx = 0;
-    for child in expr_parent.children(&mut cursor) {
-        let kind = child.kind();
-        if !child.is_named() || kind == "comma" || kind == "(" || kind == ")" || kind == "semicolon"
-        {
+    for (child, name) in hint_arguments(arg_list, &mut arg_list.walk()).zip(param_names) {
+        let start = child.start_position();
+        let position = Position {
+            line: start.row as u32,
+            character: al_syntax::byte_col_to_utf16_col(lines.line(start.row), start.column),
+        };
+        if !in_requested_range(range, position) {
             continue;
         }
-        if arg_idx >= param_names.len() {
-            break;
-        }
-        let row = child.start_position().row;
-        let line_text = lines.line(row);
-        // tree-sitter column is a UTF-8 byte offset; LSP Position uses UTF-16 code units.
-        let character = al_syntax::byte_col_to_utf16_col(line_text, child.start_position().column);
         hints.push(AlInlayHint {
-            position: Position {
-                line: row as u32,
-                character,
-            },
-            label: AlInlayHintLabel::String(format!("{}:", param_names[arg_idx])),
+            position,
+            label: AlInlayHintLabel::String(format!("{name}:")),
             kind: Some(AlInlayHintKind::Parameter),
             padding_left: None,
             padding_right: Some(true),
         });
-        arg_idx += 1;
     }
 }
 
-/// Decode `row` (0-indexed) of `source` as UTF-8, or `""` on bad UTF-8 / OOB.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,7 +515,7 @@ mod tests {
     }
 
     /// Walk `tree` and return the first `argument_list` node, so tests can
-    /// drive `extract_call_info` / `add_parameter_hints` against a real call
+    /// drive `parsed_call` / `add_parameter_hints` against a real call
     /// site.
     fn first_arg_list<'t>(root: tree_sitter::Node<'t>) -> Option<tree_sitter::Node<'t>> {
         let mut stack = vec![root];
@@ -898,226 +529,275 @@ mod tests {
         None
     }
 
-    fn doc_symbols(src: &str, tree: &tree_sitter::Tree) -> Vec<crate::queries::AlDocumentSymbol> {
-        al_syntax::extract_document_symbols(tree, src)
+    fn parameter_labels(src: &str) -> Vec<String> {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///Test.al").unwrap();
+        ws.documents.open(uri.clone(), src.to_string()).unwrap();
+        inlay_hints(&ws, &uri, full_range())
+            .unwrap()
+            .unwrap_or_default()
             .into_iter()
-            .map(Into::into)
+            .filter(|hint| hint.kind == Some(AlInlayHintKind::Parameter))
+            .map(|hint| {
+                let AlInlayHintLabel::String(label) = hint.label;
+                label
+            })
             .collect()
     }
 
     #[test]
-    fn parameter_hint_local_procedure() {
-        let src = r#"codeunit 50100 Test
-{
-    procedure Caller()
-    begin
-        Add(1, 2);
-    end;
-
-    procedure Add(First: Integer; Second: Integer): Integer
-    begin
-    end;
-}"#;
-        let (text, tree) = parse(src);
-        let source = text.as_bytes();
-        let ws = Workspace::new();
-        let symbols = doc_symbols(src, &tree);
-        let mut hints = Vec::new();
-        collect_inlay_hints(
-            tree.root_node(),
-            source,
-            &al_syntax::SourceLines::new(source),
-            &text,
-            &tree,
-            &ws,
-            &symbols,
-            &full_range(),
-            &mut hints,
-        )
-        .expect("collect parameter hints");
-
-        let labels: Vec<String> = hints
-            .iter()
-            .filter(|h| h.kind == Some(AlInlayHintKind::Parameter))
-            .map(|h| {
-                let AlInlayHintLabel::String(s) = &h.label;
-                s.clone()
-            })
-            .collect();
-        assert_eq!(
-            labels,
-            vec!["First:".to_string(), "Second:".to_string()],
-            "Expected First:/Second: parameter hints, got: {hints:?}"
-        );
-    }
-
-    #[test]
-    fn parameter_hint_overload_selection_prefers_matching_arity() {
-        // Two overloads: one with a single param, one with two. A two-arg call
-        // must select the two-param overload via arity scoring.
-        let one = OverloadCandidate {
-            names: vec!["Only".into()],
-            types: vec!["Integer".into()],
-        };
-        let two = OverloadCandidate {
-            names: vec!["First".into(), "Second".into()],
-            types: vec!["Integer".into(), "Integer".into()],
-        };
-        let candidates = vec![one, two];
-        let arg_types = vec![
-            Some(InferredType {
-                base: "Integer".into(),
-                subtype: None,
-            }),
-            Some(InferredType {
-                base: "Integer".into(),
-                subtype: None,
-            }),
-        ];
-        let best = select_best_overload(&candidates, &arg_types).expect("an overload");
-        assert_eq!(best, vec!["First".to_string(), "Second".to_string()]);
-    }
-
-    #[test]
     fn parameter_lookup_reports_poisoned_builtins() {
-        let src = "codeunit 50100 Test\n{\n    procedure Caller()\n    begin\n        Unknown(1);\n    end;\n}";
-        let (text, tree) = parse(src);
-        let resolver = al_syntax::TypeResolver::new(&tree, &text);
+        let source = "codeunit 50100 Test { procedure Caller() begin Unknown(1); end; }";
+        let (text, tree) = parse(source);
         let ws = Workspace::new();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = ws.builtins.write().expect("builtins write lock");
             panic!("poison builtins for test");
         }));
-
-        let error = lookup_parameter_names(
-            &ws,
-            &[],
-            "Unknown",
-            None,
-            &text,
-            &tree,
-            &resolver,
-            Position {
-                line: 4,
-                character: 16,
-            },
-            &[],
-        )
-        .expect_err("poisoned builtins must fail parameter lookup");
-        assert_eq!(
-            error.to_string(),
-            "workspace state lock 'builtins' is poisoned"
-        );
-    }
-
-    #[test]
-    fn parameter_hint_overload_selection_prefers_type_match() {
-        // Same arity, differing types — the candidate whose parameter type
-        // matches the inferred argument type wins on score.
-        let text_sig = OverloadCandidate {
-            names: vec!["Msg".into()],
-            types: vec!["Text".into()],
-        };
-        let int_sig = OverloadCandidate {
-            names: vec!["Count".into()],
-            types: vec!["Integer".into()],
-        };
-        let candidates = vec![text_sig, int_sig];
-        let arg_types = vec![Some(InferredType {
-            base: "Integer".into(),
-            subtype: None,
-        })];
-        let best = select_best_overload(&candidates, &arg_types).expect("an overload");
-        assert_eq!(best, vec!["Count".to_string()]);
-    }
-
-    #[test]
-    fn argument_type_inference_literals() {
-        let src = r#"codeunit 50100 Test
-{
-    procedure Caller()
-    begin
-        Foo(42, 3.14, true, 'hello');
-    end;
-}"#;
-        let (text, tree) = parse(src);
-        let source = text.as_bytes();
-        let resolver = al_syntax::TypeResolver::new(&tree, &text);
-        let arg_list = first_arg_list(tree.root_node()).expect("an argument list");
-        let pos = Position {
-            line: 0,
-            character: 0,
-        };
-        let types = infer_argument_types(arg_list, source, &resolver, pos);
-        let bases: Vec<Option<String>> = types
-            .iter()
-            .map(|t| t.as_ref().map(|i| i.base.clone()))
-            .collect();
-        assert_eq!(
-            bases,
-            vec![
-                Some("Integer".to_string()),
-                Some("Decimal".to_string()),
-                Some("Boolean".to_string()),
-                Some("Text".to_string()),
-            ],
-            "Literal inference mismatch: {types:?}"
-        );
-    }
-
-    #[test]
-    fn extract_call_info_plain_call() {
-        let src = r#"codeunit 50100 Test
-{
-    procedure Caller()
-    begin
-        DoThing(1);
-    end;
-}"#;
-        let (text, tree) = parse(src);
-        let source = text.as_bytes();
-        let arg_list = first_arg_list(tree.root_node()).expect("an argument list");
-        let parent = arg_list.parent().expect("a parent");
-        let info = extract_call_info(parent, source).expect("call info");
-        assert_eq!(info.0, "DoThing");
-        assert_eq!(info.1, None);
-    }
-
-    #[test]
-    fn extract_call_info_member_call_has_receiver() {
-        let src = r#"codeunit 50100 Test
-{
-    procedure Caller(Rec: Record Customer)
-    begin
-        Rec.SetRange(1);
-    end;
-}"#;
-        let (text, tree) = parse(src);
-        let source = text.as_bytes();
-        let arg_list = first_arg_list(tree.root_node()).expect("an argument list");
-        let parent = arg_list.parent().expect("a parent");
-        let info = extract_call_info(parent, source).expect("call info");
-        assert_eq!(info.0, "SetRange");
-        assert_eq!(info.1.as_deref(), Some("Rec"));
-    }
-
-    #[test]
-    fn extract_call_info_empty_quoted_name_returns_none() {
-        // A call through an empty quoted identifier ("") trims to the empty
-        // string. extract_call_info must return None rather than Some(("",..))
-        // so the lookup pipeline is never run with a blank function name.
-        let src = "codeunit 50100 Test\n{\n    procedure Caller()\n    begin\n        \"\"(1);\n    end;\n}";
-        let (text, tree) = parse(src);
-        let source = text.as_bytes();
-        if let Some(arg_list) = first_arg_list(tree.root_node()) {
-            if let Some(parent) = arg_list.parent() {
-                let info = extract_call_info(parent, source);
-                assert!(
-                    info.as_ref().map(|(n, _)| n.is_empty()) != Some(true),
-                    "extract_call_info must not return an empty function name: {info:?}"
-                );
+        let uri = Url::parse("file:///Test.al").unwrap();
+        let mut site = CallContext::new(&ws, &uri, &text, &tree, Position::default());
+        let error = collect_inlay_hints(&mut site, &full_range(), &mut Vec::new()).unwrap_err();
+        assert!(matches!(
+            error,
+            WorkspaceStateError::Poisoned {
+                component: "builtins"
             }
+        ));
+    }
+
+    #[test]
+    fn recovered_arguments_do_not_shift_or_invent_parameter_hints() {
+        let src = r#"codeunit 50100 Probe
+{
+    procedure Caller()
+    begin
+        Pick('😀', 2);
+        Pick(
+            '😀',
+            true);
+        Pick(, 2);
+        Trio(1, , 3);
+        Trio(1, 2, );
+        Trio(1, 2, 3);
+    end;
+    procedure Pick(Title: Text; Count: Integer)
+    begin end;
+    procedure Pick(CaptionText: Text; Enabled: Boolean)
+    begin end;
+    procedure Trio(First: Integer; Second: Integer; Third: Integer)
+    begin end;
+}"#;
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///Probe.al").unwrap();
+        ws.documents.open(uri.clone(), src.into()).unwrap();
+        let visible = |range| {
+            inlay_hints(&ws, &uri, range)
+                .unwrap()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|hint| {
+                    let AlInlayHintLabel::String(label) = hint.label;
+                    (hint.position.line, hint.position.character, label)
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            (4, 13, "Title:"),
+            (4, 19, "Count:"),
+            (6, 12, "CaptionText:"),
+            (7, 12, "Enabled:"),
+            (9, 13, "First:"),
+            (10, 13, "First:"),
+            (10, 16, "Second:"),
+            (11, 13, "First:"),
+            (11, 16, "Second:"),
+            (11, 19, "Third:"),
+        ]
+        .map(|(line, col, label)| (line, col, label.to_owned()));
+        assert_eq!(visible(full_range()), expected);
+        for (line, character) in [(4, 19), (7, 12), (8, 15), (9, 18), (10, 18)] {
+            let range = Range {
+                start: Position { line, character },
+                end: Position {
+                    line,
+                    character: character + 1,
+                },
+            };
+            assert_eq!(
+                visible(range),
+                expected
+                    .iter()
+                    .filter(|h| (h.0, h.1) == (line, character))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
         }
+    }
+
+    #[test]
+    fn missing_slots_still_exclude_shorter_overloads() {
+        let src = r#"codeunit 50100 Probe
+{
+    procedure Caller()
+    begin
+        Pick(1, , 3);
+        Pick(1, );
+        Pick(1, 2, );
+        Pick(1);
+        Pick(1, 2, 3);
+        Pick(1, /* , */ , 3);
+    end;
+    procedure Pick(Only: Integer) begin end;
+    procedure Pick(First: Integer; Second: Integer; Third: Integer) begin end;
+}"#;
+        assert_eq!(
+            parameter_labels(src),
+            [
+                "First:", "First:", "First:", "Second:", "Only:", "First:", "Second:", "Third:",
+                "First:",
+            ]
+        );
+    }
+
+    #[test]
+    fn complete_arguments_choose_overloads_by_arity_and_expression_type() {
+        let src = r#"namespace Dispatch.Tasks;
+        enum 50111 "Print Status" { value(1; Ready) {} }
+        table 50112 "Posted Entry" { fields { field(1; "No."; Integer) { } } }
+        table 50113 "Print Entry" { fields { field(1; "No."; Integer) { } } }
+        codeunit 50110 "Test Call"
+        {
+            procedure Print()
+            var
+                Work: Record "Print Entry";
+                Posted: Record "Posted Entry";
+                Flag: Boolean;
+            begin
+                Route(-4);
+                Route(-4.25);
+                Route('🚚 Done');
+                Route(true);
+                Route(/* 📦 */ Flag);
+                Route(Ready());
+                Route(Work);
+                Route(Posted);
+                Route(Enum::"Print Status"::Ready);
+                Route(2 + 8);
+                Route(9, // comment
+                    false);
+                Remember(Flag);
+                ConfirmNow(false, 'A;B');
+            end;
+            local procedure Route(WholeNumber: Integer) begin end;
+            local procedure Route(Amount: Decimal) begin end;
+            local procedure Route(Description: Text) begin end;
+            local procedure Route(Visible: Boolean) begin end;
+            local procedure Route(Job: Record "Print Entry") begin end;
+            local procedure Route(History: Record "Posted Entry") begin end;
+            local procedure Route(Stage: Enum "Print Status") begin end;
+            local procedure Route(LeftValue: Integer; RightValue: Boolean) begin end;
+            local procedure Ready(): Boolean begin exit(true); end;
+            local procedure Remember(var "Reply: ""OK""": Boolean) begin end;
+            local procedure ConfirmNow("Should; Save": Boolean; "Body, Text": Text) begin end;
+        }"#;
+        assert_eq!(
+            parameter_labels(src),
+            [
+                "WholeNumber:",
+                "Amount:",
+                "Description:",
+                "Visible:",
+                "Visible:",
+                "Visible:",
+                "Job:",
+                "History:",
+                "Stage:",
+                "WholeNumber:",
+                "LeftValue:",
+                "RightValue:",
+                r#"Reply: "OK":"#,
+                "Should; Save:",
+                "Body, Text:"
+            ]
+        );
+    }
+
+    #[test]
+    fn parsed_calls_preserve_the_receiver_and_quoted_spelling() {
+        for (statement, before, name) in [
+            ("DoThing(1)", "", "DoThing"),
+            ("Rec.SetRange(1)", "Rec.", "SetRange"),
+            ("Rec.Name.SetRange(1)", "Rec.Name.", "SetRange"),
+            ("Device.GetPrinter().Put(1)", "Device.GetPrinter().", "Put"),
+            (
+                r#"Device."Print ""Item"""(1)"#,
+                "Device.",
+                r#""Print ""Item""""#,
+            ),
+            ("DoThing /* comment */ (1)", "", "DoThing"),
+        ] {
+            let text =
+                format!("codeunit 50100 Test {{ procedure RunTest() begin {statement}; end; }}");
+            let (_, tree) = parse(&text);
+            let args = first_arg_list(tree.root_node()).unwrap();
+            let call = call_site_from_arguments(args, &text).unwrap();
+            assert_eq!(call.name, name);
+            assert!(call.before_name.ends_with(before));
+            assert_eq!(call.before_name.ends_with('.'), !before.is_empty());
+        }
+    }
+
+    #[test]
+    fn unresolved_and_empty_names_do_not_borrow_another_callers_parameters() {
+        let src = r#"codeunit 50100 Test {
+            procedure RunTest()
+            begin
+                Missing.DoThing(1);
+                Missing.Message('x');
+                Unknown(2);
+                ""(3);
+                DoThing(4);
+            end;
+            local procedure DoThing(Value: Integer) begin end;
+        }"#;
+        assert_eq!(parameter_labels(src), ["Value:"]);
+    }
+
+    #[test]
+    fn viewport_clips_individual_arguments_and_return_types_in_utf16() {
+        let src = "codeunit 50100 Test\r\n{\r\n    procedure RunTest()\r\n    begin\r\n        Pick(/* 📦 */ 1, // comment\r\n            2); Pick(3, /* 🧾 */ 4);\r\n    end;\r\n    procedure Pick(A: Integer; B: Integer): Integer\r\n    begin\r\n        exit(A + B);\r\n    end;\r\n}";
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///tmp/view-test.al").unwrap();
+        ws.documents.open(uri.clone(), src.to_string()).unwrap();
+        let config = al_project::config::InlayHintConfig {
+            parameter_names: true,
+            return_types: true,
+        };
+        let pos = |line, character| Position { line, character };
+        let visible = |start, end| {
+            inlay_hints_with_config(&ws, &uri, Range { start, end }, &config)
+                .unwrap()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| {
+                    let AlInlayHintLabel::String(label) = h.label;
+                    (h.position, label)
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = pos(4, 22);
+        let second = pos(5, 12);
+        let third = pos(5, 21);
+        let fourth = pos(5, 33);
+        let returns = pos(7, 42);
+        assert_eq!(visible(first, second), [(first, "A:".into())]);
+        assert_eq!(visible(second, third), [(second, "B:".into())]);
+        assert_eq!(visible(third, fourth), [(third, "A:".into())]);
+        assert_eq!(visible(fourth, returns), [(fourth, "B:".into())]);
+        assert_eq!(visible(returns, pos(8, 0)), [(returns, ": Integer".into())]);
+        assert!(visible(first, first).is_empty());
+        assert!(visible(third, first).is_empty());
+        assert!(visible(pos(4, 23), pos(5, 0)).is_empty());
     }
 
     #[test]
@@ -1133,7 +813,8 @@ mod tests {
         add_parameter_hints(
             arg_list,
             &al_syntax::SourceLines::new(source),
-            &["Value".to_string()],
+            ["Value"],
+            &full_range(),
             &mut hints,
         );
         assert_eq!(hints.len(), 1, "Expected one parameter hint: {hints:?}");
@@ -1165,7 +846,8 @@ mod tests {
         add_parameter_hints(
             arg_list,
             &al_syntax::SourceLines::new(source),
-            &["Only".to_string()],
+            ["Only"],
+            &full_range(),
             &mut hints,
         );
         assert_eq!(
@@ -1173,203 +855,6 @@ mod tests {
             1,
             "Should emit only one hint for one known param: {hints:?}"
         );
-    }
-
-    #[test]
-    fn parse_type_string_quoted_subtype() {
-        // `Record "Sales Header"` → base "Record", subtype "Sales Header".
-        let (base, sub) = parse_type_string(r#"Record "Sales Header""#);
-        assert_eq!(base, "Record");
-        assert_eq!(sub, Some("Sales Header"));
-    }
-
-    #[test]
-    fn parse_type_string_unquoted_takes_first_word() {
-        // No quote → first whitespace-delimited token, no subtype.
-        let (base, sub) = parse_type_string("Integer");
-        assert_eq!(base, "Integer");
-        assert_eq!(sub, None);
-
-        let (base2, sub2) = parse_type_string("  Boolean  ");
-        assert_eq!(base2, "Boolean");
-        assert_eq!(sub2, None);
-    }
-
-    #[test]
-    fn parse_type_string_unterminated_quote_no_subtype() {
-        // An opening quote with no closing quote must not panic and yields no
-        // subtype; base is the text before the quote, trimmed.
-        let (base, sub) = parse_type_string(r#"Record "Unterminated"#);
-        assert_eq!(base, "Record");
-        assert_eq!(sub, None);
-    }
-
-    #[test]
-    fn score_overload_exact_arity_beats_excess_arity() {
-        // Exact arity match (+1000) must outscore an over-arity candidate (+100).
-        let exact = OverloadCandidate {
-            names: vec!["A".into()],
-            types: vec!["Integer".into()],
-        };
-        let excess = OverloadCandidate {
-            names: vec!["A".into(), "B".into()],
-            types: vec!["Integer".into(), "Integer".into()],
-        };
-        let arg_types = vec![Some(InferredType {
-            base: "Integer".into(),
-            subtype: None,
-        })];
-        assert!(
-            score_overload(&exact, &arg_types) > score_overload(&excess, &arg_types),
-            "exact-arity overload must score higher than an over-arity one"
-        );
-    }
-
-    #[test]
-    fn score_overload_subtype_match_adds_bonus() {
-        // Same base type, but only one candidate also matches the subtype; it
-        // must score 25 higher (the subtype bonus).
-        let with_sub = OverloadCandidate {
-            names: vec!["Rec".into()],
-            types: vec![r#"Record "Customer""#.into()],
-        };
-        let without_sub = OverloadCandidate {
-            names: vec!["Rec".into()],
-            types: vec![r#"Record "Vendor""#.into()],
-        };
-        let arg_types = vec![Some(InferredType {
-            base: "Record".into(),
-            subtype: Some("Customer".into()),
-        })];
-        assert_eq!(
-            score_overload(&with_sub, &arg_types) - score_overload(&without_sub, &arg_types),
-            25,
-            "matching subtype must add exactly the 25-point bonus"
-        );
-    }
-
-    #[test]
-    fn score_overload_fewer_params_than_args_no_arity_bonus() {
-        // Candidate with fewer params than args gets neither the exact (+1000)
-        // nor the over-arity (+100) bonus, and no per-arg type bonus past its
-        // param count.
-        let candidate = OverloadCandidate {
-            names: vec!["Only".into()],
-            types: vec!["Integer".into()],
-        };
-        let arg_types = vec![
-            Some(InferredType {
-                base: "Integer".into(),
-                subtype: None,
-            }),
-            Some(InferredType {
-                base: "Integer".into(),
-                subtype: None,
-            }),
-        ];
-        // Only the first arg's base matches (+50); no arity bonus.
-        assert_eq!(score_overload(&candidate, &arg_types), 50);
-    }
-
-    #[test]
-    fn overload_candidates_from_symbols_extracts_procedure_params() {
-        // A codeunit with a parameterized procedure must yield one candidate
-        // whose names/types come from the procedure's detail string.
-        let src = r#"codeunit 50100 Test
-{
-    procedure Add(First: Integer; Second: Integer): Integer
-    begin
-    end;
-}"#;
-        let (text, tree) = parse(src);
-        let symbols = doc_symbols(&text, &tree);
-        let candidates = overload_candidates_from_symbols(&symbols, "Add");
-        assert_eq!(candidates.len(), 1, "expected one Add overload");
-        assert_eq!(candidates[0].names, vec!["First", "Second"]);
-        assert_eq!(candidates[0].types, vec!["Integer", "Integer"]);
-    }
-
-    #[test]
-    fn overload_candidates_from_symbols_unknown_name_is_empty() {
-        let src = r#"codeunit 50100 Test
-{
-    procedure Add(First: Integer): Integer
-    begin
-    end;
-}"#;
-        let (text, tree) = parse(src);
-        let symbols = doc_symbols(&text, &tree);
-        let candidates = overload_candidates_from_symbols(&symbols, "DoesNotExist");
-        assert!(
-            candidates.is_empty(),
-            "no procedure named DoesNotExist exists, expected no candidates"
-        );
-    }
-
-    /// Build a single-argument call and return its first inferred argument type.
-    fn infer_single(src: &str) -> Option<InferredType> {
-        let (text, tree) = parse(src);
-        let source = text.as_bytes();
-        let resolver = al_syntax::TypeResolver::new(&tree, &text);
-        let arg_list = first_arg_list(tree.root_node()).expect("an argument list");
-        let pos = Position {
-            line: 0,
-            character: 0,
-        };
-        infer_argument_types(arg_list, source, &resolver, pos)
-            .into_iter()
-            .next()
-            .flatten()
-    }
-
-    #[test]
-    fn infer_argument_type_enum_scope_uses_left_of_double_colon() {
-        // `MyEnum::Value` infers base "MyEnum" from the text left of `::`.
-        let inferred = infer_single(
-            "codeunit 50100 Test\n{\n    procedure Caller()\n    begin\n        Foo(MyEnum::Value);\n    end;\n}",
-        )
-        .expect("enum scope should infer a type");
-        assert_eq!(inferred.base, "MyEnum");
-        assert_eq!(inferred.subtype, None);
-    }
-
-    #[test]
-    fn infer_argument_type_negative_integer() {
-        // A leading '-' must still be treated as a numeric literal (Integer).
-        let inferred = infer_single(
-            "codeunit 50100 Test\n{\n    procedure Caller()\n    begin\n        Foo(-7);\n    end;\n}",
-        )
-        .expect("negative number should infer a type");
-        assert_eq!(inferred.base, "Integer");
-    }
-
-    #[test]
-    fn infer_argument_type_negative_decimal() {
-        let inferred = infer_single(
-            "codeunit 50100 Test\n{\n    procedure Caller()\n    begin\n        Foo(-2.5);\n    end;\n}",
-        )
-        .expect("negative decimal should infer a type");
-        assert_eq!(inferred.base, "Decimal");
-    }
-
-    #[test]
-    fn extract_call_info_chained_member_receiver() {
-        // `Rec.Field.SetRange(1)` — the receiver before SetRange's call suffix
-        // is a member_suffix; extract_receiver_before must pull the member name.
-        let src = r#"codeunit 50100 Test
-{
-    procedure Caller(Rec: Record Customer)
-    begin
-        Rec.Name.SetRange(1);
-    end;
-}"#;
-        let (text, tree) = parse(src);
-        let source = text.as_bytes();
-        let arg_list = first_arg_list(tree.root_node()).expect("an argument list");
-        let parent = arg_list.parent().expect("a parent");
-        let info = extract_call_info(parent, source).expect("call info");
-        assert_eq!(info.0, "SetRange");
-        assert_eq!(info.1.as_deref(), Some("Name"));
     }
 
     /// A hint far down the file must get the column of its own line, not of
@@ -1404,7 +889,8 @@ mod tests {
         add_parameter_hints(
             arg_list,
             &lines,
-            &["First".to_string(), "Second".to_string()],
+            ["First", "Second"],
+            &full_range(),
             &mut hints,
         );
         assert_eq!(hints.len(), 2, "{hints:?}");
@@ -1416,24 +902,12 @@ mod tests {
     }
 
     #[test]
-    fn lookup_embedded_builtin_matches_language_data() {
-        // Don't hardcode a builtin name — discover one from LanguageData at
-        // runtime, then assert lookup_embedded_builtin returns exactly that
-        // function's parameter names. Unknown names must return None.
-        let first_builtin = al_syntax::language_data::builtin_functions()
-            .iter()
-            .find(|f| !f.parameters.is_empty());
-
-        if let Some(func) = first_builtin {
-            let expected: Vec<String> = func.parameters.iter().map(|p| p.name.clone()).collect();
-            let got = lookup_embedded_builtin(&func.name)
-                .expect("a known builtin must resolve to its parameter names");
-            assert_eq!(got, expected);
-        }
-
-        assert!(
-            lookup_embedded_builtin("ThisIsDefinitelyNotABuiltinFunction").is_none(),
-            "an unknown function name must not resolve to an embedded builtin"
+    fn embedded_builtin_preserves_parameter_names_without_a_symbol_package() {
+        let function = al_syntax::language_data::builtin_function_by_name("Message").unwrap();
+        let src = "codeunit 50100 Test { procedure RunTest() begin Message('Hello'); end; }";
+        assert_eq!(
+            parameter_labels(src),
+            [format!("{}:", function.parameters[0].name)]
         );
     }
 
@@ -1482,6 +956,44 @@ mod tests {
             vec!["First:".to_string(), "Second:".to_string()],
             "expected First:/Second: parameter hints end-to-end, got: {hints:?}"
         );
+    }
+
+    #[test]
+    fn qualified_package_calls_show_parameter_names_from_the_chosen_namespace() {
+        use al_symbols::{MethodSymbol, ObjectKind, ParameterSymbol, SymbolEntry};
+        let ws = Workspace::new();
+        let api = |id, namespace: &str, parameter: &str| SymbolEntry {
+            kind: ObjectKind::Codeunit,
+            id,
+            namespace: namespace.into(),
+            name: "Writer".into(),
+            package: namespace.into(),
+            methods: vec![MethodSymbol {
+                name: "Print".into(),
+                parameters: vec![ParameterSymbol {
+                    name: parameter.into(),
+                    type_name: "Integer".into(),
+                    is_var: false,
+                }],
+                return_type: None,
+                attributes: vec![],
+                is_local: false,
+            }],
+            ..Default::default()
+        };
+        ws.symbols
+            .add_entries(&[api(50112, "Draft", "Pages"), api(50113, "Live", "Copies")]);
+        let src = "codeunit 50100 UseWriter {
+            procedure RunJob()
+            var Device: Codeunit Live.Writer;
+            begin Device.Print(2); end;
+        }";
+        let uri = Url::parse("file:///UseWriter.al").unwrap();
+        ws.documents.open(uri.clone(), src.into()).unwrap();
+        let hints = inlay_hints(&ws, &uri, full_range()).unwrap().unwrap();
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let AlInlayHintLabel::String(label) = &hints[0].label;
+        assert_eq!(label, "Copies:");
     }
 
     #[test]

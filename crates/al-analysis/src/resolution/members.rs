@@ -5,6 +5,7 @@
 //! every `Record` carries, or from the CodeAnalysis builtin catalog. The order
 //! below is the order those sources are consulted.
 
+use al_syntax::binding::{self, RecordScope};
 use al_syntax::IdentifierText;
 use std::borrow::Cow;
 use tree_sitter::Tree;
@@ -20,7 +21,8 @@ use super::type_text::{
     split_last, strip_length,
 };
 use super::workspace_objects::{
-    receiver_object, workspace_extension_member, workspace_member, workspace_object_type,
+    page_source_table, receiver_targets, workspace_extension_member, workspace_member,
+    workspace_object_type, ObjectTarget,
 };
 use super::xml_doc::format_xml_doc;
 use super::{ResolvedMember, ResolvedMemberKind, ResolvedType};
@@ -69,13 +71,14 @@ pub(crate) fn builtin_for<'a>(
 pub(crate) fn builtin_methods<'a>(
     builtin: &'a al_semantic::BuiltinType,
     receiver: &'a ResolvedType,
+    target: al_types::app_json::Target,
 ) -> impl Iterator<Item = Cow<'a, al_semantic::BuiltinMethod>> + 'a {
     let static_access = receiver.type_name.ends_with("Class");
     let arguments = collection_arguments(&receiver.type_name);
     builtin
         .methods
         .iter()
-        .filter(move |method| method.is_static == static_access)
+        .filter(move |method| method.is_static == static_access && method.available_in(target))
         .map(move |method| {
             let Some((_, first, second)) = arguments else {
                 return Cow::Borrowed(method);
@@ -113,21 +116,40 @@ pub(crate) fn resolve_expression_type(
     expr: &str,
     position: Position,
 ) -> Result<Option<ResolvedType>, WorkspaceStateError> {
+    let resolver = al_syntax::TypeResolver::new(tree, text);
+    resolve_receiver(workspace, uri, &resolver, expr, position)
+}
+
+/// Reuse scope and line indexes across member lookups in one file snapshot.
+pub(crate) fn resolve_receiver(
+    workspace: &Workspace,
+    uri: &Url,
+    resolver: &al_syntax::TypeResolver<'_>,
+    expr: &str,
+    position: Position,
+) -> Result<Option<ResolvedType>, WorkspaceStateError> {
     let expr = expr.trim();
     if expr.is_empty() {
         tracing::debug!("resolve_type: empty expression");
         return Ok(None);
     }
 
-    if let Some((lhs, _)) = split_last(expr, "::") {
+    if let Some((lhs, rhs)) = split_last(expr, "::") {
+        // Enum::"Payment State" names the declared type, even when a
+        // system option or a local variable has the same display name.
+        if lhs.eq_ignore_ascii_case("enum") && !rhs.is_empty() {
+            return Ok(Some(ResolvedType {
+                type_name: "Enum".into(),
+                type_subtype: Some(rhs.unquote_identifier().into_owned()),
+            }));
+        }
         tracing::debug!(expr = %expr, lhs = %lhs, "resolve_type: scope split, recursing on lhs");
-        return resolve_expression_type(workspace, uri, text, tree, lhs, position);
+        return resolve_receiver(workspace, uri, resolver, lhs, position);
     }
 
     if let Some((lhs, rhs)) = split_last(expr, ".") {
         tracing::debug!(expr = %expr, lhs = %lhs, rhs = %rhs, "resolve_type: dot split, resolving receiver then member");
-        let Some(receiver) = resolve_expression_type(workspace, uri, text, tree, lhs, position)?
-        else {
+        let Some(receiver) = resolve_receiver(workspace, uri, resolver, lhs, position)? else {
             return Ok(None);
         };
         // A call step (`AsValue()`) resolves by its name to its return type.
@@ -147,7 +169,6 @@ pub(crate) fn resolve_expression_type(
     let explicitly_quoted = expr.starts_with('"');
     let decoded = expr.unquote_identifier();
     let expr = decoded.as_ref();
-    let resolver = al_syntax::TypeResolver::new(tree, text);
     if let Some(decl) = resolver.resolve_type(expr, position.into()) {
         tracing::debug!(
             expr = %expr,
@@ -157,23 +178,20 @@ pub(crate) fn resolve_expression_type(
         );
         return Ok(Some(ResolvedType {
             type_name: decl.type_name,
-            type_subtype: decl.type_subtype.or_else(|| {
-                // TypeResolver reads simple subtypes. A namespace-qualified
-                // subtype has a separate grammar node under the type.
-                let name = tree
-                    .root_node()
-                    .descendant_for_byte_range(decl.range.start_byte, decl.range.end_byte)?;
-                let declaration = al_syntax::binding::outermost_name(name).parent()?;
-                let ty = declaration
-                    .child_by_field_name("type")
-                    .or_else(|| declaration.child_by_field_name("return_type"))?;
-                let mut cursor = ty.walk();
-                let qualified = ty
-                    .named_children(&mut cursor)
-                    .find(|n| n.kind() == "qualified_name")?;
-                Some(qualified.utf8_text(text.as_bytes()).ok()?.to_string())
-            }),
+            type_subtype: decl.type_subtype,
         }));
+    }
+
+    // Rec in a page extension depends on another object. It still exists
+    // when the app requires explicit qualification of all record members.
+    if (expr.is_identifier("Rec") || expr.is_identifier("xRec")) && !explicitly_quoted {
+        if let Some(node) = resolver.node_at(position.into()) {
+            for scope in resolver.implicit_records(node) {
+                if let RecordScope::SourceTableOf(page) = scope {
+                    return Ok(page_source_table(workspace, uri, &page).map(record_type));
+                }
+            }
+        }
     }
 
     if let Some(path) = workspace.file_index.object_path(expr) {
@@ -253,39 +271,62 @@ pub(crate) fn package_object_matches(kind: al_symbols::ObjectKind, al_type: &str
         || al_syntax::object_kind_to_al_type(kind.al_keyword()).eq_ignore_ascii_case(expected)
 }
 
-/// Composed (base + extension) members of every object sharing `name`.
-///
-/// `get_by_name` returns only the entries indexed under `name` itself, which
-/// excludes the extension objects that add fields/methods/enum-values (they
-/// are indexed under their own names and tracked via the `extends` relation).
-/// For each non-extension entry we therefore pull the composed view from
-/// `get_composed_for_entry`, which merges the base with the extensions that
-/// target its package, so callers see extension-added members. Extension entries that
-/// happen to share the name are returned with their raw members (composition
-/// would return `None` for them).
+/// Look up an already decoded object name. Dots here are literal, including
+/// when the type syntax supplied a separate namespace.
+pub(super) fn packages_named(
+    workspace: &Workspace,
+    name: &str,
+    al_type: &str,
+) -> Vec<std::sync::Arc<al_symbols::SymbolEntry>> {
+    use al_symbols::source_availability::is_workspace_package;
+    let mut entries = workspace.symbols.get_by_name(name);
+    // The package index can contain stale workspace objects. Read those
+    // from the live file index, including unsaved declarations.
+    entries.retain(|entry| {
+        !is_workspace_package(&entry.package) && package_object_matches(entry.kind, al_type)
+    });
+    entries
+}
+
+/// The symbol index keys objects by their own name. A quoted AL name
+/// can itself contain dots, so try it intact before interpreting a prefix
+/// as a namespace. Never fall back to a different namespace after a miss.
+pub(crate) fn package_objects(
+    workspace: &Workspace,
+    name: &str,
+    al_type: &str,
+    caller: Option<&Url>,
+) -> Vec<std::sync::Arc<al_symbols::SymbolEntry>> {
+    package_entries(receiver_targets(workspace, caller, name, al_type)).collect()
+}
+
+fn package_entries(
+    targets: Vec<ObjectTarget>,
+) -> impl Iterator<Item = std::sync::Arc<al_symbols::SymbolEntry>> {
+    targets.into_iter().filter_map(|target| match target {
+        ObjectTarget::Package(entry) => Some(entry),
+        ObjectTarget::Source { .. } => None,
+    })
+}
+
+/// Members of each visible package type, including its package extensions.
+/// Workspace extensions are read from live source to reflect unsaved edits.
 pub(crate) fn composed_members_for(
     workspace: &Workspace,
     name: &str,
     al_type: &str,
+    caller: Option<&Url>,
 ) -> Vec<ComposedMembers> {
+    composed_for_targets(
+        workspace,
+        receiver_targets(workspace, caller, name, al_type),
+    )
+}
+
+fn composed_for_targets(workspace: &Workspace, targets: Vec<ObjectTarget>) -> Vec<ComposedMembers> {
     use al_symbols::source_availability::is_workspace_package;
     let mut out = Vec::new();
-    for entry in workspace.symbols.get_by_name(name) {
-        // The index's workspace entries change only on a call graph build, so
-        // after an edit they hold removed or renamed members. Callers read
-        // workspace objects and their extensions from source.
-        if is_workspace_package(&entry.package) || !package_object_matches(entry.kind, al_type) {
-            continue;
-        }
-        if entry.kind.is_extension() {
-            out.push(ComposedMembers {
-                package: entry.package.clone(),
-                methods: entry.methods.clone(),
-                fields: entry.fields.clone(),
-                enum_values: entry.enum_values.clone(),
-            });
-            continue;
-        }
+    for entry in package_entries(targets) {
         match workspace.symbols.get_composed_for_entry(&entry) {
             Some(composed)
                 if composed
@@ -363,6 +404,236 @@ fn record_system_field(receiver: &ResolvedType, member_name: &str) -> Option<Res
     })
 }
 
+/// A named column or control has its own identity. Its source can bind
+/// to the same record field as an explicit member access.
+pub(crate) enum AccessTarget {
+    SectionName,
+    Member {
+        receiver: ResolvedType,
+        name: String,
+        via: MemberAccess,
+    },
+}
+
+pub(crate) enum MemberAccess {
+    Explicit,
+    RecordField,
+    DataItemSource,
+    // A bare use can belong to any enclosing record. Keep the field
+    // selected while walking them, so the caller need not look it up again.
+    ScopedField(Box<ResolvedMember>),
+}
+
+impl MemberAccess {
+    pub(crate) fn resolve(
+        self,
+        workspace: &Workspace,
+        uri: &Url,
+        receiver: &ResolvedType,
+        name: &str,
+        arguments: Option<usize>,
+        position: Position,
+    ) -> Result<Option<ResolvedMember>, WorkspaceStateError> {
+        if let Self::ScopedField(field) = self {
+            return Ok(Some(*field));
+        }
+        let result = resolve_member_at(
+            workspace,
+            uri,
+            receiver,
+            name,
+            ProcedureLookup::Call(arguments),
+            Some(position),
+        )?;
+        Ok(result.filter(|m| {
+            matches!(self, Self::Explicit) || matches!(m.kind, ResolvedMemberKind::Field { .. })
+        }))
+    }
+
+    pub(crate) fn allows_local_source(&self) -> bool {
+        matches!(self, Self::DataItemSource)
+    }
+}
+
+pub(crate) fn record_type(table: String) -> ResolvedType {
+    ResolvedType {
+        type_name: "Record".into(),
+        type_subtype: Some(table),
+    }
+}
+
+/// Unqualified fields on pages and TableNo codeunits use the app default
+/// unless the object header overrides it. Data item scopes are independent.
+pub(crate) fn implicit_tables(
+    workspace: &Workspace,
+    uri: &Url,
+    resolver: &al_syntax::TypeResolver<'_>,
+    node: tree_sitter::Node<'_>,
+) -> Vec<String> {
+    let scopes = resolver.implicit_records(node);
+    if scopes.is_empty() {
+        return Vec::new();
+    }
+    let object = std::iter::once(node)
+        .chain(binding::ancestors(node))
+        .find(|n| n.kind() == "object_declaration");
+    let kind = object
+        .and_then(|n| n.child_by_field_name("kind"))
+        .map(|k| k.kind());
+    if matches!(kind, Some("kw_page" | "kw_pageextension" | "kw_codeunit")) {
+        let file = uri.to_file_path().ok();
+        let enabled = resolver
+            .implicit_with_override(node, || {
+                file.as_ref()
+                    .map(|path| workspace.file_index.preprocessor_symbols_for(path))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_else(|| {
+                !file.is_some_and(|path| workspace.file_index.no_implicit_with_for(&path))
+            });
+        if !enabled {
+            return Vec::new();
+        }
+    }
+    scopes
+        .into_iter()
+        .filter_map(|record| match record {
+            RecordScope::Table(table) => Some(table),
+            RecordScope::SourceTableOf(page) => page_source_table(workspace, uri, &page),
+            RecordScope::With(_) | RecordScope::Base(_) => None,
+        })
+        .collect()
+}
+
+pub(crate) fn access_target(
+    workspace: &Workspace,
+    uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    resolver: &al_syntax::TypeResolver<'_>,
+    node: tree_sitter::Node<'_>,
+    position: Position,
+) -> Result<Option<AccessTarget>, WorkspaceStateError> {
+    use al_syntax::binding::{dataitem_binding, DataItemBinding};
+    match dataitem_binding(node, text.as_bytes()) {
+        Some(DataItemBinding::Name) => return Ok(Some(AccessTarget::SectionName)),
+        Some(DataItemBinding::Source { table }) => {
+            return Ok(
+                al_syntax::node_text_clean(node, text.as_bytes()).map(|name| {
+                    AccessTarget::Member {
+                        receiver: ResolvedType {
+                            type_name: "Record".into(),
+                            type_subtype: Some(table),
+                        },
+                        name,
+                        via: MemberAccess::DataItemSource,
+                    }
+                }),
+            );
+        }
+        None => {}
+    }
+    // Sales.Validate(Name, Name) binds only the first argument to Sales.
+    // A codeunit can expose a procedure named Validate with ordinary values.
+    let source = text.as_bytes();
+    let name = binding::outermost_name(node);
+    if binding::is_page_control_name(name) {
+        return Ok(Some(AccessTarget::SectionName));
+    }
+    let mut field_receiver = None;
+    let mut implicit_argument = false;
+    if let Some(argument) = binding::field_argument(name, source) {
+        if let Some(expr) = argument.receiver_text(source) {
+            field_receiver = resolve_receiver(workspace, uri, resolver, expr, position)?
+                .filter(|ty| ty.type_name.is_identifier("Record") && ty.type_subtype.is_some());
+        } else {
+            implicit_argument = true;
+        }
+    } else if name.parent().is_some_and(|n| n.kind() == "key_field_list") {
+        field_receiver = al_syntax::binding::ancestors(name)
+            .find(|n| al_syntax::binding::is_table(*n))
+            .and_then(|table| al_syntax::binding::table_name(table, source))
+            .map(|table| ResolvedType {
+                type_name: "Record".into(),
+                type_subtype: Some(table),
+            });
+    }
+    if let Some(receiver) = field_receiver {
+        return Ok(
+            al_syntax::node_text_clean(name, source).map(|name| AccessTarget::Member {
+                receiver,
+                name,
+                via: MemberAccess::RecordField,
+            }),
+        );
+    }
+    if binding::is_bare_use(name, source) && !binding::is_call(name) {
+        if let Some(field_name) = al_syntax::node_text_clean(name, source) {
+            let field_on =
+                |receiver: ResolvedType| -> Result<Option<AccessTarget>, WorkspaceStateError> {
+                    let member = resolve_member(workspace, uri, &receiver, &field_name)?;
+                    Ok(member
+                        .filter(|m| matches!(m.kind, ResolvedMemberKind::Field { .. }))
+                        .map(|field| AccessTarget::Member {
+                            receiver,
+                            name: field_name.clone(),
+                            via: MemberAccess::ScopedField(Box::new(field)),
+                        }))
+                };
+            // An explicit with scope takes precedence over local variables.
+            for value in binding::with_records(name) {
+                let Ok(expr) = value.utf8_text(source) else {
+                    continue;
+                };
+                let Some(receiver) = resolve_receiver(workspace, uri, resolver, expr, position)?
+                    .filter(|ty| ty.type_name.is_identifier("Record"))
+                else {
+                    continue;
+                };
+                if let Some(target) = field_on(receiver)? {
+                    return Ok(Some(target));
+                }
+            }
+            // Locals precede the implicit record, globals follow it. A
+            // record's field argument bypasses locals: SetRange(Name, Name).
+            if implicit_argument
+                || resolver
+                    .resolve_type(&field_name, position.into())
+                    .is_none_or(|decl| {
+                        decl.scope == al_syntax::type_resolver::VariableScope::Global
+                    })
+            {
+                for table in implicit_tables(workspace, uri, resolver, name) {
+                    if let Some(target) = field_on(record_type(table))? {
+                        return Ok(Some(target));
+                    }
+                }
+            }
+        }
+    }
+    let Some(access) = super::access_path::access_path_at_node(node, text, position) else {
+        return Ok(None);
+    };
+    tracing::debug!(
+        receiver = %access.receiver, member = %access.member, kind = ?access.kind,
+        "resolving member access"
+    );
+    let parsed = super::access_path::Receiver::before_member(name);
+    let receiver = if let Some(chain) = parsed.filter(|_| access.kind == super::AccessKind::Member)
+    {
+        let site =
+            crate::queries::call_context::CallContext::new(workspace, uri, text, tree, position);
+        site.resolve_chain(chain)?
+    } else {
+        resolve_receiver(workspace, uri, resolver, &access.receiver, position)?
+    };
+    Ok(receiver.map(|receiver| AccessTarget::Member {
+        receiver,
+        name: access.member,
+        via: MemberAccess::Explicit,
+    }))
+}
+
 pub(crate) fn resolve_member(
     workspace: &Workspace,
     uri: &Url,
@@ -381,15 +652,14 @@ pub(crate) fn resolve_member(
 
 /// `target_name` is decoded by the access path. A quote at either end is
 /// part of the name, even when it is the last character of a method name.
-/// `line` is the access's line in `uri`, which tells two objects of one
-/// file apart.
+/// The access position distinguishes objects that share a line in one file.
 pub(crate) fn resolve_member_at(
     workspace: &Workspace,
     uri: &Url,
     receiver: &ResolvedType,
     target_name: &str,
     lookup: ProcedureLookup,
-    line: Option<u32>,
+    position: Option<Position>,
 ) -> Result<Option<ResolvedMember>, WorkspaceStateError> {
     let cache = workspace
         .semantic_cache
@@ -400,7 +670,7 @@ pub(crate) fn resolve_member_at(
     let caller_path = uri.to_file_path().ok();
     let caller = caller_path
         .as_deref()
-        .map(|path| super::workspace_objects::Caller { path, line });
+        .map(|path| super::workspace_objects::Caller { path, position });
     let result = (|| {
         tracing::debug!(
             receiver = %receiver.type_name,
@@ -410,16 +680,16 @@ pub(crate) fn resolve_member_at(
         );
 
         if let Some(subtype) = receiver.type_subtype.as_deref() {
-            if let Some((path, object_name)) =
-                receiver_object(workspace, Some(uri), subtype, &receiver.type_name)
-            {
+            let targets = receiver_targets(workspace, Some(uri), subtype, &receiver.type_name);
+            if let Some((path, object)) = targets.iter().find_map(ObjectTarget::source) {
+                let object_name = &object.name;
                 // An object declared in two files gets the caller's own file
                 // first, then the first of the others, by path, that has the
                 // member.
                 let mut paths = super::workspace_objects::duplicate_declarations(
                     workspace,
-                    &path,
-                    &object_name,
+                    path,
+                    object_name,
                     &receiver.type_name,
                 );
                 if let Some(own) = paths
@@ -429,11 +699,16 @@ pub(crate) fn resolve_member_at(
                     paths[..=own].rotate_right(1);
                 }
                 for path in paths {
+                    let Some(info) = workspace.file_index.object_info_named(
+                        &path,
+                        object_name,
+                        Some(&object.kind),
+                    ) else {
+                        continue;
+                    };
                     if let Some(member) =
-                        workspace_member(workspace, &path, target_name, lookup, caller, |object| {
-                            object.name.is_identifier(&object_name)
-                        })
-                        .ok()?
+                        workspace_member(workspace, &path, target_name, lookup, caller, info.range)
+                            .ok()?
                     {
                         tracing::debug!(
                             member = %target_name,
@@ -450,6 +725,7 @@ pub(crate) fn resolve_member_at(
                 workspace,
                 &receiver.type_name,
                 subtype,
+                &targets,
                 target_name,
                 lookup,
                 caller,
@@ -465,7 +741,7 @@ pub(crate) fn resolve_member_at(
                 return Some(member);
             }
 
-            for members in composed_members_for(workspace, subtype, &receiver.type_name) {
+            for members in composed_for_targets(workspace, targets) {
                 let ComposedMembers {
                     package,
                     methods,
@@ -553,7 +829,7 @@ pub(crate) fn resolve_member_at(
         }
 
         if let Some(builtin) = builtin_for(&cache, receiver) {
-            for method in builtin_methods(builtin, receiver) {
+            for method in builtin_methods(builtin, receiver, super::target_for(workspace, uri)) {
                 if method.name.is_identifier(target_name) {
                     tracing::debug!(
                         member = %target_name,
@@ -593,6 +869,7 @@ pub(crate) fn resolve_member_at(
 /// Resolve ALL overloads of a builtin method for hover/signature display.
 pub(crate) fn resolve_builtin_overloads(
     workspace: &Workspace,
+    uri: &Url,
     receiver: &ResolvedType,
     target_name: &str,
 ) -> Result<Vec<ResolvedMember>, WorkspaceStateError> {
@@ -604,7 +881,7 @@ pub(crate) fn resolve_builtin_overloads(
             component: "semantic_cache",
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
-        for method in builtin_methods(builtin, receiver) {
+        for method in builtin_methods(builtin, receiver, super::target_for(workspace, uri)) {
             if method.name.is_identifier(target_name) {
                 results.push(ResolvedMember {
                     name: method.name.clone(),
@@ -636,6 +913,60 @@ mod tests {
         builtin_method, field, resolve_expression_type, resolve_member, table_entry,
         table_ext_entry, workspace_with,
     };
+
+    #[test]
+    fn qualified_package_receivers_match_only_the_selected_namespace() {
+        use crate::resolution::test_support::completion_items_for_receiver;
+        let mut accounts = table_entry(18, "Customer", vec![field(2, "Name", "Text[100]")]);
+        accounts.namespace = "Microsoft.Sales.Customer".into();
+        let mut unrelated = table_entry(50120, "Customer", vec![field(3, "Noise", "Integer")]);
+        unrelated.namespace = "Sample.Test".into();
+        let ws = workspace_with(vec![unrelated, accounts]);
+        let uri = Url::parse("file:///UseCustomer.al").unwrap();
+        let receiver = parse_type_expr("Record microsoft.Sales.customer.Customer");
+        let labels = |receiver: &ResolvedType| {
+            completion_items_for_receiver(&ws, receiver)
+                .into_iter()
+                .map(|item| item.label)
+                .collect::<Vec<_>>()
+        };
+        let actual = labels(&receiver);
+        assert!(actual.iter().any(|name| name == "Name"), "{actual:?}");
+        assert!(!actual.iter().any(|name| name == "Noise"));
+        assert_eq!(
+            resolve_member(&ws, &uri, &receiver, "Name")
+                .unwrap()
+                .type_info
+                .unwrap()
+                .type_name,
+            "Text[100]"
+        );
+        let missing = parse_type_expr("Record Wrong.Area.Customer");
+        assert!(resolve_member(&ws, &uri, &missing, "Name").is_none());
+        assert!(!labels(&missing)
+            .iter()
+            .any(|name| name == "Noise" || name == "Name"));
+    }
+
+    #[test]
+    fn qualified_package_lookups_preserve_quotes_and_literal_dots() {
+        let mut namespaced =
+            table_entry(50100, "Sales. \"Memo\"", vec![field(1, "Correct", "Date")]);
+        namespaced.namespace = "Sample.Sales".into();
+        let literal = table_entry(50101, "Sales.Memo", vec![field(2, "Literal", "Code")]);
+        let ws = workspace_with(vec![namespaced, literal]);
+        let uri = Url::parse("file:///UseMemo.al").unwrap();
+        for (ty, field) in [
+            (r#"Record Sample.Sales."Sales. ""Memo""""#, "Correct"),
+            (r#"Record "Sales.Memo""#, "Literal"),
+        ] {
+            let receiver = parse_type_expr(ty);
+            assert!(
+                resolve_member(&ws, &uri, &receiver, field).is_some(),
+                "{ty} {receiver:?}"
+            );
+        }
+    }
 
     #[test]
     fn resolve_member_finds_extension_added_field() {
@@ -739,7 +1070,7 @@ mod tests {
         let workspace = Workspace::new();
         workspace.symbols.load_packages(&[&p1, &p2, &p3]).unwrap();
 
-        let members = composed_members_for(&workspace, "Setup", "Record");
+        let members = composed_members_for(&workspace, "Setup", "Record", None);
         assert_eq!(members.len(), 2);
         let field_names = |package: &str| -> Vec<String> {
             let mut names: Vec<String> = members

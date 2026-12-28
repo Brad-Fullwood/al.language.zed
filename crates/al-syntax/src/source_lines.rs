@@ -47,13 +47,7 @@ impl<'a> SourceLines<'a> {
         #[cfg(test)]
         SCANNED_BYTES.with(|scanned| scanned.set(scanned.get() + source.len()));
         let starts = std::iter::once(0)
-            .chain(
-                source
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, &byte)| byte == b'\n')
-                    .map(|(index, _)| index + 1),
-            )
+            .chain(memchr::memchr_iter(b'\n', source).map(|index| index + 1))
             .collect();
         Self { source, starts }
     }

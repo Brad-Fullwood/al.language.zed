@@ -7,7 +7,7 @@ use al_syntax::IdentifierText;
 /// Populate call graph edges for a single procedure.
 ///
 /// Extracts call sites from the procedure body, then:
-/// - `BareCall` → resolves against the same object's methods in `insight`.
+/// - `BareCall` → checks the page's implicit record before the object.
 /// - `MemberCall` → resolves object against `symbols`, then finds method in `insight`.
 /// - `RecordOp` (any `RunTrigger`) → resolves variable to table via `var_types`,
 ///   then finds the table's `OnBefore{Op}Event` / `OnAfter{Op}Event` in `insight`.
@@ -28,8 +28,9 @@ pub fn populate_call_edges_for_procedure(
     insight: &InsightGraph,
     call_graph: &mut CallGraph,
 ) {
-    populate_call_edges_in_object(
+    populate_declarations(
         tree.root_node(),
+        Some(tree),
         source,
         object_kind,
         object_name,
@@ -57,14 +58,43 @@ pub fn populate_call_edges_in_object(
     insight: &InsightGraph,
     call_graph: &mut CallGraph,
 ) {
+    populate_declarations(
+        object_node,
+        None,
+        source,
+        object_kind,
+        object_name,
+        procedure_name,
+        symbols,
+        insight,
+        call_graph,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_declarations<'a>(
+    object_node: tree_sitter::Node<'a>,
+    tree: Option<&'a tree_sitter::Tree>,
+    source: &'a str,
+    object_kind: ObjectKind,
+    object_name: &str,
+    procedure_name: &str,
+    symbols: &SymbolIndex,
+    insight: &InsightGraph,
+    call_graph: &mut CallGraph,
+) {
     let key = procedure_name.identifier_key();
     for node in find_procedures_in_node(object_node, source.as_bytes(), &key) {
         let Some(object) = enclosing_object(node) else {
             continue;
         };
+        let scope = match tree {
+            Some(tree) => ObjectScope::from_tree(object, tree, source, None),
+            None => ObjectScope::new(object, source),
+        };
         populate_call_edges_from_nodes(
             &[node],
-            &ObjectScope::new(object, source),
+            &scope,
             object_kind,
             object_name,
             procedure_name,
@@ -158,6 +188,9 @@ pub struct ProcedureCalls {
     /// The bare names that can be calls without an argument list.
     #[serde(default)]
     pub bare_uses: Box<[BareUses]>,
+    /// Sorted indices into `call_sites` where a bare call can use the page record.
+    #[serde(default)]
+    pub implicit_calls: Box<[usize]>,
 }
 
 /// Bare names without an argument list that share the records which come
@@ -229,6 +262,7 @@ pub struct ObjectScope<'a> {
     object: tree_sitter::Node<'a>,
     source: &'a str,
     names: ObjectNames<'a>,
+    implicit_page: bool,
     record_vars: HashMap<String, String>,
     object_vars: HashMap<String, String>,
     object_var_kinds: std::collections::BTreeMap<String, ObjectKind>,
@@ -245,10 +279,49 @@ impl<'a> ObjectScope<'a> {
             object,
             source,
             names: ObjectNames::new(object, source),
+            implicit_page: false,
             record_vars,
             object_vars,
             object_var_kinds,
         }
+    }
+
+    pub(super) fn from_tree(
+        object: tree_sitter::Node<'a>,
+        tree: &'a tree_sitter::Tree,
+        source: &'a str,
+        file: Option<(&FileIndex, &Path)>,
+    ) -> Self {
+        Self::with_settings(
+            object,
+            tree,
+            source,
+            || {
+                file.map(|(index, path)| index.preprocessor_symbols_for(path))
+                    .unwrap_or_default()
+            },
+            || !file.is_some_and(|(index, path)| index.no_implicit_with_for(path)),
+        )
+    }
+
+    pub(super) fn with_settings(
+        object: tree_sitter::Node<'a>,
+        tree: &'a tree_sitter::Tree,
+        source: &'a str,
+        symbols: impl FnOnce() -> Arc<[String]>,
+        default: impl FnOnce() -> bool,
+    ) -> Self {
+        let mut scope = Self::new(object, source);
+        if matches!(
+            object.child_by_field_name("kind").map(|kind| kind.kind()),
+            Some("kw_page" | "kw_pageextension")
+        ) {
+            let resolver = al_syntax::TypeResolver::new(tree, source);
+            scope.implicit_page = resolver
+                .implicit_with_override(object, symbols)
+                .unwrap_or_else(default);
+        }
+        scope
     }
 }
 
@@ -257,7 +330,7 @@ impl ProcedureCalls {
     /// and in properties that take an expression, such as `CaptionClass`.
     pub fn from_object_heads(scope: &ObjectScope<'_>) -> Self {
         Self::new(
-            head_call_sites(scope.object, scope.source),
+            section_sites(scope.object, scope.source, scope.implicit_page),
             scope.names.in_heads(),
             scope.record_vars.clone(),
             scope.object_vars.clone(),
@@ -284,7 +357,7 @@ impl ProcedureCalls {
         // the variable name happened to equal a real object name.
         object_vars.extend(procedure_object_var_types_in_node(proc_node, source));
         Self::new(
-            call_sites_in_node(proc_node, source),
+            declaration_sites(proc_node, source, scope.implicit_page),
             scope.names.in_declaration(proc_node),
             record_vars,
             object_vars,
@@ -294,7 +367,7 @@ impl ProcedureCalls {
     }
 
     fn new(
-        call_sites: Vec<CallSite>,
+        (call_sites, implicit_calls): (Vec<CallSite>, Vec<usize>),
         implicit: Vec<ImplicitCall<'_>>,
         record_vars: HashMap<String, String>,
         object_vars: HashMap<String, String>,
@@ -318,6 +391,7 @@ impl ProcedureCalls {
                 .collect(),
             member_uses,
             bare_uses,
+            implicit_calls: implicit_calls.into_boxed_slice(),
         }
     }
 }
@@ -454,9 +528,33 @@ fn resolve_calls_from(
         found: HashMap::new(),
     };
 
-    for site in &calls.call_sites {
+    for (index, site) in calls.call_sites.iter().enumerate() {
         match site {
             CallSite::BareCall { name } => {
+                // An argument list still calls the record method when a
+                // parameter has that name. Only a missing method falls
+                // through to a procedure or publisher on the page.
+                if own_table.is_some()
+                    && calls.implicit_calls.binary_search(&index).is_ok()
+                    && !al_syntax::language_data::is_record_method(name)
+                    && !al_syntax::language_data::is_builtin_function(name)
+                {
+                    let targets = receivers.targets("Rec");
+                    if let Some(target) =
+                        unique_record_method(object_kind, object_name, &targets, name, symbols)
+                    {
+                        if link_member(
+                            caller_id,
+                            std::slice::from_ref(target),
+                            name,
+                            symbols,
+                            insight,
+                            call_graph,
+                        ) {
+                            continue;
+                        }
+                    }
+                }
                 let name_lower = name.as_str().identifier_key();
                 let obj_lower = object_name.identifier_key();
                 let callee_key =
@@ -668,6 +766,47 @@ impl Receivers<'_> {
             RecordScope::Base(base) => record_targets(base, self.symbols).into(),
         }
     }
+}
+
+/// The graph keys omit the package. Do not pick a method from one of
+/// several same-named tables, or guess between competing extensions.
+fn unique_record_method<'a>(
+    kind: ObjectKind,
+    object: &str,
+    targets: &'a [(ObjectKind, String)],
+    name: &str,
+    symbols: &SymbolIndex,
+) -> Option<&'a (ObjectKind, String)> {
+    let unique = |kind, object: &str| {
+        let mut entries = symbols
+            .get_by_name(object)
+            .into_iter()
+            .filter(|entry| entry.kind == kind);
+        let entry = entries.next()?;
+        entries.next().is_none().then_some(entry)
+    };
+    let owner = unique(kind, object)?;
+    if kind == ObjectKind::PageExtension {
+        unique(
+            ObjectKind::Page,
+            &owner.extends.as_deref()?.unquote_identifier(),
+        )?;
+    }
+    let mut found = None;
+    for target in targets {
+        let entry = unique(target.0, &target.1)?;
+        if entry
+            .methods
+            .iter()
+            .any(|method| !method.is_local && method.name.is_identifier(name))
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(target);
+        }
+    }
+    found
 }
 
 /// Whether one of the tables `targets` has a field `name`.
@@ -1055,7 +1194,7 @@ pub fn populate_workspace_call_edges(
 
         let procedures = collect_procedure_names_from_tree(node, source.as_bytes());
         let declarations = procedures_by_name(node, source.as_bytes());
-        let scope = ObjectScope::new(node, source);
+        let scope = ObjectScope::from_tree(node, tree, source, Some((file_index, path)));
         for proc_name in procedures {
             let proc_id =
                 callable_node_id(insight, ok, &info.name, &proc_name).ok_or_else(|| {
@@ -1130,7 +1269,7 @@ pub fn resolve_all_workspace_call_edges(
 
         let procedures = collect_procedure_names_from_tree(node, source.as_bytes());
         let declarations = procedures_by_name(node, source.as_bytes());
-        let scope = ObjectScope::new(node, source);
+        let scope = ObjectScope::from_tree(node, tree, source, Some((file_index, &path)));
         for proc_name in procedures {
             let proc_id =
                 callable_node_id(insight, ok, &info.name, &proc_name).ok_or_else(|| {

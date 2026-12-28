@@ -840,3 +840,34 @@ codeunit 50101 B
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].range.start, at(source, "P(b: Text)"));
 }
+
+#[test]
+fn unresolved_names_do_not_treat_another_use_as_a_declaration() {
+    let ws = Workspace::new();
+    let table = open(
+        &ws,
+        "Customer",
+        "table 50101 Customer { fields { field(1; Name; Text[100]) {} } }",
+    );
+    let source = "codeunit 50100 Caller {
+        procedure Show()
+        var Current: Record Customer;
+        begin
+            Message(Current.Name);
+            Message(Name);
+            Message(Name, 1);
+        end;
+    }";
+    let uri = open(&ws, "Caller", source);
+    for needle in ["Name);\n            Message(Name, 1)", "Name, 1"] {
+        let site = at(source, needle);
+        assert!(definition(&ws, &uri, site).unwrap().is_none(), "{needle}");
+        assert!(references(&ws, &uri, site, true).unwrap().is_empty());
+        assert!(prepare_rename(&ws, &uri, site).is_none());
+        assert!(rename(&ws, &uri, site, "FullName").unwrap().is_none());
+    }
+    let member = at(source, "Name);");
+    let target = definition(&ws, &uri, member).unwrap().unwrap();
+    assert_eq!(target[0].uri, table);
+    assert_eq!(references(&ws, &uri, member, true).unwrap().len(), 2);
+}

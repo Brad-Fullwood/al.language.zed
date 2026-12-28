@@ -119,6 +119,20 @@ pub fn object_call_rows(
     insight: &InsightGraph,
     sink: &mut CallRowSink,
 ) -> ObjectCallRows {
+    object_call_rows_with_index(None, path, info, entry, symbols, insight, sink)
+}
+
+/// As [`object_call_rows`], applying the owning app's implicit-with setting
+/// and conditional compilation symbols when the file index is available.
+pub fn object_call_rows_with_index(
+    index: Option<&FileIndex>,
+    path: &Path,
+    info: &al_source::file_index::CachedObjectInfo,
+    entry: &(String, tree_sitter::Tree),
+    symbols: &SymbolIndex,
+    insight: &InsightGraph,
+    sink: &mut CallRowSink,
+) -> ObjectCallRows {
     let (source, tree) = (entry.0.as_str(), &entry.1);
     let node = object_node(tree, info);
     let mut score = 0;
@@ -127,7 +141,8 @@ pub fn object_call_rows(
         Err(_) => ObjectBody::UnknownKind(info.kind.clone()),
         Ok(kind) => {
             let declarations = procedures_by_name(node, source.as_bytes());
-            let scope = ObjectScope::new(node, source);
+            let scope =
+                ObjectScope::from_tree(node, tree, source, index.map(|index| (index, path)));
             let mut resolved = std::collections::HashSet::new();
             let procedures = collect_procedure_names_from_tree(node, source.as_bytes())
                 .into_iter()
@@ -390,6 +405,8 @@ codeunit 50102 "Subscriber"
     trigger OnDelete()
     begin
     end;
+
+    procedure SaveValue() begin end;
 }"#,
         ),
         (
@@ -410,6 +427,7 @@ codeunit 50102 "Subscriber"
                 begin
                     Helper.Run();
                     Rec.Modify();
+                    SaveValue();
                 end;
             }
         }
@@ -442,7 +460,15 @@ codeunit 50102 "Subscriber"
             .into_iter()
             .map(|(path, info)| {
                 let entry = index.cached_parse_entry(&path).unwrap();
-                object_call_rows(&path, &info, &entry, symbols, insight, &mut sink)
+                object_call_rows_with_index(
+                    Some(index),
+                    &path,
+                    &info,
+                    &entry,
+                    symbols,
+                    insight,
+                    &mut sink,
+                )
             })
             .collect()
     }

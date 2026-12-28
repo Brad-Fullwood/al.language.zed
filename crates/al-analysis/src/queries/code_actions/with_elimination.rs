@@ -1,129 +1,30 @@
 //! With-statement elimination source action.
 
-use al_syntax::IdentifierText;
+use crate::resolution::{self, ResolvedMemberKind};
+use al_syntax::{binding, IdentifierText};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use url::Url;
 
 use super::{detect_indent, single_edit_ws};
 use super::{CodeActionEntry, CodeActionKind, Range, TextEdit};
 use al_workspace::Workspace;
 
-/// Collect every field name reachable through `record_var`'s table.
-///
-/// This must include the fields contributed by *table extensions* of that
-/// table: after the `with` is removed those fields are just as unqualified as
-/// the base table's, and leaving them alone produced code that no longer
-/// compiles. Base-table fields come first, then each extension's, and duplicate
-/// names (a base field re-listed by an extension) are collapsed.
-fn resolve_with_field_names(
-    workspace: &Workspace,
-    tree: &tree_sitter::Tree,
-    text: &str,
-    record_var: &str,
-) -> Vec<String> {
-    let source = text.as_bytes();
-    let table_name = find_record_type_for_var(tree.root_node(), source, record_var);
-    let table_name = match table_name {
-        Some(t) => t,
-        None => return Vec::new(),
-    };
-
-    let mut names: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut push_fields = |fields: &[al_symbols::FieldSymbol], names: &mut Vec<String>| {
-        for field in fields {
-            if field.name.is_empty() {
-                continue;
-            }
-            if seen.insert(field.name.to_lowercase()) {
-                names.push(field.name.clone());
-            }
-        }
-    };
-
-    for entry in &workspace.symbols.get_by_name(&table_name) {
-        if entry.kind == al_symbols::ObjectKind::Table {
-            push_fields(&entry.fields, &mut names);
-        }
-    }
-    for entry in &workspace.symbols.get_extensions_of(&table_name) {
-        if entry.kind == al_symbols::ObjectKind::TableExtension {
-            push_fields(&entry.fields, &mut names);
-        }
-    }
-    if names.is_empty() {
-        // Fall back to a directly named tableextension entry (some symbol
-        // sources record the extension under its own name only).
-        for entry in &workspace.symbols.get_by_name(&table_name) {
-            if entry.kind == al_symbols::ObjectKind::TableExtension {
-                push_fields(&entry.fields, &mut names);
-            }
-        }
-    }
-
-    names
-}
-
-fn find_record_type_for_var(
-    root: tree_sitter::Node,
-    source: &[u8],
-    var_name: &str,
-) -> Option<String> {
-    let var_lower = var_name.to_lowercase();
-    find_record_type_recursive(root, source, &var_lower)
-}
-
-fn find_record_type_recursive(
-    root: tree_sitter::Node,
-    source: &[u8],
-    var_lower: &str,
-) -> Option<String> {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let kind = node.kind();
-
-        if kind == "regular_variable_declaration" || kind == "parameter" {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                if let Ok(name_text) = name_node.utf8_text(source) {
-                    let name_clean = name_text.unquote_identifier();
-                    if name_clean.to_lowercase() == *var_lower {
-                        if let Some(type_node) = node.child_by_field_name("type") {
-                            return extract_record_subtype(type_node, source);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
-    }
-
-    None
-}
-
-fn extract_record_subtype(type_node: tree_sitter::Node, source: &[u8]) -> Option<String> {
-    let mut found_record_kw = false;
-    let mut cursor = type_node.walk();
-    for child in type_node.children(&mut cursor) {
-        let kind = child.kind();
-        if !found_record_kw {
-            if kind.starts_with("kw_") || kind == "identifier" || kind == "name_or_keyword" {
-                if let Ok(text) = child.utf8_text(source) {
-                    if text.trim().to_lowercase() == "record" {
-                        found_record_kw = true;
-                    }
-                }
-            }
-        } else {
-            if let Ok(text) = child.utf8_text(source) {
-                let trimmed = text.unquote_identifier();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-    }
-    None
+/// Member resolution handles composed tables. Some symbol sources only
+/// supply extension entries, with no base table to compose them against.
+fn extension_fields(workspace: &Workspace, table: &str) -> HashSet<String> {
+    let named = workspace.symbols.get_by_name(table);
+    let extensions = workspace.symbols.get_extensions_of(table);
+    let fallback = extensions.is_empty()
+        && !named
+            .iter()
+            .any(|entry| entry.kind == al_symbols::ObjectKind::Table);
+    extensions
+        .iter()
+        .chain(named.iter().filter(|_| fallback))
+        .filter(|entry| entry.kind == al_symbols::ObjectKind::TableExtension)
+        .flat_map(|entry| &entry.fields)
+        .map(|field| field.name.identifier_key())
+        .collect()
 }
 
 /// [`source_action_eliminate_with_in`] with the document's current text and tree, for tests.
@@ -134,10 +35,9 @@ pub(super) fn source_action_eliminate_with(
     text: &str,
     range: Range,
 ) -> Option<CodeActionEntry> {
-    match al_source::parsing::get_or_parse(&workspace.documents, uri) {
-        Some((_, tree)) => source_action_eliminate_with_in(workspace, uri, text, &tree, range),
-        None => None,
-    }
+    let (_, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
+    let cursor = super::ActionCursor::at(text, range.start)?;
+    source_action_eliminate_with_in(workspace, uri, text, &tree, cursor.point)
 }
 
 /// Eliminate a `with` statement by qualifying field references with the record variable.
@@ -148,47 +48,127 @@ pub(super) fn source_action_eliminate_with_in(
     uri: &Url,
     text: &str,
     tree: &tree_sitter::Tree,
-    range: Range,
+    point: tree_sitter::Point,
 ) -> Option<CodeActionEntry> {
     let root = tree.root_node();
     let source = text.as_bytes();
-
-    // LSP positions use UTF-16 code units; tree-sitter uses byte offsets.
-    let cursor_line = text.lines().nth(range.start.line as usize)?;
-    let col_bytes =
-        crate::resolution::utf16_col_to_byte_offset(cursor_line, range.start.character as usize);
-    let point = tree_sitter::Point::new(range.start.line as usize, col_bytes);
     let with_node = find_with_at_point(root, point)?;
 
     let value_node = with_node.child_by_field_name("value")?;
-    let record_var = value_node.utf8_text(source).ok()?.trim().to_string();
-    if record_var.is_empty() {
+    let record_var = value_node.utf8_text(source).ok()?;
+    let body = with_node.child_by_field_name("body")?;
+    // Repeating an expression can repeat a call. Only duplicate a simple receiver.
+    let mut simple_receiver = false;
+    al_syntax::walk_tree(value_node, &mut |node| {
+        simple_receiver |=
+            binding::is_name_node(node) && node.byte_range() == value_node.byte_range();
+    });
+    if !simple_receiver
+        || with_node.has_error()
+        || al_syntax::has_ancestor_kind(with_node, "with_statement")
+    {
         return None;
     }
 
-    let body_node = with_node.child_by_field_name("body")?;
+    // Keep the original block, including its exact whitespace, when flattening
+    // would discard comments or change the contents of a verbatim string.
+    let mut preserve = false;
+    if !al_syntax::walk_tree_until(with_node, &mut |node| {
+        match node.kind() {
+            "with_statement" if node != with_node => return false,
+            "comment" if node.start_byte() < body.start_byte() => return false,
+            "comment" | "verbatim_string" => preserve = true,
+            _ => {}
+        }
+        true
+    }) {
+        return None;
+    }
 
-    let (body_text, is_begin_end) = extract_with_body(body_node, source);
-
-    let indent = detect_indent(text, with_node.start_position().row as u32);
-
-    let field_names = resolve_with_field_names(workspace, tree, text, &record_var);
-    let own_procedures = collect_own_procedure_names(root, source);
-
-    let keep_block = is_begin_end && fills_a_single_statement_slot(with_node);
-    // Only a flattened block hands its last `;` back to the source; a kept
-    // block ends with `end`, which the source `;` then terminates.
-    let drop_trailing_semicolon =
-        is_begin_end && !keep_block && followed_by_semicolon(text, with_node);
-    let qualified_body = qualify_with_references(
-        &body_text,
-        &record_var,
-        &indent,
-        &field_names,
-        &own_procedures,
-        keep_block,
-        drop_trailing_semicolon,
-    );
+    let resolver = al_syntax::TypeResolver::new(tree, text);
+    let at = al_syntax::ts_range_to_syntax(&value_node.range(), source).start;
+    let receiver =
+        resolution::members::resolve_receiver(workspace, uri, &resolver, record_var, at.into())
+            .ok()?;
+    let fields = receiver
+        .as_ref()
+        .and_then(|r| r.type_subtype.as_deref())
+        .map(|table| extension_fields(workspace, table))
+        .unwrap_or_default();
+    let object = al_syntax::find_ancestor(with_node, |n| n.kind() == "object_declaration")?;
+    let own = collect_own_procedure_names(object, source);
+    let outer_record =
+        binding::is_table(object) || !resolver.implicit_records(with_node).is_empty();
+    let mut members: HashMap<String, Option<ResolvedMemberKind>> = HashMap::new();
+    let builtins = crate::queries::signature::builtin_types(workspace).ok()?;
+    let target_kind = resolution::target_for(workspace, uri);
+    let target = if preserve {
+        body
+    } else {
+        statement_list(body).unwrap_or(body)
+    };
+    let qualified = qualify_names(target, text, record_var, |node, name, call, assignment| {
+        // Only a record method takes a field designator. A codeunit's
+        // Validate(Name) reads Name as an ordinary value in the with scope.
+        if let Some(argument) = binding::field_argument(node, source) {
+            let callee = if let Some(expr) = argument.receiver_text(source) {
+                resolution::members::resolve_receiver(workspace, uri, &resolver, expr, at.into())
+                    .ok()??
+            } else {
+                receiver.clone()?
+            };
+            if callee.type_name.is_identifier("Record") {
+                return Some(false);
+            }
+        }
+        let key = name.identifier_key();
+        if let Some(receiver) = &receiver {
+            let kind = match members.entry(key.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let member = resolution::resolve_member(workspace, uri, receiver, name).ok()?;
+                    entry.insert(member.map(|m| m.kind))
+                }
+            };
+            match kind.as_ref() {
+                Some(
+                    ResolvedMemberKind::Procedure { .. } | ResolvedMemberKind::BuiltinMethod { .. },
+                ) => {
+                    // Overload selection between a table and page procedure
+                    // requires more than matching the method name.
+                    return (!own.contains(&key)).then_some(true);
+                }
+                Some(ResolvedMemberKind::Field { .. }) if !call => return Some(true),
+                _ => {}
+            }
+        }
+        if fields.contains(&key) && !call {
+            return Some(true);
+        }
+        // Without symbols the structural fallback is safe only when no
+        // enclosing record can supply the assignment target or method.
+        let unresolved_assignment = assignment && resolver.resolve_type(name, at).is_none();
+        let unresolved_call = call
+            && !own.contains(&key)
+            && !resolution::globals::functions(&builtins, target_kind)
+                .any(|function| function.name().is_identifier(name));
+        if unresolved_assignment || unresolved_call {
+            return (!outer_record).then_some(true);
+        }
+        Some(false)
+    })?;
+    let qualified_body = if preserve {
+        qualified
+    } else {
+        let block = target != body;
+        let keep_block = block && fills_a_single_statement_slot(with_node);
+        render_body(
+            &qualified,
+            &detect_indent(text, with_node.start_position().row as u32),
+            keep_block,
+            block && !keep_block && followed_by_semicolon(text, with_node),
+        )
+    };
 
     let start_row = with_node.start_position().row;
     let end_row = with_node.end_position().row;
@@ -265,31 +245,49 @@ fn find_with_at_point(
     Some(node)
 }
 
-/// Extract the body text from a with statement body node.
-/// Returns (body text, whether it was a begin..end block).
-fn extract_with_body(body_node: tree_sitter::Node, source: &[u8]) -> (String, bool) {
-    let inner = if body_node.kind() == "statement" && body_node.child_count() == 1 {
-        body_node.child(0).unwrap_or(body_node)
-    } else {
-        body_node
-    };
+fn statement_list(body: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let block = body.child(0).filter(|n| n.kind() == "begin_end_block")?;
+    let mut cursor = block.walk();
+    let list = block
+        .children(&mut cursor)
+        .find(|n| n.kind() == "statement_list");
+    list
+}
 
-    if inner.kind() == "begin_end_block" {
-        if let Some(stmt_list) = inner.child_by_field_name("body") {
-            let text = stmt_list.utf8_text(source).unwrap_or("").to_string();
-            return (text, true);
+/// Only insert prefixes at bare AL names. Line-based substitution cannot
+/// distinguish a continuation of a literal from code, or a member after a
+/// line break from an unqualified name.
+fn qualify_names(
+    body: tree_sitter::Node,
+    text: &str,
+    record_var: &str,
+    mut qualify: impl FnMut(tree_sitter::Node, &str, bool, bool) -> Option<bool>,
+) -> Option<String> {
+    let source = text.as_bytes();
+    let mut output = String::new();
+    let mut copied = body.start_byte();
+    let complete = al_syntax::walk_tree_until(body, &mut |node| {
+        if !binding::is_name_node(node) || !binding::is_bare_use(node, source) {
+            return true;
         }
-        let mut cursor = inner.walk();
-        for child in inner.children(&mut cursor) {
-            if child.kind() == "statement_list" {
-                let text = child.utf8_text(source).unwrap_or("").to_string();
-                return (text, true);
+        let name = text[node.byte_range()].unquote_identifier();
+        let assignment = text[node.end_byte()..body.end_byte()]
+            .trim_start()
+            .starts_with(":=");
+        match qualify(node, &name, binding::is_call(node), assignment) {
+            Some(true) => {
+                output.push_str(&text[copied..node.start_byte()]);
+                output.push_str(record_var);
+                output.push('.');
+                copied = node.start_byte();
             }
+            Some(false) => {}
+            None => return false,
         }
-    }
-
-    let text = body_node.utf8_text(source).unwrap_or("").to_string();
-    (text, false)
+        true
+    });
+    output.push_str(&text[copied..body.end_byte()]);
+    complete.then_some(output)
 }
 
 /// Render the replacement for the whole `with` statement: its body with every
@@ -305,12 +303,9 @@ fn extract_with_body(body_node: tree_sitter::Node, source: &[u8]) -> (String, bo
 /// offset from the block's minimum. Emitting `indent + line.trim()` for every
 /// line — as this used to — collapsed nested `begin`/`if` structure into one
 /// column.
-fn qualify_with_references(
+fn render_body(
     body: &str,
-    record_var: &str,
     indent: &str,
-    field_names: &[String],
-    own_procedures: &std::collections::HashSet<String>,
     keep_block: bool,
     drop_trailing_semicolon: bool,
 ) -> String {
@@ -340,11 +335,6 @@ fn qualify_with_references(
         } else {
             (line.len() - line.trim_start().len()).saturating_sub(min_indent)
         };
-        let qualified = if trimmed.starts_with("//") {
-            trimmed.to_string()
-        } else {
-            qualify_line_with_procs(trimmed, record_var, field_names, own_procedures)
-        };
         // Line 0 starts at the `with` column, which the edit range already
         // covers, so it must not re-emit the statement's indentation.
         let prefix = if index == 0 && !keep_block {
@@ -352,7 +342,7 @@ fn qualify_with_references(
         } else {
             format!("{body_indent}{}", " ".repeat(extra))
         };
-        rendered.push(format!("{prefix}{qualified}"));
+        rendered.push(format!("{prefix}{trimmed}"));
     }
 
     if drop_trailing_semicolon {
@@ -374,15 +364,12 @@ fn qualify_with_references(
 /// Names of procedures/triggers declared by the object that contains the
 /// `with` statement.
 ///
-/// The structural pass qualifies any line starting with `Ident(`, which turned
+/// The fallback for unresolved calls used to turn
 /// a call to the object's *own* helper — `with Cust do begin Helper(); end` —
 /// into `Cust.Helper();`, code the compiler rejects. Collecting the object's
 /// declarations lets those calls be left alone.
-fn collect_own_procedure_names(
-    root: tree_sitter::Node,
-    source: &[u8],
-) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
+fn collect_own_procedure_names(root: tree_sitter::Node, source: &[u8]) -> HashSet<String> {
+    let mut names = HashSet::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if matches!(
@@ -393,7 +380,7 @@ fn collect_own_procedure_names(
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(source).ok())
             {
-                names.insert(name.unquote_identifier().to_lowercase());
+                names.insert(name.unquote_identifier().identifier_key());
             }
             // Nested declarations do not exist in AL; skip the body.
             continue;
@@ -402,248 +389,6 @@ fn collect_own_procedure_names(
         stack.extend(node.children(&mut cursor));
     }
     names
-}
-
-/// Qualify a single line's identifiers with the record variable.
-///
-/// Two-pass approach:
-/// 1. **Structural pass**: if the line starts with an unqualified identifier followed by
-///    `:=` or `(`, prepend `record_var.` to the whole line.  Keywords like `if`, `begin`,
-///    `end`, etc. are detected with word-boundary matching so field names that start with
-///    a keyword prefix (e.g. `EndDate`, `FormatText`) are still qualified correctly.
-/// 2. **Field-name pass**: for each known field name, substitute unqualified occurrences
-///    anywhere in the line with `record_var.field` (word-boundary, not already preceded
-///    by `.` or `:`).  This handles `if Field > 0`, `filter(Field = ...)`, etc.
-#[cfg(test)]
-fn qualify_line(line: &str, record_var: &str, field_names: &[String]) -> String {
-    qualify_line_with_procs(
-        line,
-        record_var,
-        field_names,
-        &std::collections::HashSet::new(),
-    )
-}
-
-fn qualify_line_with_procs(
-    line: &str,
-    record_var: &str,
-    field_names: &[String],
-    own_procedures: &std::collections::HashSet<String>,
-) -> String {
-    let trimmed = line.trim();
-
-    // Skip lines that start with AL keywords (whole-word match).
-    // Does NOT skip field names that begin with a keyword prefix (e.g. EndDate, IfFlag).
-    // Keywords are looked up via LanguageData (loaded from tree-sitter-al/data/keywords.json).
-    // "//" (line comment) and "end;" are not grammar keywords but must also be skipped here.
-    let lower = trimmed.to_lowercase();
-    let starts_with_keyword = {
-        let keyword_match = lower
-            .split_once(|c: char| !c.is_alphanumeric() && c != '_')
-            .map(|(word, _)| al_syntax::language_data::is_keyword(word))
-            .unwrap_or_else(|| al_syntax::language_data::is_keyword(&lower));
-        // Also skip "//" (line comment start) and "end;" (not a grammar keyword but structural)
-        let special_match = lower.starts_with("//") || lower.starts_with("end;");
-        keyword_match || special_match
-    };
-
-    let structurally_qualified = if starts_with_keyword {
-        // Cannot structurally qualify a keyword-led line — fall through to field-name pass.
-        trimmed.to_string()
-    } else if let Some(after_open) = trimmed.strip_prefix('"') {
-        if let Some(end_quote) = after_open.find('"') {
-            let after = after_open[end_quote + 1..].trim_start();
-            if after.starts_with(":=") || after.starts_with('(') {
-                format!("{}.{}", record_var, trimmed)
-            } else {
-                trimmed.to_string()
-            }
-        } else {
-            trimmed.to_string()
-        }
-    } else {
-        let first_word_end = trimmed
-            .find(|c: char| !c.is_alphanumeric() && c != '_')
-            .unwrap_or(trimmed.len());
-        let first_word = &trimmed[..first_word_end];
-        if first_word.is_empty() {
-            trimmed.to_string()
-        } else {
-            let after_word = trimmed[first_word_end..].trim_start();
-            let word_lower = first_word.to_lowercase();
-            // A call to the object's own procedure (or an AL built-in
-            // function) is not a field access — qualifying it with the record
-            // variable produces code that does not compile.
-            let is_own_call = after_word.starts_with('(')
-                && (own_procedures.contains(&word_lower)
-                    || al_syntax::language_data::is_builtin_function(first_word));
-            if after_word.starts_with('.') || after_word.starts_with("::") || is_own_call {
-                trimmed.to_string()
-            } else if after_word.starts_with(":=") || after_word.starts_with('(') {
-                format!("{}.{}", record_var, trimmed)
-            } else {
-                trimmed.to_string()
-            }
-        }
-    };
-
-    if field_names.is_empty() {
-        return structurally_qualified;
-    }
-
-    substitute_field_names(&structurally_qualified, record_var, field_names)
-}
-
-/// Replace all unqualified occurrences of known field names in `line` with
-/// `record_var.field_name`.  An occurrence is unqualified when the character
-/// immediately before it is NOT `.` or `:`.
-///
-/// Matching is case-insensitive; the replacement uses the original field name
-/// casing from `field_names`.
-///
-/// Two properties this must hold:
-/// * **String literals and line comments are never rewritten.** AL captions and
-///   messages routinely contain field words — `Message('Name: %1', Name)` must
-///   only qualify the *argument*, never the text inside `'...'`. The same
-///   applies to everything after a `//`.
-/// * **Linear cost.** The previous implementation lowercased the whole line
-///   tail at every byte position for every field name (O(len² × fields) per
-///   line). The line is now ASCII-lowercased once; because
-///   `to_ascii_lowercase` is length-preserving, byte indices stay aligned with
-///   the original text. AL's own identifier comparison is ASCII-case-insensitive,
-///   so this is also the semantically correct fold.
-fn substitute_field_names(line: &str, record_var: &str, field_names: &[String]) -> String {
-    if field_names.is_empty() {
-        return line.to_string();
-    }
-
-    // Sort longest-first to avoid shorter names shadowing longer ones.
-    let mut sorted: Vec<(&str, String)> = field_names
-        .iter()
-        .filter(|f| !f.is_empty())
-        .map(|f| (f.as_str(), f.to_ascii_lowercase()))
-        .collect();
-    sorted.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-    if sorted.is_empty() {
-        return line.to_string();
-    }
-
-    let lower = line.to_ascii_lowercase();
-    debug_assert_eq!(lower.len(), line.len());
-    let bytes = line.as_bytes();
-
-    let mut output = String::with_capacity(line.len());
-    let mut i = 0usize;
-
-    while i < line.len() {
-        // Everything from a `//` outside a literal to end of line is a comment.
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            output.push_str(&line[i..]);
-            return output;
-        }
-
-        // Single-quoted AL string literal — copied verbatim, including the
-        // doubled-quote escape. `Message('Name: %1', Name)` must qualify only
-        // the argument, never the text inside the literal.
-        if bytes[i] == b'\'' {
-            let end = end_of_string_literal(line, i);
-            output.push_str(&line[i..end]);
-            i = end;
-            continue;
-        }
-
-        // Double-quoted AL *identifier* — a real field reference such as
-        // `"No."`. Match the whole quoted span against the field list rather
-        // than its interior, so the replacement stays a legal identifier.
-        if bytes[i] == b'"' {
-            let close = line[i + 1..].find('"').map(|offset| i + 1 + offset);
-            let end = close.map(|c| c + 1).unwrap_or(line.len());
-            let inner = &line[i + 1..close.unwrap_or(line.len())];
-            if close.is_some() && prev_char_allows_match(line, i) {
-                if let Some((name, _)) = sorted
-                    .iter()
-                    .find(|(name, _)| inner.eq_ignore_ascii_case(name))
-                {
-                    output.push_str(record_var);
-                    output.push('.');
-                    output.push('"');
-                    output.push_str(name);
-                    output.push('"');
-                    i = end;
-                    continue;
-                }
-            }
-            output.push_str(&line[i..end]);
-            i = end;
-            continue;
-        }
-
-        if prev_char_allows_match(line, i) {
-            let mut matched = None;
-            for (name, name_lower) in &sorted {
-                if !lower[i..].starts_with(name_lower.as_str()) {
-                    continue;
-                }
-                let match_end = i + name.len();
-                let next_ok = match line[match_end..].chars().next() {
-                    None => true,
-                    Some(next_char) => !next_char.is_alphanumeric() && next_char != '_',
-                };
-                if next_ok {
-                    matched = Some((*name, match_end));
-                    break;
-                }
-            }
-            if let Some((name, match_end)) = matched {
-                output.push_str(record_var);
-                output.push('.');
-                output.push_str(name);
-                i = match_end;
-                continue;
-            }
-        }
-
-        let step = char_len_at(line, i);
-        output.push_str(&line[i..i + step]);
-        i += step;
-    }
-
-    output
-}
-
-/// Word-boundary check: the character before byte `i` must not be `.`, `:`, an
-/// alphanumeric, or `_` — otherwise the occurrence is already qualified or part
-/// of a longer identifier.
-fn prev_char_allows_match(line: &str, i: usize) -> bool {
-    if i == 0 {
-        return true;
-    }
-    let prev_char = line[..i].chars().next_back().unwrap_or(' ');
-    prev_char != '.' && prev_char != ':' && !prev_char.is_alphanumeric() && prev_char != '_'
-}
-
-/// Byte offset one past the closing quote of the AL string literal starting at
-/// `start` (which must be a `'`). Doubled quotes (`''`) are escapes, not
-/// terminators. An unterminated literal consumes the rest of the line.
-fn end_of_string_literal(line: &str, start: usize) -> usize {
-    let bytes = line.as_bytes();
-    let mut j = start + 1;
-    while j < line.len() {
-        if bytes[j] == b'\'' {
-            if bytes.get(j + 1) == Some(&b'\'') {
-                j += 2;
-                continue;
-            }
-            return j + 1;
-        }
-        j += char_len_at(line, j);
-    }
-    line.len()
-}
-
-/// UTF-8 length of the character starting at byte `i`.
-fn char_len_at(s: &str, i: usize) -> usize {
-    s[i..].chars().next().map(char::len_utf8).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -714,6 +459,41 @@ mod tests {
             !new_text.contains("with Cust do"),
             "Should remove with wrapper"
         );
+    }
+
+    // Parse the line fixtures in statement context so they exercise the
+    // same bare-name and call detection as a complete with statement.
+    fn qualify_fragment(line: &str, record: &str, fields: &[String], structural: bool) -> String {
+        let prefix = "codeunit 50100 Example { procedure RunTest() begin ";
+        let suffix = "\nend; }";
+        let text = format!("{prefix}{line}{suffix}");
+        let parsed = al_syntax::AlParser::parse_quick(&text);
+        let result = qualify_names(
+            parsed.tree.root_node(),
+            &text,
+            record,
+            |_, name, call, assignment| {
+                Some(
+                    (structural && (assignment || call))
+                        || fields.iter().any(|f| f.is_identifier(name)),
+                )
+            },
+        )
+        .unwrap();
+        result
+            .strip_prefix(prefix)
+            .unwrap()
+            .strip_suffix(suffix)
+            .unwrap()
+            .to_string()
+    }
+
+    fn qualify_line(line: &str, record: &str, fields: &[String]) -> String {
+        qualify_fragment(line, record, fields, true)
+    }
+
+    fn substitute_field_names(line: &str, record: &str, fields: &[String]) -> String {
+        qualify_fragment(line, record, fields, false)
     }
 
     #[test]
@@ -810,9 +590,10 @@ mod tests {
         assert!(with_actions.is_empty(), "Should NOT offer on non-with code");
     }
 
-    fn field(name: &str) -> al_symbols::FieldSymbol {
+    // Composition keeps only the first field at each ID, including in fixtures.
+    fn field(id: i32, name: &str) -> al_symbols::FieldSymbol {
         al_symbols::FieldSymbol {
-            id: 0,
+            id,
             name: name.to_string(),
             type_name: "Text".to_string(),
             properties: Vec::new(),
@@ -939,13 +720,13 @@ mod tests {
                 al_symbols::ObjectKind::Table,
                 "Customer",
                 None,
-                vec![field("Name")],
+                vec![field(2, "Name")],
             ),
             table_entry(
                 al_symbols::ObjectKind::TableExtension,
                 "Customer Ext",
                 Some("Customer"),
-                vec![field("Loyalty Points")],
+                vec![field(50100, "Loyalty Points")],
             ),
         ]);
 
@@ -995,7 +776,7 @@ mod tests {
             al_symbols::ObjectKind::Table,
             "Customer",
             None,
-            vec![field("Name"), field("No."), field("Blocked")],
+            vec![field(2, "Name"), field(1, "No."), field(3, "Blocked")],
         )]);
         ws
     }
@@ -1016,6 +797,215 @@ mod tests {
         let action = source_action_eliminate_with(ws, &uri, al_code, range)
             .expect("eliminate-with action should be offered");
         super::super::test_support::assert_action_applies_cleanly(al_code, &action, name)
+    }
+
+    #[test]
+    fn with_elimination_checks_the_receiver_of_validate() {
+        let code = r#"codeunit 50100 Example
+{
+    procedure RunTest(Cust: Record Customer; Other: Record Customer; Helper: Codeunit Validator)
+    begin
+        with Cust do begin
+            Helper.Validate(Name);
+            Other.Validate(Name, Name);
+            Validate(Name, Name);
+        end;
+    end;
+}
+"#;
+        let updated = eliminate_with_at(&customer_workspace(), "Validate", code, 4, 8);
+        assert!(updated.contains("Helper.Validate(Cust.Name);"), "{updated}");
+        assert!(
+            updated.contains("Other.Validate(Name, Cust.Name);"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("Cust.Validate(Name, Cust.Name);"),
+            "{updated}"
+        );
+    }
+
+    #[test]
+    fn with_elimination_declines_unresolved_assignments_in_implicit_scope() {
+        let ws = customer_workspace();
+        ws.symbols.add_entries(&[table_entry(
+            al_symbols::ObjectKind::Table,
+            "Vendor",
+            None,
+            vec![field(1, "OuterOnly")],
+        )]);
+        let code = r#"page 50100 Example
+{
+    SourceTable = Vendor;
+    procedure RunTest(Cust: Record Customer)
+    begin
+        with Cust do OuterOnly := 'X';
+        with Cust do UnknownField := 'X';
+        with Cust do Name := 'X';
+    end;
+}
+"#;
+        let updated = eliminate_with_at(&ws, "Outer", code, 7, 8);
+        assert_eq!(updated, code.replace("with Cust do Name", "Cust.Name"));
+        let uri = Url::parse("file:///test/Outer.al").unwrap();
+        for line in [5, 6] {
+            let point = super::super::Position { line, character: 8 };
+            let range = Range {
+                start: point,
+                end: point,
+            };
+            assert!(
+                source_action_eliminate_with(&ws, &uri, code, range).is_none(),
+                "line {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_elimination_qualifies_only_known_inner_methods_in_implicit_scope() {
+        let ws = Workspace::new();
+        let table = |id, name: &str, method: &str| {
+            let mut entry = table_entry(al_symbols::ObjectKind::Table, name, None, vec![]);
+            entry.id = id;
+            entry.methods.push(al_symbols::MethodSymbol {
+                name: method.into(),
+                parameters: vec![],
+                return_type: None,
+                attributes: vec![],
+                is_local: false,
+            });
+            entry
+        };
+        ws.symbols.add_entries(&[
+            table(50101, "Customer", "InnerOnly"),
+            table(50102, "Vendor", "OuterOnly"),
+        ]);
+        let code = r#"page 50100 Example
+{
+    SourceTable = Vendor;
+    procedure RunTest(Cust: Record Customer)
+    begin
+        with Cust do OuterOnly();
+        with Cust do InnerOnly();
+    end;
+}
+"#;
+        let updated = eliminate_with_at(&ws, "OuterMethod", code, 6, 8);
+        assert_eq!(
+            updated,
+            code.replace("with Cust do InnerOnly()", "Cust.InnerOnly()")
+        );
+        let uri = Url::parse("file:///test/OuterMethod.al").unwrap();
+        let point = super::super::Position {
+            line: 5,
+            character: 8,
+        };
+        let range = Range {
+            start: point,
+            end: point,
+        };
+        assert!(source_action_eliminate_with(&ws, &uri, code, range).is_none());
+    }
+
+    #[test]
+    fn with_elimination_preserves_trivia_and_qualified_members() {
+        let code = r#"codeunit 50100 Example
+{
+    procedure RunTest(Cust: Record Customer; Other: Record Customer)
+    begin
+        Message('🐈'); with Cust do begin
+            /* Name
+            Name := 'unchanged';
+            */
+            Name := Other. Name;
+            Other.
+                "No." := "No.";
+            Message(@'Name
+  Name := 🐈', Name); // Name
+        end;
+    end;
+}
+"#;
+        let updated = eliminate_with_at(&customer_workspace(), "Trivia", code, 4, 23);
+        assert_eq!(
+            updated,
+            code.replace("with Cust do ", "")
+                .replace("Name := Other.", "Cust.Name := Other.")
+                .replace(":= \"No.\";", ":= Cust.\"No.\";")
+                .replace("🐈', Name)", "🐈', Cust.Name)")
+        );
+    }
+
+    #[test]
+    fn with_elimination_uses_the_enclosing_procedure_in_an_if_arm() {
+        let code = r#"codeunit 50100 Example
+{
+    procedure RunTest(Cust: Record Customer; Ok: Boolean)
+    begin
+        if Ok then with Cust do Message('é', Name) else Message('no');
+    end;
+
+    procedure Another(Cust: Record Vendor; Name: Text)
+    begin
+        Message('é', Name);
+    end;
+}
+"#;
+        let updated = eliminate_with_at(&customer_workspace(), "Scope", code, 4, 19);
+        assert_eq!(
+            updated,
+            code.replace("with Cust do Message('é', Name)", "Message('é', Cust.Name)")
+        );
+    }
+
+    #[test]
+    fn with_elimination_declines_nested_receivers_and_ambiguous_calls() {
+        let ws = Workspace::new();
+        let mut table = table_entry(
+            al_symbols::ObjectKind::Table,
+            "Customer",
+            None,
+            vec![field(2, "Name")],
+        );
+        table.methods.push(al_symbols::MethodSymbol {
+            name: "Stamp".into(),
+            parameters: vec![],
+            return_type: None,
+            attributes: vec![],
+            is_local: false,
+        });
+        ws.symbols.add_entries(&[table]);
+        for (i, statement) in [
+            "with Cust do with Other do Name := 'X';",
+            "with Cust do Stamp();",
+            "with Cust /* keep me */ do Name := 'X';",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let code = format!("page 50100 Example\n{{\n    procedure RunTest(Cust: Record Customer; Other: Record Customer)\n    begin\n        {statement}\n    end;\n    procedure Stamp() begin end;\n}}");
+            let parsed = al_syntax::AlParser::parse_quick(&code);
+            assert!(!parsed.tree.root_node().has_error(), "{statement}");
+            let uri = Url::parse(&format!("file:///test/Unsafe{i}.al")).unwrap();
+            open_doc(&ws, &uri, &code);
+            let point = super::super::Position {
+                line: 4,
+                character: 8,
+            };
+            assert!(
+                source_action_eliminate_with(
+                    &ws,
+                    &uri,
+                    &code,
+                    Range {
+                        start: point,
+                        end: point
+                    }
+                )
+                .is_none(),
+                "{statement}"
+            );
+        }
     }
 
     /// The grammar keeps a statement's `;` outside the `with_statement` node,
@@ -1168,7 +1158,7 @@ mod tests {
             al_symbols::ObjectKind::Table,
             "Customer",
             None,
-            vec![field("Name"), field("No.")],
+            vec![field(2, "Name"), field(1, "No.")],
         )]);
 
         let al_code = r#"codeunit 50100 "My Codeunit"

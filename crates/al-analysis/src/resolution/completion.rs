@@ -163,13 +163,11 @@ fn symbol_package_proc_docs(
     workspace: &Workspace,
     object_name: &str,
     al_type: &str,
+    caller: Option<&url::Url>,
 ) -> Vec<ProcDocs> {
     let generation = workspace.symbols.package_generation();
-    workspace
-        .symbols
-        .get_by_name(object_name)
+    super::members::package_objects(workspace, object_name, al_type, caller)
         .into_iter()
-        .filter(|entry| super::members::package_object_matches(entry.kind, al_type))
         .filter_map(|entry| {
             let path = crate::queries::virtual_file_path(workspace, &entry)?;
             let symbols = manifest_symbols(workspace, &entry);
@@ -222,8 +220,9 @@ pub(crate) fn completion_items_at(
 pub(crate) fn field_items(
     workspace: &Workspace,
     receiver: &ResolvedType,
+    caller: (&url::Url, Position),
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, None, true)
+    member_items(workspace, receiver, Some(caller), true)
 }
 
 fn member_items(
@@ -296,7 +295,29 @@ fn member_items(
                 items.push(CompletionCandidate {
                     label: child.name.clone(),
                     kind: CompletionCandidateKind::Method,
-                    detail: child.detail.clone(),
+                    detail: child.detail.as_ref().map(|detail| {
+                        // Workspace signatures reflect the written declaration.
+                        // AL supplies the implicit Boolean in compiled symbols.
+                        if detail.ends_with(')')
+                            && al_syntax::find_node_at_position(
+                                source.tree,
+                                source.text,
+                                child.selection_range.start,
+                            )
+                            .and_then(|node| al_syntax::binding::outermost_name(node).parent())
+                            .is_some_and(|procedure| {
+                                al_insight::calls::procedure_attribute_nodes(
+                                    procedure,
+                                    source.text.as_bytes(),
+                                )
+                                .any(|(name, _)| name.eq_ignore_ascii_case("TryFunction"))
+                            })
+                        {
+                            format!("{detail}: Boolean")
+                        } else {
+                            detail.clone()
+                        }
+                    }),
                     documentation,
                     insert_text: None,
                     sort_text: None,
@@ -304,12 +325,13 @@ fn member_items(
             }
         });
 
+        let uri = caller.map(|(uri, _)| uri);
         let pkg_docs = if fields_only {
             Vec::new()
         } else {
-            symbol_package_proc_docs(workspace, subtype, &receiver.type_name)
+            symbol_package_proc_docs(workspace, subtype, &receiver.type_name, uri)
         };
-        for members in composed_members_for(workspace, subtype, &receiver.type_name) {
+        for members in composed_members_for(workspace, subtype, &receiver.type_name, uri) {
             for method in &members.methods {
                 if fields_only || method.is_local {
                     continue;
@@ -367,7 +389,10 @@ fn member_items(
             component: "semantic_cache",
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
-        for method in builtin_methods(builtin, receiver) {
+        let target = caller
+            .map(|(uri, _)| super::target_for(workspace, uri))
+            .unwrap_or_default();
+        for method in builtin_methods(builtin, receiver, target) {
             builtin_count += 1;
             items.push(CompletionCandidate {
                 label: method.name.clone(),
@@ -436,6 +461,7 @@ fn quote_member_names(items: &mut [CompletionCandidate]) {
 pub(crate) fn enum_completion_items(
     workspace: &Workspace,
     enum_type: &ResolvedType,
+    caller: Option<(&url::Url, Position)>,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
     // For enum access, the name might be the type_name (for system enums used directly)
     // or the type_subtype (for Enum "MyEnum" declarations)
@@ -487,7 +513,7 @@ pub(crate) fn enum_completion_items(
         type_name: "Enum".into(),
         type_subtype: Some(enum_name.into()),
     };
-    visit_receiver_sources(workspace, &receiver, None, |source| {
+    visit_receiver_sources(workspace, &receiver, caller, |source| {
         for child in source.children() {
             if AlSymbolKind::from(child.kind) != AlSymbolKind::EnumMember {
                 continue;
@@ -506,7 +532,7 @@ pub(crate) fn enum_completion_items(
 
     // Package composition may still contain workspace values from before
     // an edit. Use the same filtered view as member hover and completion.
-    for value in composed_members_for(workspace, enum_name, "Enum")
+    for value in composed_members_for(workspace, enum_name, "Enum", caller.map(|(uri, _)| uri))
         .into_iter()
         .flat_map(|members| members.enum_values)
     {
@@ -705,6 +731,7 @@ mod tests {
                 name: "TableClass".to_string(),
                 methods: vec![al_semantic::BuiltinMethod {
                     is_static: false,
+                    on_prem_only: false,
                     name: "FindSet".to_string(),
                     parameters: Vec::new(),
                     return_type: Some("Boolean".to_string()),
@@ -761,6 +788,30 @@ enumextension 51102 Wrong extends Shape {{ value(51102; Circle) {{ }} }}"#
         let items = enum_completion_items(&ws, &receiver);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "Red");
+    }
+
+    #[test]
+    fn option_values_remain_available_without_introducing_an_enum_type() {
+        let mut option = enum_entry(-1, "Priority", vec![enum_value("High", 1)]);
+        option.synthetic = true;
+        let ws = workspace_with(vec![option]);
+        let receiver = ResolvedType {
+            type_name: "Enum".into(),
+            type_subtype: Some("Priority".into()),
+        };
+        let items = enum_completion_items(&ws, &receiver);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["High"]
+        );
+        let uri = url::Url::parse("file:///Main.al").unwrap();
+        assert!(crate::resolution::workspace_objects::declared_object(
+            &ws, &uri, "Priority", "Enum", None
+        )
+        .is_none());
     }
 
     #[test]

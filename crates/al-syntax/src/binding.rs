@@ -189,10 +189,34 @@ fn access_before<'a>(node: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
         .filter(|before| matches!(before.utf8_text(source), Ok("." | "::")))
 }
 
+/// The first argument of a page section names a control, action, or
+/// extension anchor. Only the expression after `;` can read a record field.
+pub fn is_page_control_name(node: Node) -> bool {
+    let Some(head) = node.parent().filter(|n| n.kind() == "parenthesized_block") else {
+        return false;
+    };
+    if !head.parent().is_some_and(|n| n.kind() == "object_section") {
+        return false;
+    }
+    let mut cursor = head.walk();
+    if head.named_children(&mut cursor).find(|n| !n.is_extra()) != Some(node) {
+        return false;
+    }
+    ancestors(head)
+        .find(|n| n.kind() == "object_declaration")
+        .and_then(|n| n.child_by_field_name("kind"))
+        .is_some_and(|n| {
+            matches!(
+                n.kind(),
+                "kw_page" | "kw_pageextension" | "kw_pagecustomization"
+            )
+        })
+}
+
 /// Whether `node` is a use that AL looks up from the code around it, and
 /// not a declaration, a type or a member after `.` or `::`.
 pub fn is_bare_use(node: Node, source: &[u8]) -> bool {
-    if is_member_access(node) {
+    if is_member_access(node) || is_page_control_name(node) {
         return false;
     }
     let Some(parent) = node.parent() else {
@@ -212,14 +236,18 @@ pub fn is_bare_use(node: Node, source: &[u8]) -> bool {
     }
 }
 
-/// Whether `node` is followed by an argument list.
+/// A comment may separate the name, punctuation and arguments of a call.
+pub fn next_non_comment(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(node.next_sibling(), |n| n.next_sibling()).find(|n| n.kind() != "comment")
+}
+
+/// Whether the name is followed by an argument list.
 pub fn is_call(node: Node) -> bool {
     let callee = match node.parent() {
         Some(parent) if parent.kind() == "primary_expression" => parent,
         _ => node,
     };
-    callee
-        .next_sibling()
+    next_non_comment(callee)
         .is_some_and(|next| matches!(next.kind(), "call_suffix" | "parenthesized_block"))
 }
 
@@ -352,8 +380,7 @@ pub fn implicit_records(node: Node, source: &[u8]) -> Vec<RecordScope> {
 
 /// The name of the object that an extension extends, without its namespace.
 fn extended_object(extension: Node, source: &[u8]) -> Option<String> {
-    let name = object_extends_target(extension, source)?;
-    Some(name.rsplit('.').next().unwrap_or(&name).to_string())
+    object_extends_target(extension, source)
 }
 
 /// The declaration name and referenced table in `dataitem(Name; Table)`.
@@ -376,6 +403,93 @@ pub(crate) fn dataitem_declaration<'a>(
     }
     let table = tokens.last()?;
     Some((name, node_text_clean(table, source)?))
+}
+
+/// The source of a page field, dataset column or filter. These headers
+/// are flat token lists, even for a qualified name with comments or line
+/// breaks. A computed expression has no single source field.
+pub struct SectionSource<'tree> {
+    pub receiver: Option<Node<'tree>>,
+    pub member: Node<'tree>,
+}
+
+pub fn section_source<'tree>(section: Node<'tree>, source: &[u8]) -> Option<SectionSource<'tree>> {
+    if section.kind() != "object_section" {
+        return None;
+    }
+    let keyword = section_keyword(section, source)?;
+    if !["field", "column", "filter"]
+        .iter()
+        .any(|name| keyword.is_identifier(name))
+    {
+        return None;
+    }
+    let head = section_head(section)?;
+    let mut cursor = head.walk();
+    let mut args = head.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let name = |n: Node| is_name_node(n) || n.kind() == "control_keyword";
+    if head.has_error() || !name(args.next()?) || args.next()?.kind() != "semicolon" {
+        return None;
+    }
+    let first = args.next()?;
+    if !name(first) {
+        return None;
+    }
+    let Some(dot) = args.next() else {
+        return Some(SectionSource {
+            receiver: None,
+            member: first,
+        });
+    };
+    let member = args.next()?;
+    if dot.utf8_text(source) != Ok(".") || !name(member) || args.next().is_some() {
+        return None;
+    }
+    Some(SectionSource {
+        receiver: Some(first),
+        member,
+    })
+}
+
+/// The two identifier positions in a dataset column or query filter.
+/// The exported name and the source field can have the same spelling.
+pub enum DataItemBinding {
+    Name,
+    Source { table: String },
+}
+
+/// Only a single bare identifier in the second argument is an implicit
+/// field here. Calls, qualified expressions and literals use normal binding.
+pub fn dataitem_binding(node: Node, source: &[u8]) -> Option<DataItemBinding> {
+    // Section headers are flat token lists. Reject names in expressions
+    // before walking their ancestors on each hover or reference lookup.
+    let name = node;
+    let head = name.parent()?;
+    if head.kind() != "parenthesized_block" || !is_name_node(name) {
+        return None;
+    }
+    let section = head.parent()?;
+    if section.kind() != "object_section" {
+        return None;
+    }
+    let keyword = section_keyword(section, source)?;
+    if !keyword.is_identifier("column") && !keyword.is_identifier("filter") {
+        return None;
+    }
+    let mut cursor = head.walk();
+    let mut args = head
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra());
+    if args.next()? == name {
+        return Some(DataItemBinding::Name);
+    }
+    if args.next()?.kind() != "semicolon" || args.next()? != name || args.next().is_some() {
+        return None;
+    }
+    let table = ancestors(section)
+        .filter(|n| n.kind() == "object_section")
+        .find_map(|n| dataitem_table(n, source))?;
+    Some(DataItemBinding::Source { table })
 }
 
 fn dataitem_table(section: Node, source: &[u8]) -> Option<String> {

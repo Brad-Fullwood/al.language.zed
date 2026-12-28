@@ -1865,3 +1865,126 @@ fn a_staged_disk_change_does_not_overwrite_a_newer_published_text() {
         Some(new)
     );
 }
+
+#[test]
+fn a_manifest_only_save_redirects_cached_page_calls_without_reparsing() {
+    use al_insight::graph::NodeKey;
+    use al_symbols::ObjectKind::{Page, Table};
+
+    let workspace = Workspace::new();
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("app.json");
+    let page = root.path().join("Probe.Page.al");
+    std::fs::write(&manifest, "{}").unwrap();
+    std::fs::write(
+        root.path().join("Parcel.Table.al"),
+        "table 50111 Parcel { procedure Priority(): Date begin exit(Today()); end; }",
+    )
+    .unwrap();
+    std::fs::write(
+        &page,
+        r#"page 50110 Probe
+        {
+            SourceTable = Parcel;
+            procedure CheckPriority() begin Priority(); end;
+            procedure CheckTable() begin Rec.Priority(); end;
+            procedure CheckPage() begin this.Priority(); end;
+            local procedure Priority(): Boolean begin exit(true); end;
+        }"#,
+    )
+    .unwrap();
+    refresh_workspace_files(&workspace, root.path()).unwrap();
+    let original = workspace.file_index.cached_parse_entry(&page).unwrap();
+    let check_calls = |implicit: bool| {
+        let (insight, guard) = workspace.get_or_build_call_graph().unwrap();
+        let graph = guard.as_ref().unwrap();
+        let method = |kind, object: &str, name: &str| {
+            let key = NodeKey::Procedure(kind, object.into(), name.into());
+            CallGraph::node_id_for(&insight, &key).unwrap()
+        };
+        let calls = |source, target| {
+            graph
+                .callers_of(target)
+                .iter()
+                .any(|edge| edge.from == source)
+        };
+        let table = method(Table, "parcel", "priority");
+        let local = method(Page, "probe", "priority");
+        for (caller, on_table) in [
+            ("checkpriority", implicit),
+            ("checktable", true),
+            ("checkpage", false),
+        ] {
+            let source = method(Page, "probe", caller);
+            assert_eq!(calls(source, table), on_table, "{caller} -> Parcel");
+            assert_eq!(calls(source, local), !on_table, "{caller} -> Probe");
+        }
+    };
+    check_calls(true);
+    for (text, implicit) in [(r#"{"features":["NoImplicitWith"]}"#, false), ("{}", true)] {
+        std::fs::write(&manifest, text).unwrap();
+        let staged = stage_disk_changes(&workspace, vec![(manifest.clone(), false)]);
+        assert_eq!(apply_staged_disk_changes(&workspace, staged), 1);
+        assert!(std::sync::Arc::ptr_eq(
+            &original,
+            &workspace.file_index.cached_parse_entry(&page).unwrap()
+        ));
+        check_calls(implicit);
+    }
+}
+
+#[test]
+fn watched_manifest_publication_keeps_edits_made_after_staging() {
+    let workspace = Workspace::new();
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("app.json");
+    let path = root.path().join("Order.al");
+    let uri = url::Url::from_file_path(&path).unwrap();
+    let disk =
+        "codeunit 50100 Order\n{\n#if FEATURE\nprocedure SavedPath()\nbegin\nend;\n#endif\n}";
+    std::fs::write(&manifest, r#"{"id":"shop"}"#).unwrap();
+    std::fs::write(&path, disk).unwrap();
+    workspace.documents.open(uri.clone(), disk.into()).unwrap();
+    on_document_change(&workspace, &uri, disk);
+    std::fs::write(
+        &manifest,
+        r#"{"id":"shop","preprocessorSymbols":["FEATURE"]}"#,
+    )
+    .unwrap();
+    let staged = stage_disk_changes(&workspace, vec![(manifest, false)]);
+
+    let edited = disk.replace("SavedPath", "UnsavedPath");
+    workspace
+        .documents
+        .open_with_client_version(uri.clone(), edited.clone(), 4)
+        .unwrap();
+    on_document_change(&workspace, &uri, &edited);
+    let revision = workspace.generation_revision();
+    assert_eq!(apply_staged_disk_changes(&workspace, staged), 1);
+    assert!(workspace.generation_revision() > revision);
+    assert_eq!(workspace.documents.get_client_version(&uri), Some(4));
+    assert_eq!(
+        &*workspace.documents.preprocessor_symbols(&uri),
+        ["FEATURE"]
+    );
+    assert_eq!(
+        workspace.file_index.cached_parse_entry(&path).unwrap().0,
+        edited
+    );
+    assert!(workspace
+        .file_index
+        .lookup_procedures("UnsavedPath")
+        .is_some());
+    assert!(workspace
+        .file_index
+        .lookup_procedures("SavedPath")
+        .is_none());
+    assert!(workspace
+        .documents
+        .get_cached_tree(&uri)
+        .unwrap()
+        .root_node()
+        .to_sexp()
+        .contains("procedure_declaration"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), disk);
+}

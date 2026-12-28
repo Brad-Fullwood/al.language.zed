@@ -36,11 +36,11 @@ pub use navigation::{
     collect_call_site_names, collect_call_site_names_in, collect_call_sites,
     collect_member_access_names, collect_primary_expression_names,
     collect_primary_expression_names_under, count_call_references, count_identifier_occurrences,
-    find_event_subscriber_attributes, find_event_subscriber_references, find_node_at_position,
-    find_object_declaration, find_object_declarations, find_procedure_at, find_variable_references,
-    find_variable_references_under, handler_list_entries, is_call_reference, procedure_info,
-    procedure_keyword_row, EventSubscriberAttribute, HandlerListEntry, ObjectInfo, ParameterInfo,
-    ProcedureInfo, SubscriberArgument,
+    event_subscriber_attribute, find_event_subscriber_attributes, find_event_subscriber_references,
+    find_node_at_position, find_object_declaration, find_object_declarations, find_procedure_at,
+    find_variable_references, find_variable_references_under, handler_list_entries,
+    is_call_reference, procedure_info, procedure_keyword_row, EventSubscriberAttribute,
+    HandlerListEntry, ObjectInfo, ParameterInfo, ProcedureInfo, SubscriberArgument,
 };
 pub use parser::{
     grammar_fingerprint, missing_semicolon_insert_byte, missing_semicolon_insert_byte_at, AlParser,
@@ -57,6 +57,17 @@ pub use types::{
     SyntaxDocumentSymbol, SyntaxFoldingRange, SyntaxFoldingRangeKind, SyntaxPosition, SyntaxRange,
     SyntaxSymbolKind,
 };
+
+/// A quoted AL literal denotes a Char on its own only when its decoded
+/// value occupies one UTF-16 unit. The only escape is a doubled apostrophe.
+pub fn is_char_literal(literal: &str) -> bool {
+    literal
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .is_some_and(|body| {
+            body == "''" || (body != "'" && body.encode_utf16().take(2).count() == 1)
+        })
+}
 
 /// Clean an attribute argument: trim, strip a leading `Type::` prefix with the
 /// namespace after it (`Codeunit::System.IO."Config. Management"`), and strip one
@@ -262,47 +273,154 @@ pub fn node_name_or(node: tree_sitter::Node, source: &[u8], fallback: &str) -> S
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// The object an extension object extends (`extends` / `customizes`), cleaned
-/// of quotes, or `None` for an object with no such clause.
-///
-/// The grammar emits the clause either as `object_modifier` (`modifier` and
-/// `target` fields) or, for the headers real code has, as
-/// `implements_clause` (a positional `metadata_keyword` and `name`, shared
-/// with `implements`); the leading keyword tells them apart. Only the object
-/// header is searched.
-pub fn object_extends_target(object: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    let mut stack = vec![object];
-    while let Some(node) = stack.pop() {
-        if matches!(node.kind(), "object_modifier" | "implements_clause") {
-            let mut keyword_cursor = node.walk();
-            let keyword = node
-                .child_by_field_name("modifier")
-                .or_else(|| {
-                    node.children(&mut keyword_cursor)
-                        .find(|child| child.kind() == "metadata_keyword")
-                })
-                .and_then(|keyword| keyword.utf8_text(source).ok())
-                .unwrap_or("")
-                .trim();
-            if keyword.eq_ignore_ascii_case("extends") || keyword.eq_ignore_ascii_case("customizes")
-            {
-                let mut target_cursor = node.walk();
-                return node
-                    .child_by_field_name("target")
-                    .or_else(|| {
-                        node.children(&mut target_cursor)
-                            .find(|child| matches!(child.kind(), "name" | "name_or_keyword"))
-                    })
-                    .and_then(|target| target.utf8_text(source).ok())
-                    .map(|text| text.unquote_identifier().into_owned());
-            }
-        }
-        if node.kind() != "object_body" {
-            let mut cursor = node.walk();
-            stack.extend(node.children(&mut cursor));
+/// The last component keeps its AL quoting, so a literal dot or a doubled
+/// quote in the name cannot be mistaken for part of the namespace.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExtensionTarget<'a> {
+    pub namespace: String,
+    pub name: &'a str,
+}
+
+impl ExtensionTarget<'_> {
+    pub fn reference(&self) -> String {
+        if self.namespace.is_empty() {
+            clean_identifier(self.name)
+        } else {
+            format!("{}.{}", self.namespace, self.name)
         }
     }
-    None
+}
+
+/// The grammar puts just the first name in the clause. The remaining
+/// dots and identifiers are siblings, including for a quoted final name.
+pub fn extension_target<'a>(
+    object: tree_sitter::Node<'_>,
+    source: &'a [u8],
+) -> Option<ExtensionTarget<'a>> {
+    let mut cursor = object.walk();
+    let mut header = object
+        .named_children(&mut cursor)
+        .take_while(|n| n.kind() != "object_body")
+        .filter(|n| !n.is_extra());
+    let mut name = header.find_map(|clause| {
+        if !matches!(clause.kind(), "object_modifier" | "implements_clause") {
+            return None;
+        }
+        let mut children = clause.walk();
+        let keyword = clause
+            .child_by_field_name("modifier")
+            .or_else(|| {
+                clause
+                    .children(&mut children)
+                    .find(|child| child.kind() == "metadata_keyword")
+            })?
+            .utf8_text(source)
+            .ok()?
+            .trim();
+        if !keyword.eq_ignore_ascii_case("extends") && !keyword.eq_ignore_ascii_case("customizes") {
+            return None;
+        }
+        clause
+            .child_by_field_name("target")
+            .or_else(|| {
+                clause
+                    .children(&mut children)
+                    .find(|child| matches!(child.kind(), "name" | "name_or_keyword"))
+            })?
+            .utf8_text(source)
+            .ok()
+    })?;
+    let mut namespace = String::new();
+    while header
+        .next()
+        .is_some_and(|node| node.utf8_text(source) == Ok("."))
+    {
+        let next = header.next()?;
+        if !binding::is_name_node(next) && !next.kind().starts_with("kw_") {
+            return None;
+        }
+        if !namespace.is_empty() {
+            namespace.push('.');
+        }
+        namespace.push_str(name);
+        name = next.utf8_text(source).ok()?;
+    }
+    (!name.is_empty()).then_some(ExtensionTarget { namespace, name })
+}
+
+/// The decoded, unqualified name of the object extended or customised.
+pub fn object_extends_target(object: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    clean_identifier_text(extension_target(object, source)?.name)
+}
+
+#[cfg(test)]
+mod extension_target_tests {
+    use super::*;
+
+    #[test]
+    fn extension_targets_keep_qualified_and_literal_dots_separate() {
+        for (kind, clause, namespace, name, decoded) in [
+            (
+                "tableextension",
+                r#"extends Dispatch.Core."Print. ""Job""""#,
+                "Dispatch.Core",
+                r#""Print. ""Job""""#,
+                r#"Print. "Job""#,
+            ),
+            (
+                "tableextension",
+                r#"extends "Ledger.No.""#,
+                "",
+                r#""Ledger.No.""#,
+                "Ledger.No.",
+            ),
+            (
+                "enumextension",
+                "extends Dispatch.Tracking.Status",
+                "Dispatch.Tracking",
+                "Status",
+                "Status",
+            ),
+            (
+                "pageextension",
+                "extends Acme /* . */ . Setup . SetupCard",
+                "Acme.Setup",
+                "SetupCard",
+                "SetupCard",
+            ),
+            (
+                "pagecustomization",
+                "customizes CustomerCard",
+                "",
+                "CustomerCard",
+                "CustomerCard",
+            ),
+        ] {
+            let text = format!("{kind} 50150 MyExtension {clause} {{ }}");
+            let tree = AlParser::parse_editor_tree::<&str>(&text, &[], None);
+            let obj = tree.root_node().named_child(0).unwrap();
+            let target = extension_target(obj, text.as_bytes())
+                .unwrap_or_else(|| panic!("{text}: {}", obj.to_sexp()));
+            assert_eq!(
+                (target.namespace.as_str(), target.name),
+                (namespace, name),
+                "{text}"
+            );
+            assert_eq!(
+                object_extends_target(obj, text.as_bytes()).as_deref(),
+                Some(decoded)
+            );
+        }
+    }
+
+    #[test]
+    fn implements_is_not_an_extension_target() {
+        let text = "codeunit 50150 Worker implements Some.Contract { }";
+        let tree = AlParser::parse_editor_tree::<&str>(text, &[], None);
+        assert!(
+            extension_target(tree.root_node().named_child(0).unwrap(), text.as_bytes()).is_none()
+        );
+    }
 }
 
 /// Extract the object name from an `object_declaration` node.

@@ -101,14 +101,6 @@ pub(super) fn parse_field_node<'a>(
     ))
 }
 
-pub(super) fn find_workspace_field(
-    content: &str,
-    tree: &tree_sitter::Tree,
-    field_name: &str,
-) -> Option<(ResolvedType, Range)> {
-    find_field_under(content, tree.root_node(), field_name)
-}
-
 /// The source header of the field whose **name** contains the cursor.
 pub(crate) struct FieldHeader<'a> {
     pub id: &'a str,
@@ -162,7 +154,7 @@ pub(crate) fn field_ranges_under(
     fields
 }
 
-/// [`find_workspace_field`] restricted to one object declaration.
+/// Look up a field only in the selected object declaration.
 pub(crate) fn find_field_under(
     content: &str,
     root: tree_sitter::Node<'_>,
@@ -188,6 +180,14 @@ mod tests {
     use al_syntax::byte_col_to_utf16_col;
 
     use crate::resolution::test_support::tree_of;
+
+    fn find_workspace_field(
+        content: &str,
+        tree: &tree_sitter::Tree,
+        field_name: &str,
+    ) -> Option<(ResolvedType, Range)> {
+        find_field_under(content, tree.root_node(), field_name)
+    }
 
     #[test]
     fn workspace_field_position_is_ascii_byte_equals_utf16() {

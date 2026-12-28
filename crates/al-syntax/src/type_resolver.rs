@@ -16,8 +16,11 @@ pub struct VariableDecl {
     /// The declared type, including generic arguments for lists and dictionaries.
     /// Use [`Self::type_keyword`] for dispatch by receiver kind.
     pub type_name: String,
-    /// The subtype for compound types (e.g., "Customer" in `Record "Customer"`).
+    /// A single decoded object name, or the original AL spelling of a
+    /// qualified name (including quotes around individual segments).
     pub type_subtype: Option<String>,
+    /// A dot inside a quoted object name is not a namespace separator.
+    pub subtype_is_qualified: bool,
     pub is_var: bool,
     pub scope: VariableScope,
     /// Source anchor for the declaration. For explicit declarations this is
@@ -238,53 +241,89 @@ impl<'a> TypeResolver<'a> {
         self.scoped_variables(position).iter().cloned().collect()
     }
 
+    /// Node at an editor position, using this resolver's UTF-16 line index.
+    pub fn node_at(&self, position: Position) -> Option<Node<'a>> {
+        let line = self.line_index().line(position.line as usize);
+        let point = crate::navigation::point_on_line(line, position);
+        self.tree
+            .root_node()
+            .descendant_for_point_range(point, point)
+    }
+
+    /// Whether this object's directives override the app's implicit record scope.
+    pub fn implicit_with_override(
+        &self,
+        node: Node<'_>,
+        symbols: impl FnOnce() -> std::sync::Arc<[String]>,
+    ) -> Option<bool> {
+        let object = std::iter::once(node)
+            .chain(crate::binding::ancestors(node))
+            .find(|n| n.kind() == "object_declaration")?;
+        crate::preprocessor::implicit_with_override(
+            self.tree,
+            self.source,
+            object.start_byte(),
+            symbols,
+        )
+    }
+
+    /// Record contexts visible here, before applying app and object settings.
+    pub fn implicit_records(&self, node: Node<'_>) -> Vec<crate::binding::RecordScope> {
+        crate::binding::implicit_records(node, self.source)
+    }
+
     /// Memoized scope resolution backing [`variables_at`]/[`resolve_type`].
     ///
     /// The visible-variable set only depends on the enclosing procedure and
     /// object of `position`, so results are cached per (procedure, object)
     /// node-id pair for the lifetime of this resolver.
     fn scoped_variables(&self, position: Position) -> Rc<ScopeVariables> {
-        self.variables_in_procedure(position, self.find_enclosing_procedure(position))
+        let line = self.line_index().line(position.line as usize);
+        let point = crate::navigation::point_on_line(line, position);
+        // Follow the cursor down once. Looking up an object by row alone
+        // confuses adjacent objects after joining lines in the editor.
+        let mut cursor = self.tree.walk();
+        let path = std::iter::from_fn(|| {
+            cursor.goto_first_child_for_point(point)?;
+            let node = cursor.node();
+            // Tree-sitter can also return the next child in whitespace.
+            (node.start_position() <= point).then_some(node)
+        });
+        self.variables_on_path(path)
     }
 
-    /// The token walk already has the entire path to this member. Reuse it
-    /// instead of locating this position in the tree again for each call.
-    pub(crate) fn is_record_receiver(
-        &self,
-        name: &str,
-        position: Position,
-        ancestors: &[Node<'a>],
-    ) -> bool {
-        let procedure = ancestors.iter().rev().copied().find(|node| {
-            matches!(
-                node.kind(),
-                "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
-            )
-        });
-        self.variables_in_procedure(position, procedure)
+    /// The token walk already has the path from the root to this member.
+    pub(crate) fn is_record_receiver(&self, name: &str, ancestors: &[Node<'a>]) -> bool {
+        self.variables_on_path(ancestors.iter().copied())
             .iter()
             .find(|variable| variable.name.is_identifier(name))
             .is_some_and(|variable| variable.type_name.eq_ignore_ascii_case("Record"))
     }
 
-    fn variables_in_procedure(
-        &self,
-        position: Position,
-        proc_node: Option<Node<'a>>,
-    ) -> Rc<ScopeVariables> {
-        let object = self.find_enclosing_object(position);
+    fn variables_on_path(&self, path: impl Iterator<Item = Node<'a>>) -> Rc<ScopeVariables> {
+        let mut object = None;
+        let mut proc_node = None;
+        for node in path {
+            match node.kind() {
+                "object_declaration" => object = Some(node),
+                "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration" => {
+                    proc_node = Some(node);
+                    break;
+                }
+                _ => {}
+            }
+        }
         let key = (proc_node.map(|n| n.id()), object.map(|n| n.id()));
         if let Some(cached) = self.scope_cache.borrow().get(&key) {
             return Rc::clone(cached);
         }
-        let vars = Rc::new(self.collect_scope_variables(position, proc_node, object));
+        let vars = Rc::new(self.collect_scope_variables(proc_node, object));
         self.scope_cache.borrow_mut().insert(key, Rc::clone(&vars));
         vars
     }
 
     fn collect_scope_variables(
         &self,
-        position: Position,
         proc_node: Option<Node<'a>>,
         object: Option<Node<'a>>,
     ) -> ScopeVariables {
@@ -301,7 +340,21 @@ impl<'a> TypeResolver<'a> {
             result.extend(self.parse_return_value(proc));
 
             if let Some(owner) = object {
-                self.add_implicit_vars(owner, proc.kind() == "trigger_declaration", &mut result);
+                let trigger = proc.kind() == "trigger_declaration";
+                self.add_implicit_vars(owner, trigger, &mut result);
+                // A TableNo codeunit gets Rec only in OnRun. It has no xRec,
+                // and its other procedures don't inherit the trigger's record.
+                if trigger
+                    && owner
+                        .child_by_field_name("kind")
+                        .is_some_and(|k| k.kind() == "kw_codeunit")
+                {
+                    if let Some(crate::binding::RecordScope::Table(table)) =
+                        self.implicit_records(proc).first()
+                    {
+                        result.push(Self::record_variable("Rec", table, proc));
+                    }
+                }
             }
         }
 
@@ -315,8 +368,7 @@ impl<'a> TypeResolver<'a> {
         };
 
         debug!(
-            line = position.line,
-            character = position.character,
+            owner = ?proc_node.or(object).map(|owner| owner.start_position()),
             total = result.local.len() + result.shared.len(),
             locals = result
                 .iter()
@@ -355,7 +407,9 @@ impl<'a> TypeResolver<'a> {
             None => self.find_source_table(root),
         };
         if let Some(ref table) = source_table {
-            self.add_record_implicit_vars_for(table, root, &mut result);
+            for name in ["Rec", "xRec"] {
+                result.push(Self::record_variable(name, table, root));
+            }
         }
 
         match object {
@@ -368,63 +422,10 @@ impl<'a> TypeResolver<'a> {
         result
     }
 
-    /// Byte-offset table of line starts, built once per resolver.
-    fn line_index(&self) -> &crate::SourceLines<'a> {
+    /// Reuse the resolver's line starts for editor positions in the same snapshot.
+    pub fn line_index(&self) -> &crate::SourceLines<'a> {
         self.line_index
             .get_or_init(|| crate::SourceLines::new(self.source))
-    }
-
-    /// Content of line `row` (without its terminator), or `""` out of range.
-    fn source_line(&self, row: usize) -> &'a str {
-        self.line_index().line(row)
-    }
-
-    /// Find the object declaration enclosing the given position, for
-    /// multi-object files. `None` when the position sits outside every object.
-    fn find_enclosing_object(&self, position: Position) -> Option<Node<'a>> {
-        let row = position.line as usize;
-        let root = self.tree.root_node();
-        let mut cursor = root.walk();
-        let found = root
-            .children(&mut cursor)
-            .filter(|child| child.kind() == "object_declaration")
-            .find(|child| child.start_position().row <= row && row <= child.end_position().row);
-        found
-    }
-
-    /// Find the procedure/trigger declaration enclosing the given position.
-    fn find_enclosing_procedure(&self, position: Position) -> Option<Node<'a>> {
-        // Convert the LSP UTF-16 column to a byte column before constructing
-        // the tree-sitter Point. Otherwise lines containing non-ASCII
-        // identifiers resolve to the wrong descendant and we silently fall
-        // through to the text-scanning fallback.
-        //
-        let row = position.line as usize;
-        let line = self.source_line(row);
-        let column = super::utf16_col_to_byte_offset(line, position.character as usize);
-        let point = tree_sitter::Point { row, column };
-
-        let node = self
-            .tree
-            .root_node()
-            .descendant_for_point_range(point, point)?;
-        let mut current = node;
-
-        loop {
-            let kind = current.kind();
-            if kind == "procedure_declaration"
-                || kind == "trigger_declaration"
-                || kind == "event_procedure_declaration"
-            {
-                let proc_name = current
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(self.source).ok())
-                    .unwrap_or("(unknown)");
-                debug!(kind, name = proc_name, "find_enclosing_procedure: found");
-                return Some(current);
-            }
-            current = current.parent()?;
-        }
     }
 
     fn collect_local_vars(&self, proc_node: Node<'a>, result: &mut Vec<VariableDecl>) {
@@ -461,12 +462,13 @@ impl<'a> TypeResolver<'a> {
     fn parse_return_value(&self, proc_node: Node<'a>) -> Option<VariableDecl> {
         let name_node = proc_node.child_by_field_name("return_var")?;
         let name = self.node_text_clean(name_node)?;
-        let (type_name, type_subtype) =
+        let (type_name, type_subtype, subtype_is_qualified) =
             self.parse_type_reference(proc_node.child_by_field_name("return_type")?);
         Some(VariableDecl {
             name,
             type_name,
             type_subtype,
+            subtype_is_qualified,
             is_var: false,
             scope: VariableScope::ReturnValue,
             range: name_node.range(),
@@ -565,7 +567,7 @@ impl<'a> TypeResolver<'a> {
         let Some(type_node) = node.child_by_field_name("type") else {
             return Vec::new();
         };
-        let (type_name, type_subtype) = self.parse_type_reference(type_node);
+        let (type_name, type_subtype, subtype_is_qualified) = self.parse_type_reference(type_node);
 
         let mut cursor = node.walk();
         node.children_by_field_name("name", &mut cursor)
@@ -574,6 +576,7 @@ impl<'a> TypeResolver<'a> {
                     name,
                     type_name: type_name.clone(),
                     type_subtype: type_subtype.clone(),
+                    subtype_is_qualified,
                     is_var: false,
                     scope,
                     range: name_node.range(),
@@ -597,6 +600,7 @@ impl<'a> TypeResolver<'a> {
             name,
             type_name,
             type_subtype: None,
+            subtype_is_qualified: false,
             is_var: false,
             scope,
             range: name_node.range(),
@@ -608,7 +612,7 @@ impl<'a> TypeResolver<'a> {
         let name = self.node_text_clean(name_node)?;
 
         let type_node = node.child_by_field_name("type")?;
-        let (type_name, type_subtype) = self.parse_type_reference(type_node);
+        let (type_name, type_subtype, subtype_is_qualified) = self.parse_type_reference(type_node);
 
         let is_var = {
             let mut cursor = node.walk();
@@ -623,6 +627,7 @@ impl<'a> TypeResolver<'a> {
             name,
             type_name,
             type_subtype,
+            subtype_is_qualified,
             is_var,
             scope: VariableScope::Parameter,
             // A `var` parameter node starts at the `var` keyword, while the
@@ -670,16 +675,17 @@ impl<'a> TypeResolver<'a> {
         })
     }
 
-    /// Parse a type_reference node into (type_name, optional subtype).
+    /// Parse a type_reference into its type, optional subtype and qualification.
     ///
     /// Examples:
     /// - `Integer` -> ("Integer", None)
     /// - `Record "Customer"` -> ("Record", Some("Customer"))
     /// - `Codeunit "Sales-Post"` -> ("Codeunit", Some("Sales-Post"))
     /// - `Text[100]` -> ("Text", None)
-    fn parse_type_reference(&self, node: Node<'a>) -> (String, Option<String>) {
+    fn parse_type_reference(&self, node: Node<'a>) -> (String, Option<String>, bool) {
         let mut type_keyword = String::new();
         let mut subtype = None;
+        let mut qualified = false;
 
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -694,6 +700,11 @@ impl<'a> TypeResolver<'a> {
             {
                 if let Ok(text) = child.utf8_text(self.source) {
                     type_keyword = crate::clean_identifier(text);
+                }
+            } else if !type_keyword.is_empty() && kind == "qualified_name" {
+                if let Ok(text) = child.utf8_text(self.source) {
+                    subtype = Some(text.to_owned());
+                    qualified = true;
                 }
             } else if !type_keyword.is_empty()
                 && (kind == "name_or_keyword"
@@ -711,13 +722,14 @@ impl<'a> TypeResolver<'a> {
             }
         }
 
-        // A generic argument list belongs to the value type. Treating it
-        // as an object subtype would make member lookup search for a file.
+        // Keep the full value type so an index or Get call can recover
+        // the element. Its arguments are not an object subtype.
         if type_keyword.eq_ignore_ascii_case("list")
             || type_keyword.eq_ignore_ascii_case("dictionary")
+            || type_keyword.eq_ignore_ascii_case("array")
         {
             if let Ok(declaration) = node.utf8_text(self.source) {
-                return (declaration.trim().to_owned(), None);
+                return (declaration.trim().to_owned(), None, false);
             }
         }
 
@@ -726,7 +738,7 @@ impl<'a> TypeResolver<'a> {
             type_subtype = ?subtype,
             "parse_type_reference"
         );
-        (type_keyword, subtype)
+        (type_keyword, subtype, qualified)
     }
 
     /// Inject the `this` implicit variable for the enclosing object.
@@ -754,6 +766,7 @@ impl<'a> TypeResolver<'a> {
                 name: "this".to_string(),
                 type_name: object_kind_to_al_type(&kind),
                 type_subtype: Some(name),
+                subtype_is_qualified: false,
                 is_var: false,
                 scope: VariableScope::SelfImplicit,
                 range: obj.range(),
@@ -772,37 +785,23 @@ impl<'a> TypeResolver<'a> {
             name: "this".to_string(),
             type_name: object_kind_to_al_type(&obj.kind),
             type_subtype: Some(obj.name),
+            subtype_is_qualified: false,
             is_var: false,
             scope: VariableScope::SelfImplicit,
             range: obj.range,
         });
     }
 
-    /// Inner helper that injects Rec/xRec given a pre-resolved table name.
-    /// Splits the work so the caller can amortise `find_source_table` (a full
-    /// root-children walk) across multiple consumers in `variables_at`.
-    fn add_record_implicit_vars_for(
-        &self,
-        table: &str,
-        root: Node<'a>,
-        result: &mut Vec<VariableDecl>,
-    ) {
-        result.push(VariableDecl {
-            name: "Rec".to_string(),
+    fn record_variable(name: &str, table: &str, scope: Node<'_>) -> VariableDecl {
+        VariableDecl {
+            name: name.to_string(),
             type_name: "Record".to_string(),
             type_subtype: Some(table.to_string()),
+            subtype_is_qualified: false,
             is_var: false,
             scope: VariableScope::TriggerImplicit,
-            range: root.range(),
-        });
-        result.push(VariableDecl {
-            name: "xRec".to_string(),
-            type_name: "Record".to_string(),
-            type_subtype: Some(table.to_string()),
-            is_var: false,
-            scope: VariableScope::TriggerImplicit,
-            range: root.range(),
-        });
+            range: scope.range(),
+        }
     }
 
     /// Add trigger-implicit variables based on the object type.
@@ -838,6 +837,7 @@ impl<'a> TypeResolver<'a> {
                 } else {
                     None
                 },
+                subtype_is_qualified: false,
                 is_var: false,
                 scope: VariableScope::TriggerImplicit,
                 range: owner.range(),
@@ -865,45 +865,7 @@ impl<'a> TypeResolver<'a> {
         let kind_node = object.child_by_field_name("kind")?;
         let kind = kind_node.kind();
         if kind == "kw_tableextension" {
-            // A tableextension's Rec is the *extended* table, not the
-            // extension's own name: `tableextension 50100 "My Ext" extends
-            // Customer` binds Rec to Customer. The grammar parses the
-            // `extends Customer` clause as an `implements_clause` whose first
-            // child is the `extends` keyword.
-            let mut obj_cursor = object.walk();
-            for c in object.children(&mut obj_cursor) {
-                if c.kind() != "implements_clause" {
-                    continue;
-                }
-                let mut clause_cursor = c.walk();
-                let mut is_extends = false;
-                for clause_child in c.children(&mut clause_cursor) {
-                    if !is_extends {
-                        let Ok(keyword) = clause_child.utf8_text(self.source) else {
-                            break;
-                        };
-                        if !keyword.trim().eq_ignore_ascii_case("extends") {
-                            break;
-                        }
-                        is_extends = true;
-                        continue;
-                    }
-                    if matches!(
-                        clause_child.kind(),
-                        "name" | "identifier" | "quoted_identifier" | "name_or_keyword"
-                    ) {
-                        if let Some(name) = self.node_text_clean(clause_child) {
-                            debug!(
-                                object_kind = kind,
-                                source_table = %name,
-                                "source_table_of: tableextension extends"
-                            );
-                            return Some(name);
-                        }
-                    }
-                }
-            }
-            return None;
+            return crate::extension_target(object, self.source).map(|target| target.reference());
         }
         if kind == "kw_table" {
             let mut obj_cursor = object.walk();
@@ -985,6 +947,7 @@ impl<'a> TypeResolver<'a> {
                                 name,
                                 type_name: "Record".to_owned(),
                                 type_subtype: Some(table),
+                                subtype_is_qualified: false,
                                 is_var: false,
                                 scope: VariableScope::Global,
                                 range: name_node.range(),
@@ -1658,6 +1621,49 @@ mod tests {
         assert_eq!(
             next.resolve_type("Entry", second).unwrap().type_name,
             "Codeunit"
+        );
+    }
+
+    #[test]
+    fn adjacent_objects_use_the_full_position_for_variable_scope() {
+        let src = concat!(
+            "table 50100 Orders { fields { field(1; Flag; Boolean) {} } var Shared: Date; } ",
+            "/* 📦📦 */ codeunit 50101 Flags { var Shared: Boolean; ",
+            "procedure Test() begin Shared := true; end; }",
+        );
+        let (tree, text) = parse(src);
+        assert!(!tree.root_node().has_error());
+        let resolver = TypeResolver::new(&tree, &text);
+        let at = |needle: &str| Position {
+            line: 0,
+            character: src[..src.find(needle).unwrap()].encode_utf16().count() as u32,
+        };
+        let first = at("Shared: Date");
+        let second = at("Shared :=");
+        assert_eq!(
+            resolver.resolve_type("Shared", first).unwrap().type_name,
+            "Date"
+        );
+        assert_eq!(
+            resolver.resolve_type("Shared", second).unwrap().type_name,
+            "Boolean"
+        );
+        assert_eq!(
+            resolver
+                .resolve_type("this", second)
+                .unwrap()
+                .type_subtype
+                .as_deref(),
+            Some("Flags")
+        );
+        assert!(resolver.resolve_type("Rec", second).is_none());
+        assert_eq!(
+            resolver
+                .resolve_type("Rec", first)
+                .unwrap()
+                .type_subtype
+                .as_deref(),
+            Some("Orders")
         );
     }
 

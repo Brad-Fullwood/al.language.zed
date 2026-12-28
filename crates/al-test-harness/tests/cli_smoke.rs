@@ -12,6 +12,16 @@ use std::time::{Duration, Instant};
 
 use al_test_harness::{al_explorer_binary, test_project_dir};
 
+#[path = "support/subscribers.rs"]
+mod subscribers;
+#[path = "support/symbol_package.rs"]
+mod symbol_package;
+use symbol_package::symbol_package_with_source;
+
+#[path = "support/fixture.rs"]
+mod fixture;
+use fixture::isolated_test_project;
+
 static CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[path = "cli_smoke/task_outcomes.rs"]
@@ -144,6 +154,96 @@ fn assert_contains(args: &[&str], needle: &str, expect_success: bool) {
         "`al-explorer {}` output missing {needle:?}:\n{out}",
         args.join(" ")
     );
+}
+
+#[test]
+fn subscriber_listing_trace_and_lint_agree_on_the_same_handlers() {
+    use subscribers::{LISTENERS, TABLE_HANDLERS};
+    let project = subscribers::project();
+    let run = |args: &[&str]| run_al_in(project.path(), args);
+    let listed = run(&["--json", "subscribers", ""]);
+    let traced = run(&["--json", "trace", "OnAfterModifyEvent"]);
+    let published = run(&["--json", "events", "OnDeliveryPlanned"]);
+    let internal = run(&["--json", "trace", "OnDeliveryPlanned"]);
+    let linted = run(&["--json", "lint", "--all"]);
+    let unused = run(&["--json", "dead-code"]);
+    let _ = run(&["daemon-shutdown"]);
+    let parse = |output: std::process::Output| {
+        serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"))
+    };
+    let unused = parse(unused);
+    assert!(
+        unused
+            .iter()
+            .all(|row| row["k"] != "subscriber" && row["kind"] != "subscriber"),
+        "live handlers: {unused:#?}"
+    );
+    let rows = parse(listed);
+    assert_eq!(rows.len(), TABLE_HANDLERS.len() + 5, "{rows:#?}");
+    let mut handlers = BTreeSet::new();
+    for row in &rows {
+        assert_eq!(row["resolved"], true, "{row}");
+        let name = row["methodName"].as_str().unwrap();
+        if name == "PlanDelivery" {
+            assert_eq!(row["targetObjectName"], "Delivery, Hub");
+            assert_eq!(row["targetEventName"], "OnDeliveryPlanned");
+        } else if name.starts_with("Dispatch") {
+            assert_eq!(row["targetObjectName"], "Delivery, Hub");
+            assert_eq!(row["targetEventName"], "On Year's End");
+        } else {
+            assert!(
+                row["targetObjectName"]
+                    .as_str()
+                    .unwrap()
+                    .eq_ignore_ascii_case("Produce Entry"),
+                "{row}"
+            );
+            assert_eq!(row["targetEventName"], "OnAfterModifyEvent");
+            assert!(handlers.insert(name));
+        }
+    }
+    assert_eq!(
+        handlers,
+        TABLE_HANDLERS.iter().map(|(name, _)| *name).collect()
+    );
+    let published = parse(published);
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0]["methodName"], "OnDeliveryPlanned");
+    assert_eq!(published[0]["eventType"], "InternalEvent");
+    let internal = parse(internal);
+    assert!(
+        internal
+            .iter()
+            .any(|row| { row["edgeType"] == "subscribes_to" && row["name"] == "PlanDelivery" }),
+        "{internal:?}"
+    );
+    let trace = parse(traced);
+    let traced: BTreeSet<_> = trace
+        .iter()
+        .filter(|row| row["edgeType"] == "subscribes_to")
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(traced, handlers);
+    let reports = parse(linted);
+    let report = reports
+        .iter()
+        .find(|item| item["file"].as_str().unwrap().ends_with(LISTENERS))
+        .unwrap();
+    let lines: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["code"] == "AL-NL003")
+        .map(|item| item["line"].as_u64().unwrap())
+        .collect();
+    let source = std::fs::read_to_string(project.path().join(LISTENERS)).unwrap();
+    let expected: Vec<_> = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.contains("Commit();").then_some(i as u64 + 1))
+        .collect();
+    assert_eq!(lines, expected, "{reports:#?}");
 }
 
 #[test]
@@ -343,40 +443,6 @@ fn formatting_a_file_outside_the_project_is_refused() {
     );
 }
 
-fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
-    std::fs::create_dir_all(destination)
-        .unwrap_or_else(|error| panic!("create {}: {error}", destination.display()));
-    for entry in std::fs::read_dir(source)
-        .unwrap_or_else(|error| panic!("read {}: {error}", source.display()))
-    {
-        let entry = entry.expect("read fixture directory entry");
-        let source_path = entry.path();
-        let destination_path = destination.join(entry.file_name());
-        if entry.file_type().expect("fixture entry type").is_dir() {
-            copy_tree(&source_path, &destination_path);
-        } else {
-            std::fs::copy(&source_path, &destination_path).unwrap_or_else(|error| {
-                panic!(
-                    "copy {} -> {}: {error}",
-                    source_path.display(),
-                    destination_path.display()
-                )
-            });
-        }
-    }
-}
-
-fn isolated_test_project() -> tempfile::TempDir {
-    let project = tempfile::tempdir().expect("create isolated CLI project");
-    std::fs::copy(
-        test_project_dir().join("app.json"),
-        project.path().join("app.json"),
-    )
-    .expect("copy app.json");
-    copy_tree(&test_project_dir().join("src"), &project.path().join("src"));
-    project
-}
-
 /// The daemon read the workspace once at startup, so a file written or edited
 /// after its first request was invisible until it exited: an agent that
 /// created an object and then looked it up was told it did not exist.
@@ -564,37 +630,6 @@ fn table_package(app_id: &str, name: &str, table_id: i32, table: &str) -> Vec<u8
 /// A symbol package holding `symbols` as its `SymbolReference.json`.
 fn symbol_package(app_id: &str, name: &str, symbols: serde_json::Value) -> Vec<u8> {
     symbol_package_with_source(app_id, name, symbols, &[])
-}
-
-fn symbol_package_with_source(
-    app_id: &str,
-    name: &str,
-    symbols: serde_json::Value,
-    source: &[(&str, &str)],
-) -> Vec<u8> {
-    use std::io::Write;
-    let manifest = format!(
-        r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Tests" Version="1.0.0.0" /></Package>"#
-    );
-    let symbols = symbols.to_string();
-    let mut archive = Vec::new();
-    {
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut archive));
-        let options = zip::write::SimpleFileOptions::default();
-        zip.start_file("NavxManifest.xml", options).unwrap();
-        zip.write_all(manifest.as_bytes()).unwrap();
-        zip.start_file("SymbolReference.json", options).unwrap();
-        zip.write_all(symbols.as_bytes()).unwrap();
-        for &(path, text) in source {
-            zip.start_file(path, options).unwrap();
-            zip.write_all(text.as_bytes()).unwrap();
-        }
-        zip.finish().unwrap();
-    }
-    let mut bytes = b"NAVX".to_vec();
-    bytes.resize(40, 0);
-    bytes.extend_from_slice(&archive);
-    bytes
 }
 
 /// A page binding comes from the workspace. A codeunit's local variable and

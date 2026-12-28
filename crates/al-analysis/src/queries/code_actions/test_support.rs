@@ -21,25 +21,34 @@ use url::Url;
 
 use super::{CodeActionEntry, Position, TextEdit};
 
+pub(super) fn open_doc(ws: &al_workspace::Workspace, uri: &url::Url, al_code: &str) {
+    ws.documents.open(uri.clone(), al_code.to_string()).unwrap();
+}
+
 /// Convert an LSP position into a byte offset in `source`.
 ///
-/// A line past the end of the document clamps to `source.len()` so a
-/// deliberately out-of-range edit surfaces as a clean assertion instead of a
-/// panic inside the helper.
+/// Do not clamp malformed edits: a missing line or an invalid UTF-16
+/// column can otherwise turn into a passing insertion at EOF.
 fn offset(source: &str, position: Position) -> usize {
     let mut line_start = 0usize;
     for _ in 0..position.line {
         match source[line_start..].find('\n') {
             Some(relative) => line_start += relative + 1,
-            None => return source.len(),
+            None => panic!("edit past last line: {position:?}"),
         }
     }
     let line_end = source[line_start..]
         .find('\n')
         .map_or(source.len(), |relative| line_start + relative);
     let line = &source[line_start..line_end];
+    let line = line.strip_suffix('\r').unwrap_or(line);
     let byte = al_syntax::utf16_col_to_byte_offset(line, position.character as usize);
-    (line_start + byte).min(source.len())
+    assert_eq!(
+        line[..byte].encode_utf16().count(),
+        position.character as usize,
+        "invalid edit column: {position:?}"
+    );
+    line_start + byte
 }
 
 /// Apply a set of `TextEdit`s to `source` exactly as an LSP client would.
@@ -201,4 +210,40 @@ pub(super) fn assert_action_applies_cleanly_to(
         );
     }
     sources
+}
+
+#[test]
+#[should_panic(expected = "edit past last line")]
+fn an_unterminated_line_has_no_following_line() {
+    offset(
+        "end;",
+        Position {
+            line: 1,
+            character: 0,
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "invalid edit column")]
+fn cannot_insert_between_a_surrogate_pair() {
+    offset(
+        "🦀",
+        Position {
+            line: 0,
+            character: 1,
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "invalid edit column")]
+fn a_carriage_return_does_not_extend_the_line() {
+    offset(
+        "a\r\n",
+        Position {
+            line: 0,
+            character: 2,
+        },
+    );
 }

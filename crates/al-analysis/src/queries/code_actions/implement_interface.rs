@@ -1,9 +1,10 @@
 //! Interface stub-generation source action.
 
 use al_syntax::IdentifierText;
+use std::collections::HashSet;
 use url::Url;
 
-use super::{detect_indent, quote_al_identifier, single_edit_ws};
+use super::{detect_indent, quote_identifier_value, single_edit_ws};
 use super::{CodeActionEntry, CodeActionKind, Range, TextEdit};
 use al_workspace::Workspace;
 
@@ -15,10 +16,13 @@ pub(super) fn source_action_implement_interface(
     text: &str,
     range: Range,
 ) -> Vec<CodeActionEntry> {
-    match al_source::parsing::get_or_parse(&workspace.documents, uri) {
-        Some((_, tree)) => source_action_implement_interface_in(workspace, uri, text, &tree, range),
-        None => Vec::new(),
-    }
+    let Some((_, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
+        return Vec::new();
+    };
+    let Some(cursor) = super::ActionCursor::at(text, range.start) else {
+        return Vec::new();
+    };
+    source_action_implement_interface_in(workspace, uri, text, &tree, cursor.point)
 }
 
 pub(super) fn source_action_implement_interface_in(
@@ -26,18 +30,10 @@ pub(super) fn source_action_implement_interface_in(
     uri: &Url,
     text: &str,
     tree: &tree_sitter::Tree,
-    range: Range,
+    point: tree_sitter::Point,
 ) -> Vec<CodeActionEntry> {
     let root = tree.root_node();
     let source = text.as_bytes();
-
-    // LSP positions use UTF-16 code units; tree-sitter uses byte offsets.
-    let Some(cursor_line) = text.lines().nth(range.start.line as usize) else {
-        return Vec::new();
-    };
-    let col_bytes =
-        crate::resolution::utf16_col_to_byte_offset(cursor_line, range.start.character as usize);
-    let point = tree_sitter::Point::new(range.start.line as usize, col_bytes);
     let obj_node = match find_codeunit_at_point(root, source, point) {
         Some(n) => n,
         None => return Vec::new(),
@@ -65,16 +61,7 @@ pub(super) fn source_action_implement_interface_in(
     let mut actions = Vec::new();
 
     for iface_name in &interface_names {
-        let methods = collect_interface_methods(workspace, iface_name);
-        if methods.is_empty() {
-            continue;
-        }
-
-        let missing: Vec<_> = methods
-            .iter()
-            .filter(|m| !existing_procs.iter().any(|p| p.is_identifier(&m.name)))
-            .collect();
-
+        let missing = collect_interface_methods(workspace, iface_name, &existing_procs);
         if missing.is_empty() {
             continue;
         }
@@ -85,14 +72,14 @@ pub(super) fn source_action_implement_interface_in(
             stub_text.push('\n');
             stub_text.push_str(&indent);
             stub_text.push_str("procedure ");
-            stub_text.push_str(&quote_al_identifier(&method.name));
+            stub_text.push_str(&quote_identifier_value(&method.name));
             stub_text.push('(');
 
             let param_strs: Vec<String> = method
                 .parameters
                 .iter()
                 .map(|p| {
-                    let name = quote_al_identifier(&p.name);
+                    let name = quote_identifier_value(&p.name);
                     if p.is_var {
                         format!("var {}: {}", name, p.type_name)
                     } else {
@@ -148,23 +135,81 @@ pub(super) fn source_action_implement_interface_in(
 /// interfaces extend each other cannot loop forever.
 const MAX_INTERFACE_INHERITANCE_DEPTH: usize = 16;
 
-/// Collect every method an implementer must provide for `iface_name`,
+// The symbol index and syntax tree use different parameter structs. Match both
+// by ordered parameter types and passing modes, independent of parameter names
+// and the spelling of a named return. Keep the original symbol for rendering.
+type Signature = (String, Vec<ParameterKey>);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ParameterKey {
+    is_var: bool,
+    ty: String,
+    namespace: Option<String>,
+}
+
+// Short names in package metadata can match qualified source declarations
+// and vice versa. This is deliberately not equality: an unresolved Entry
+// could be either Sales.Entry or Stock.Entry, so don't insert either blindly.
+fn may_match(a: &Signature, b: &Signature) -> bool {
+    a.0 == b.0
+        && a.1.len() == b.1.len()
+        && a.1.iter().zip(&b.1).all(|(x, y)| {
+            x.is_var == y.is_var
+                && x.ty == y.ty
+                && (x.namespace.is_none() || y.namespace.is_none() || x.namespace == y.namespace)
+        })
+}
+
+fn signature<'a>(name: &str, parameters: impl Iterator<Item = (bool, &'a str)>) -> Signature {
+    let parameters = parameters
+        .map(|(is_var, ty)| {
+            // Packages quote even bare object names. A dot inside a quoted
+            // identifier belongs to the name, unlike a namespace separator.
+            let ty = ty.trim();
+            let (key, namespace) = match ty.split_once(char::is_whitespace) {
+                Some((kind, rest))
+                    if kind.eq_ignore_ascii_case("record")
+                        || al_syntax::language_data::object_type_by_keyword(kind).is_some() =>
+                {
+                    let (namespace, subtype) = crate::resolution::type_text::split_last(rest, ".")
+                        .map_or((None, rest), |(ns, name)| {
+                            (Some(ns.trim().identifier_key()), name)
+                        });
+                    (
+                        format!("{} {}", kind, subtype.trim().unquote_identifier()),
+                        namespace,
+                    )
+                }
+                _ => (ty.to_string(), None),
+            };
+            ParameterKey {
+                is_var,
+                ty: key.identifier_key(),
+                namespace,
+            }
+        })
+        .collect();
+    (name.identifier_key(), parameters)
+}
+
+/// Collect every missing method an implementer must provide for `iface_name`,
 /// including those inherited through `interface IB extends IA`.
 ///
 /// Methods declared by the interface itself win over an inherited method with
-/// the same name (an override), and the result is ordered
+/// the same signature (an override), and the result is ordered
 /// most-derived-interface first so generated stubs read in declaration order.
 fn collect_interface_methods(
     workspace: &Workspace,
     iface_name: &str,
+    existing: &HashSet<Signature>,
 ) -> Vec<al_symbols::MethodSymbol> {
     let interfaces = workspace
         .symbols
         .get_by_kind(al_symbols::model::ObjectKind::Interface);
 
-    let mut methods: Vec<al_symbols::MethodSymbol> = Vec::new();
-    let mut seen_methods: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_interfaces: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut methods = Vec::new();
+    let mut seen_methods = HashSet::new();
+    let mut seen_interfaces = HashSet::new();
     let mut pending = vec![iface_name.to_string()];
 
     for _ in 0..MAX_INTERFACE_INHERITANCE_DEPTH {
@@ -178,8 +223,28 @@ fn collect_interface_methods(
                 continue;
             };
             for method in &entry.methods {
-                if seen_methods.insert(method.name.identifier_key()) {
-                    methods.push(method.clone());
+                // An incomplete package declaration cannot produce a valid stub.
+                if method.name.trim().is_empty()
+                    || method
+                        .return_type
+                        .as_deref()
+                        .is_some_and(|ty| ty.trim().is_empty())
+                    || method
+                        .parameters
+                        .iter()
+                        .any(|p| p.name.trim().is_empty() || p.type_name.trim().is_empty())
+                {
+                    continue;
+                }
+                let key = signature(
+                    &method.name,
+                    method
+                        .parameters
+                        .iter()
+                        .map(|p| (p.is_var, p.type_name.as_str())),
+                );
+                if seen_methods.insert(key.clone()) {
+                    methods.push((key, method.clone()));
                 }
             }
             // AL spells interface inheritance `interface IB extends IA`; some
@@ -195,7 +260,34 @@ fn collect_interface_methods(
         pending = next;
     }
 
+    // A more specific spelling must preserve every explicit namespace.
+    // (Sales.Entry, Entry) and (Entry, Stock.Entry) are incomparable.
+    methods.retain(|(key, _)| {
+        !seen_methods.iter().any(|other| {
+            other != key
+                && may_match(other, key)
+                && key
+                    .1
+                    .iter()
+                    .zip(&other.1)
+                    .all(|(p, q)| p.namespace.is_none() || q.namespace.is_some())
+        })
+    });
+
+    // Bind exact implementations first. Only unmatched declarations need
+    // the conservative short-name fallback, or one implementation could
+    // consume a second, distinct overload as well.
+    let unmatched: Vec<_> = existing
+        .iter()
+        .filter(|decl| !methods.iter().any(|(key, _)| key == *decl))
+        .collect();
     methods
+        .into_iter()
+        .filter_map(|(key, method)| {
+            (!existing.contains(&key) && !unmatched.iter().any(|decl| may_match(decl, &key)))
+                .then_some(method)
+        })
+        .collect()
 }
 
 fn find_codeunit_at_point<'a>(
@@ -226,52 +318,74 @@ fn find_codeunit_at_point<'a>(
 
 /// Extract interface names from the object declaration node.
 ///
-/// tree-sitter-al wraps each implemented interface in an `implements_clause`
-/// node containing `metadata_keyword("implements")` + `name(...)`.
+/// Only the first name is inside the clause. The grammar emits each
+/// subsequent comma and identifier as siblings before the object body.
 fn extract_interface_names(obj_node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
-
-    for i in 0..obj_node.child_count() {
-        let Some(child) = obj_node.child(i) else {
-            continue;
-        };
-
-        if child.kind() == "implements_clause" {
-            for j in 0..child.child_count() {
-                let Some(inner) = child.child(j) else {
+    let mut cursor = obj_node.walk();
+    let mut in_list = false;
+    for child in obj_node.children(&mut cursor) {
+        let name = match child.kind() {
+            "implements_clause" => {
+                in_list = child
+                    .child(0)
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .is_some_and(|kw| kw.eq_ignore_ascii_case("implements"));
+                if !in_list {
                     continue;
-                };
-                if inner.kind() == "name"
-                    || inner.kind() == "identifier"
-                    || inner.kind() == "quoted_identifier"
-                {
-                    if let Ok(t) = inner.utf8_text(source) {
-                        let name = t.unquote_identifier();
-                        if !name.is_empty() {
-                            names.push(name.to_string());
-                        }
-                    }
                 }
+                let mut parts = child.walk();
+                let name = child.children(&mut parts).find(|n| n.kind() == "name");
+                name
             }
+            "comma" | "comment" => continue,
+            "identifier" | "quoted_identifier" | "name" | "name_or_keyword" if in_list => {
+                Some(child)
+            }
+            _ => {
+                in_list = false;
+                continue;
+            }
+        };
+        if let Some(name) = name.and_then(|n| al_syntax::node_text_clean(n, source)) {
+            names.push(name);
         }
     }
-
     names
 }
 
-fn collect_existing_procedures(obj_node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
-    let mut procs = Vec::new();
+fn collect_existing_procedures(obj_node: tree_sitter::Node, source: &[u8]) -> HashSet<Signature> {
+    let mut procs = HashSet::new();
     // Iterative BFS/DFS to avoid stack overflow on deep trees.
     let mut stack = vec![obj_node];
     while let Some(node) = stack.pop() {
-        if node.kind() == "procedure_declaration" || node.kind() == "event_procedure_declaration" {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                if let Ok(name) = name_node.utf8_text(source) {
-                    procs.push(name.unquote_identifier().into_owned());
-                }
+        if matches!(
+            node.kind(),
+            "procedure_declaration" | "event_procedure_declaration"
+        ) {
+            // procedure_info only accepts ordinary procedures and triggers.
+            // Both declaration forms expose the same parameter fields.
+            if let (Some(name), Some(params)) = (
+                node.child_by_field_name("name")
+                    .and_then(|n| al_syntax::node_text_clean(n, source)),
+                node.child_by_field_name("parameters"),
+            ) {
+                let mut cursor = params.walk();
+                let parameters = params
+                    .named_children(&mut cursor)
+                    .filter(|n| n.kind() == "parameter")
+                    .map(|p| {
+                        let mut parts = p.walk();
+                        let is_var = p.children(&mut parts).any(|n| n.kind() == "kw_var");
+                        let ty = p
+                            .child_by_field_name("type")
+                            .and_then(|n| n.utf8_text(source).ok())
+                            .unwrap_or_default();
+                        (is_var, ty)
+                    });
+                procs.insert(signature(&name, parameters));
+                continue;
             }
-            // Don't descend into procedure bodies
-            continue;
         }
         for i in (0..node.child_count()).rev() {
             if let Some(child) = node.child(i) {
@@ -788,11 +902,300 @@ mod tests {
     }
 
     #[test]
-    fn quote_al_identifier_leaves_bare_names_alone() {
-        assert_eq!(quote_al_identifier("DoSomething"), "DoSomething");
-        assert_eq!(quote_al_identifier("_private1"), "_private1");
-        assert_eq!(quote_al_identifier("Post Document"), "\"Post Document\"");
+    fn implement_interface_preserves_overloads_and_shared_methods_on_reapply() {
+        let ws = Workspace::new();
+        let shared = make_method("Shared", vec![], None);
+        let text = make_method(
+            "Run Job",
+            vec![make_param("New Value", "Text", true)],
+            Some("Boolean"),
+        );
+        ws.symbols.add_entries(&[
+            make_interface_entry(
+                "Base Contract",
+                vec![
+                    make_method("Run Job", vec![make_param("Value", "Integer", false)], None),
+                    make_method("Run Job", vec![make_param("JobDate", "Date", false)], None),
+                    make_method(
+                        "Run Job",
+                        vec![make_param("Old Name", "Text", true)],
+                        Some("Boolean"),
+                    ),
+                    shared.clone(),
+                ],
+            ),
+            make_interface_entry_extending(
+                "My Contract",
+                Some("Base Contract"),
+                vec![text, make_method("Run Job", vec![], None)],
+            ),
+            make_interface_entry(
+                "IOther",
+                vec![
+                    shared,
+                    make_method("Extra", vec![], None),
+                    make_method("Incomplete", vec![make_param("Arg", "", false)], None),
+                ],
+            ),
+        ]);
+        let source = r#"codeunit 50100 Demo implements "My Contract", IOther
+{
+    procedure "RUN JOB"(Arg: integer)
+    begin
+    end;
+}
+"#;
+        let uri = Url::parse("file:///test/Overloaded.al").unwrap();
+        let actions = |source: &str| {
+            open_doc(&ws, &uri, source);
+            source_action_implement_interface(&ws, &uri, source, cursor(0, 10))
+        };
+        let first = actions(source);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].title, "Implement interface 'My Contract'");
+        let updated = super::super::test_support::assert_action_applies_cleanly(
+            source,
+            &first[0],
+            "overloads",
+        );
+        assert!(
+            updated.contains(r#"procedure "Run Job"(var "New Value": Text): Boolean"#),
+            "{updated}"
+        );
+        assert!(
+            updated.contains(r#"procedure "Run Job"(JobDate: Date)"#),
+            "{updated}"
+        );
+        assert!(updated.contains(r#"procedure "Run Job"()"#), "{updated}");
+        assert_eq!(updated.matches("procedure ").count(), 5, "{updated}");
+        let remaining = actions(&updated);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].title, "Implement interface 'IOther'");
+        let complete = super::super::test_support::assert_action_applies_cleanly(
+            &updated,
+            &remaining[0],
+            "shared method",
+        );
+        assert_eq!(
+            complete.matches("procedure Shared()").count(),
+            1,
+            "{complete}"
+        );
+        assert_eq!(
+            complete.matches("procedure Extra()").count(),
+            1,
+            "{complete}"
+        );
+        assert!(!complete.contains("Incomplete"), "{complete}");
+        assert!(actions(&complete).is_empty(), "{complete}");
+    }
+
+    #[test]
+    fn implement_interface_matches_quoted_subtypes_and_named_returns() {
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[make_interface_entry(
+            "IRead",
+            vec![
+                make_method(
+                    "ReadValue",
+                    vec![make_param("InputRecord", r#"Record "Customer""#, false)],
+                    Some("Boolean"),
+                ),
+                make_method(
+                    "ReadValue",
+                    vec![make_param("InputRecord", r#"Record "Other Record""#, false)],
+                    Some("Boolean"),
+                ),
+            ],
+        )]);
+        let source = r#"codeunit 50100 Demo implements IRead
+{
+    procedure ReadValue(Input: Record Customer) Success: Boolean
+    begin
+    end;
+}
+"#;
+        let uri = Url::parse("file:///test/NamedReturn.al").unwrap();
+        open_doc(&ws, &uri, source);
+        let actions = source_action_implement_interface(&ws, &uri, source, cursor(0, 10));
+        assert_eq!(actions.len(), 1);
+        let updated = super::super::test_support::assert_action_applies_cleanly(
+            source,
+            &actions[0],
+            "record overload",
+        );
+        assert_eq!(
+            updated.matches("procedure ReadValue").count(),
+            2,
+            "{updated}"
+        );
+        assert!(
+            updated.contains(r#"procedure ReadValue(InputRecord: Record "Other Record"): Boolean"#),
+            "{updated}"
+        );
+        open_doc(&ws, &uri, &updated);
+        assert!(source_action_implement_interface(&ws, &uri, &updated, cursor(0, 10)).is_empty());
+    }
+
+    #[test]
+    fn implement_interface_distinguishes_namespaces_but_avoids_ambiguous_short_names() {
+        let ws = Workspace::new();
+        let run = |ty| make_method("Run", vec![make_param("JobArg", ty, false)], None);
+        ws.symbols.add_entries(&[
+            make_interface_entry(
+                "IProbe",
+                vec![
+                    run("Record Entry"),
+                    run("Record Sales.Entry"),
+                    run("Record Stock.Entry"),
+                ],
+            ),
+            make_interface_entry("IShort", vec![run(r#"Record "Entry""#)]),
+        ]);
+        let uri = Url::parse("file:///test/Namespaces.al").unwrap();
+        let actions = |source: &str| {
+            open_doc(&ws, &uri, source);
+            source_action_implement_interface(&ws, &uri, source, cursor(0, 10))
+        };
+        let empty = "codeunit 50100 Demo implements IProbe { }";
+        let updated = super::super::test_support::assert_action_applies_cleanly(
+            empty,
+            &actions(empty)[0],
+            "qualified overloads",
+        );
+        assert_eq!(updated.matches("procedure Run(").count(), 2, "{updated}");
+        for name in ["Sales.Entry", "Stock.Entry"] {
+            assert_eq!(
+                updated
+                    .matches(&format!("procedure Run(JobArg: Record {name})"))
+                    .count(),
+                1,
+                "{updated}"
+            );
+        }
+        assert!(actions(&updated).is_empty());
+        let partial = r#"codeunit 50100 Demo implements IProbe
+{
+    procedure Run(Arg: Record Sales."Entry")
+    begin
+    end;
+}
+"#;
+        let complete = super::super::test_support::assert_action_applies_cleanly(
+            partial,
+            &actions(partial)[0],
+            "one qualified overload",
+        );
+        assert_eq!(complete.matches("procedure Run(").count(), 2, "{complete}");
+        assert!(complete.contains("procedure Run(JobArg: Record Stock.Entry)"));
+        assert!(actions(&complete).is_empty());
+        assert!(actions(&partial.replace(r#"Sales."Entry""#, "Entry")).is_empty());
+        assert!(actions(&partial.replace("IProbe", "IShort")).is_empty());
+    }
+
+    #[test]
+    fn implement_interface_keeps_crossed_qualifications_independent() {
+        let ws = Workspace::new();
+        let run = |a, b| {
+            make_method(
+                "Run",
+                vec![make_param("A", a, false), make_param("B", b, false)],
+                None,
+            )
+        };
+        let mut contract = make_interface_entry(
+            "IProbe",
+            vec![
+                run("Record Sales.Entry", "Record Entry"),
+                run("Record Entry", "Record Stock.Entry"),
+            ],
+        );
+        contract.namespace = "Ledger".into();
+        let table = |id, namespace: &str| {
+            let mut entry = make_interface_entry("Entry", vec![]);
+            entry.kind = ObjectKind::Table;
+            entry.namespace = namespace.into();
+            entry.id = id;
+            entry
+        };
+        ws.symbols.add_entries(&[
+            contract,
+            table(50101, "Ledger"),
+            table(50102, "Sales"),
+            table(50103, "Stock"),
+        ]);
+        let uri = Url::parse("file:///test/Crossed.al").unwrap();
+        let actions = |source: &str| {
+            open_doc(&ws, &uri, source);
+            source_action_implement_interface(&ws, &uri, source, cursor(1, 10))
+        };
+        let empty = "namespace Ledger;\ncodeunit 50100 Demo implements IProbe\n{\n}\n";
+        let offered = actions(empty);
+        let (_, tree) = al_source::parsing::get_or_parse(&ws.documents, &uri).unwrap();
+        let symbols = crate::queries::source_symbols(&ws, &uri, &tree, empty);
+        assert_eq!(
+            crate::resolution::workspace_objects::object_namespace(
+                &ws, &symbols, "Entry", "Record"
+            ),
+            Some("Ledger")
+        );
+        let first = "procedure Run(A: Record Sales.Entry; B: Record Entry)";
+        let second = "procedure Run(A: Record Entry; B: Record Stock.Entry)";
+        let apply = |source: &str, actions: &[CodeActionEntry]| {
+            assert_eq!(actions.len(), 1);
+            let updated = super::super::test_support::assert_action_applies_cleanly(
+                source,
+                &actions[0],
+                "crossed qualifications",
+            );
+            for header in [first, second] {
+                assert_eq!(updated.matches(header).count(), 1, "{updated}");
+            }
+            updated
+        };
+        let complete = apply(empty, &offered);
+        assert!(actions(&complete).is_empty());
+        for header in [first, second] {
+            let partial = empty.replace('}', &format!("    {header}\n    begin\n    end;\n}}"));
+            let complete = apply(&partial, &actions(&partial));
+            assert!(actions(&complete).is_empty());
+        }
+    }
+
+    #[test]
+    fn implement_interface_escapes_decoded_quotes_once() {
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[make_interface_entry(
+            "IProbe",
+            vec![make_method(
+                r#"Post "Now""#,
+                vec![make_param(r#""Input""#, "Integer", false)],
+                None,
+            )],
+        )]);
+        let uri = Url::parse("file:///test/Quotes.al").unwrap();
+        let source = "codeunit 50100 Demo implements IProbe { }";
+        open_doc(&ws, &uri, source);
+        let actions = source_action_implement_interface(&ws, &uri, source, cursor(0, 10));
+        let updated = super::super::test_support::assert_action_applies_cleanly(
+            source,
+            &actions[0],
+            "decoded names",
+        );
+        assert!(
+            updated.contains(r#"procedure "Post ""Now"""("""Input""": Integer)"#),
+            "{updated}"
+        );
+        open_doc(&ws, &uri, &updated);
+        assert!(source_action_implement_interface(&ws, &uri, &updated, cursor(0, 10)).is_empty());
+    }
+
+    #[test]
+    fn quote_identifier_value_leaves_bare_names_alone() {
+        assert_eq!(quote_identifier_value("DoSomething"), "DoSomething");
+        assert_eq!(quote_identifier_value("_private1"), "_private1");
+        assert_eq!(quote_identifier_value("Post Document"), "\"Post Document\"");
         // A keyword must be quoted to be usable as a member name.
-        assert_eq!(quote_al_identifier("Begin"), "\"Begin\"");
+        assert_eq!(quote_identifier_value("Begin"), "\"Begin\"");
     }
 }

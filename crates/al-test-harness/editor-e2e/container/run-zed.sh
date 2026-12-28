@@ -16,7 +16,7 @@
 #                development settings?" notification does not cover the shots
 #   ZED_SHELL    login shell Zed starts servers through, `fish` or `bash`
 # Writes next to OUT: zed.txt (the text in the frame) and zed.state (see frame.sh).
-# Exits non-zero when Zed did not start or the frame could not be taken.
+# Exits non-zero on startup, interaction or frame capture failure.
 set -uo pipefail
 # shellcheck source=frame.sh disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/frame.sh"
@@ -34,8 +34,8 @@ echo "=== installing prebuilt AL extension (non-dev) into this container's Zed =
 EXT="$HOME/.local/share/zed/extensions"
 rm -rf "$EXT/installed/al"; mkdir -p "$EXT/installed/al/grammars"
 cp    "$REPO/extension.toml"   "$EXT/installed/al/"
-cp    "$REPO/extension.wasm"   "$EXT/installed/al/"
-cp    "$REPO/grammars/al.wasm" "$EXT/installed/al/grammars/"
+cp "${AL_E2E_EXTENSION_WASM:-$REPO/extension.wasm}" "$EXT/installed/al/extension.wasm" || exit 2
+cp "${AL_E2E_GRAMMAR_WASM:-$REPO/grammars/al.wasm}" "$EXT/installed/al/grammars/al.wasm" || exit 2
 cp -R "$REPO/languages"        "$EXT/installed/al/"
 cp -R "$REPO/themes"           "$EXT/installed/al/"
 cp -R "$REPO/snippets"         "$EXT/installed/al/"
@@ -88,6 +88,8 @@ fi
 [ -n "$bridge" ] && cp -Rp "$bridge" "$DEV/bridge"
 "$DEV/al-lsp" --version > "$DEV/BUILD" || exit 2
 echo "  dev/BUILD: $(cat "$DEV/BUILD")"
+sha256sum "$DEV/al-lsp" "$EXT/installed/al/extension.wasm" "$EXT/installed/al/grammars/al.wasm" \
+  > "${OUT%.png}.sha256" || exit 2
 if [ "${ZED_SHELL:-}" = fish ]; then
   export SHELL=/usr/bin/fish
   echo "  login shell: $SHELL"
@@ -109,11 +111,8 @@ fi
 
 echo "=== launch Zed under cage (headless wlroots) ==="
 # WAYLAND_DEBUG logs each window title, and the title names the active file.
-# Positional parameters are intentionally expanded by the isolated child shell.
-# shellcheck disable=SC2016
-cage -- bash -c 'WAYLAND_DEBUG=client zed-editor "$1" "$2"; sleep 600' \
-  _ /tmp/proj "/tmp/proj/$OPEN_FILE" > /tmp/zed.raw.log 2>&1 &
-CAGE_PID=$!
+start_cage env WAYLAND_DEBUG=client zed-editor /tmp/proj "/tmp/proj/$OPEN_FILE" \
+  > /tmp/zed.raw.log 2>&1 || { cat /tmp/zed.raw.log; exit 1; }
 sock=""
 for _ in {1..25}; do
   for candidate in "$XDG_RUNTIME_DIR"/wayland-*; do
@@ -128,29 +127,21 @@ WAYLAND_DISPLAY=$(basename "$sock")
 export WAYLAND_DISPLAY
 echo "  WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
 
-echo "=== render ($SETTLE s) -> trust project (Enter, retried until LSP starts) ==="
+echo "=== render ($SETTLE s) -> trust the visible project prompt ==="
 sleep "$SETTLE"
-# "Trust and Continue" (Enter) unlocks language servers. Retry until al-lsp
-# actually spawns — a single keypress can miss if the dialog paints late.
-for attempt in 1 2 3 4 5 6; do
-  wtype -k Return 2>/dev/null
-  sleep 3
-  if grep -q -- --stdio < <(pgrep -af al-lsp); then
-    echo "  trusted — al-lsp started after $attempt Enter attempt(s)"
-    break
-  fi
-done
+wait_for_zed_lsp; startup_rc=$?
 LSP_LOG="${XDG_DATA_HOME:-$HOME/.local/share}/al-lsp/logs/al-lsp.log"
 packages_loaded() { grep -o 'Staged symbol packages.* loaded=[0-9]*' "$LSP_LOG" 2>/dev/null | tail -1 | grep -o '[0-9]*$' || echo 0; }
-if compgen -G "/tmp/proj/.alpackages/*.app" > /dev/null; then
+if [[ $startup_rc -eq 0 ]] && compgen -G "/tmp/proj/.alpackages/*.app" > /dev/null; then
   for _ in {1..60}; do [ "$(packages_loaded)" -gt 0 ] && break; sleep 1; done
 fi
-sleep "$POST"
+[[ $startup_rc -ne 0 ]] || sleep "$POST"
 keys_rc=0
-if [[ -n "${KEYS:-}" ]]; then
+if [[ $startup_rc -eq 0 && -n "${KEYS:-}" ]]; then
   echo "  extra keys: $KEYS"
   eval "$KEYS"
   keys_rc=$?
+  echo "$keys_rc" > "${OUT%.png}.keys-status"
   sleep 3
 fi
 
@@ -184,11 +175,11 @@ if [ "$lsp_count" -eq 0 ]; then
 fi
 if [ -n "${OUTD:-}" ]; then
   cp /tmp/zed.log "$OUTD/zed.log"
-  app_log=$(find "$HOME/.local/share/zed" -type f \
-    \( -iname '*.log' -o -iname 'zed.log' \) -print 2>/dev/null \
-    | sort | tail -1)
+  app_log=$(find "$HOME/.local/share/zed" -type f -iname 'zed.log' -print -quit 2>/dev/null)
   [ -z "$app_log" ] || cp "$app_log" "$OUTD/zed-app.log"
+  [[ ! -f "$LSP_LOG" ]] || cp "$LSP_LOG" "$OUTD/zed-lsp.log"
 fi
-stop_cage "$CAGE_PID"
-if [[ -n "${AL_TOOL_PATH:-}" && $keys_rc -ne 0 ]]; then exit "$keys_rc"; fi
-exit "$shot_rc"
+stop_cage || { echo "Zed compositor failed to shut down cleanly"; exit 1; }
+[[ $shot_rc -eq 0 ]] || exit "$shot_rc"
+[[ $startup_rc -eq 0 ]] || exit "$startup_rc"
+exit "$keys_rc"

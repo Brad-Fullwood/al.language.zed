@@ -46,7 +46,7 @@ pub(crate) fn enum_completion_items(
     workspace: &Workspace,
     enum_type: &ResolvedType,
 ) -> Vec<CompletionCandidate> {
-    super::enum_completion_items(workspace, enum_type).unwrap()
+    super::enum_completion_items(workspace, enum_type, None).unwrap()
 }
 
 pub(crate) fn tree_of(text: &str) -> tree_sitter::Tree {
@@ -157,6 +157,7 @@ pub(crate) fn workspace_with(entries: Vec<SymbolEntry>) -> Workspace {
 pub(crate) fn builtin_method(name: &str, return_type: &str) -> al_semantic::BuiltinMethod {
     al_semantic::BuiltinMethod {
         is_static: false,
+        on_prem_only: false,
         name: name.to_string(),
         parameters: Vec::new(),
         return_type: Some(return_type.to_string()),

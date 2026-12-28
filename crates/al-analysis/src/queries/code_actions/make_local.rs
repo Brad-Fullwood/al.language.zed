@@ -8,29 +8,39 @@ use al_syntax::IdentifierText;
 use url::Url;
 
 use super::single_edit_ws;
-use super::{CodeActionEntry, CodeActionKind, Range, TextEdit};
+#[cfg(test)]
+use super::Range;
+use super::{CodeActionEntry, CodeActionKind, TextEdit};
 use crate::queries::rename::interface_family;
 use al_workspace::Workspace;
 
-/// The other open documents of the project, as the editor has them. A map,
-/// because the daemon holds every project file as an open document.
-fn other_open_documents(workspace: &Workspace, current_uri: &Url) -> HashMap<PathBuf, Arc<String>> {
-    workspace
-        .documents
-        .open_uris()
-        .into_iter()
-        .filter(|uri| uri != current_uri)
-        .filter_map(|uri| {
-            let path = uri.to_file_path().ok()?;
-            let text = workspace.documents.get_text_arc(&uri)?;
-            (!al_workspace::is_virtual_package_file(&path)).then_some((path, text))
-        })
-        .collect()
+/// File-backed buffers override the index. An untitled buffer has no path
+/// to put in that map, so check it here and return None on a possible call.
+fn other_open_documents(
+    workspace: &Workspace,
+    current_uri: &Url,
+    proc_name: &str,
+) -> Option<HashMap<PathBuf, Arc<String>>> {
+    let mut open = HashMap::new();
+    for uri in workspace.documents.open_uris() {
+        if &uri == current_uri {
+            continue;
+        }
+        let text = workspace.documents.get_text_arc(&uri)?;
+        if let Ok(path) = uri.to_file_path() {
+            if !al_workspace::is_virtual_package_file(&path) {
+                open.insert(path, text);
+            }
+        } else if contains_identifier_ignore_ascii_case(text.as_bytes(), proc_name.as_bytes()) {
+            return None;
+        }
+    }
+    Some(open)
 }
 
 /// Scan the open documents and the other workspace files for an identifier
 /// matching `proc_name`. Returns on the first match. Any other file containing
-/// the literal identifier (followed by `(` or whitespace, case-insensitive)
+/// the literal identifier (including bare calls, case-insensitive)
 /// counts as an external caller, including same-name procedures in unrelated
 /// objects, since withholding the action is better than breaking a call.
 fn external_caller_exists(
@@ -72,44 +82,62 @@ fn external_caller_exists(
 /// procedure to be accessible from outside: through a variable, `Rec` or a
 /// `with`. The compiler accepts only a plain call and `this.` for a local one.
 fn object_calls_through_an_instance(
+    workspace: &Workspace,
     object: tree_sitter::Node<'_>,
     source: &[u8],
     proc_name: &str,
 ) -> bool {
-    let mut stack = vec![object];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
-            "with_statement"
-                if contains_identifier_ignore_ascii_case(
-                    &source[node.byte_range()],
-                    proc_name.as_bytes(),
-                ) =>
-            {
-                return true;
-            }
-            "member_suffix" | "member_call_suffix" => {
-                let names_it = node
-                    .child_by_field_name("member")
-                    .and_then(|member| al_syntax::node_text_clean(member, source))
-                    .is_some_and(|member| member.is_identifier(proc_name));
-                let through_this = node
-                    .prev_sibling()
-                    .and_then(|receiver| receiver.utf8_text(source).ok())
-                    .is_some_and(|receiver| receiver.eq_ignore_ascii_case("this"));
-                if names_it && !through_this {
-                    return true;
-                }
-            }
-            _ => {}
+    let instance_call = |node: tree_sitter::Node<'_>| match node.kind() {
+        "with_statement" => {
+            contains_identifier_ignore_ascii_case(&source[node.byte_range()], proc_name.as_bytes())
         }
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
+        "member_suffix" | "member_call_suffix" => {
+            node.child_by_field_name("member")
+                .and_then(|member| al_syntax::node_text_clean(member, source))
+                .is_some_and(|member| member.is_identifier(proc_name))
+                && !std::iter::successors(node.prev_sibling(), |n| n.prev_sibling())
+                    .find(|n| n.kind() != "comment")
+                    .and_then(|receiver| receiver.utf8_text(source).ok())
+                    .is_some_and(|receiver| receiver.eq_ignore_ascii_case("this"))
+        }
+        _ => false,
+    };
+    // A cursor move on a public procedure used to walk every node in the
+    // object. Use the same literal filter as the cross-file scan, then
+    // check the actual syntax at each hit. Overlaps matter for quoted names.
+    let walk = || !al_syntax::walk_tree_until(object, &mut |n| !instance_call(n));
+    let Some(filter) = crate::queries::identifier_prefilter(workspace, proc_name) else {
+        return walk();
+    };
+    for (index, hit) in filter
+        .matcher
+        .find_overlapping_iter(&source[object.byte_range()])
+        .enumerate()
+    {
+        if al_project::cancel::cancelled() {
+            return true;
+        }
+        // Bound repeated tree lookups for common substrings and short names.
+        if index >= 64 {
+            return walk();
+        }
+        let start = object.start_byte() + hit.start();
+        let end = object.start_byte() + hit.end();
+        let Some(node) = object.descendant_for_byte_range(start, end) else {
+            return walk();
+        };
+        if std::iter::successors(Some(node), |n| n.parent())
+            .take_while(|n| *n != object)
+            .any(instance_call)
+        {
+            return true;
+        }
     }
     false
 }
 
 /// Whether `haystack` contains `needle` as a whole identifier, comparing
-/// ASCII case-insensitively. A needle with a letter outside ASCII is looked up
+/// ASCII case-insensitively. Escaped names and Unicode are looked up
 /// with [`al_syntax::contains_identifier`].
 ///
 /// Called for every indexed file on every `textDocument/codeAction` request,
@@ -126,7 +154,7 @@ pub(in crate::queries) fn contains_identifier_ignore_ascii_case(
     haystack: &[u8],
     needle: &[u8],
 ) -> bool {
-    if !needle.is_ascii() {
+    if !needle.is_ascii() || needle.contains(&b'"') {
         return match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
             (Ok(haystack), Ok(needle)) => al_syntax::contains_identifier(haystack, needle),
             _ => true,
@@ -219,10 +247,9 @@ pub(super) fn source_action_make_local(
     text: &str,
     range: Range,
 ) -> Option<CodeActionEntry> {
-    match al_source::parsing::get_or_parse(&workspace.documents, uri) {
-        Some((_, tree)) => source_action_make_local_in(workspace, uri, text, &tree, range),
-        None => None,
-    }
+    let (_, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
+    let cursor = super::ActionCursor::at(text, range.start)?;
+    source_action_make_local_in(workspace, uri, text, &tree, cursor.point)
 }
 
 /// Offer to add `local` to a procedure that the compiler accepts as local and
@@ -232,15 +259,9 @@ pub(super) fn source_action_make_local_in(
     uri: &Url,
     text: &str,
     tree: &tree_sitter::Tree,
-    range: Range,
+    point: tree_sitter::Point,
 ) -> Option<CodeActionEntry> {
     let root = tree.root_node();
-
-    // LSP positions use UTF-16 code units; tree-sitter uses byte offsets.
-    let cursor_line = text.lines().nth(range.start.line as usize).unwrap_or("");
-    let col_bytes =
-        crate::resolution::utf16_col_to_byte_offset(cursor_line, range.start.character as usize);
-    let point = tree_sitter::Point::new(range.start.line as usize, col_bytes);
     let mut node = root.descendant_for_point_range(point, point)?;
 
     loop {
@@ -280,8 +301,16 @@ pub(super) fn source_action_make_local_in(
     }
     if crate::queries::tests::procedure_attributes(node)
         .iter()
-        .filter_map(|attribute| attribute.utf8_text(source).ok())
-        .any(crate::queries::tests::is_framework_invoked_attribute)
+        .any(|attribute| {
+            // A web service calls this entry point without any AL call site.
+            attribute
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(source).ok())
+                .is_some_and(|name| name.eq_ignore_ascii_case("ServiceEnabled"))
+                || attribute
+                    .utf8_text(source)
+                    .is_ok_and(crate::queries::tests::is_framework_invoked_attribute)
+        })
     {
         return None;
     }
@@ -290,7 +319,7 @@ pub(super) fn source_action_make_local_in(
         .child_by_field_name("name")
         .and_then(|n| n.utf8_text(source).ok())
         .map(|s| s.unquote_identifier().into_owned())?;
-    if object_calls_through_an_instance(object, source, &proc_name) {
+    if object_calls_through_an_instance(workspace, object, source, &proc_name) {
         return None;
     }
     let outside_object = [&source[..object.start_byte()], &source[object.end_byte()..]];
@@ -300,7 +329,7 @@ pub(super) fn source_action_make_local_in(
     {
         return None;
     }
-    let open = other_open_documents(workspace, uri);
+    let open = other_open_documents(workspace, uri, &proc_name)?;
     if external_caller_exists(workspace, uri, &open, &proc_name) {
         return None;
     }
@@ -316,28 +345,18 @@ pub(super) fn source_action_make_local_in(
         return None;
     }
 
-    // Tree-sitter columns are byte offsets; LSP `Position.character` is a
-    // UTF-16 code unit count. Convert before using, otherwise a multi-byte
-    // character earlier on the line shifts the edit to the wrong column.
-    let start_point = replace_from.start_position();
-    let end_point = keyword.end_position();
-    let start_line_text = text.lines().nth(start_point.row)?;
-    let end_line_text = text.lines().nth(end_point.row)?;
+    let span = tree_sitter::Range {
+        start_byte: replace_from.start_byte(),
+        start_point: replace_from.start_position(),
+        end_byte: keyword.end_byte(),
+        end_point: keyword.end_position(),
+    };
     // `function` is a legacy spelling the grammar still accepts; echo whatever
     // the source used instead of rewriting it to `procedure`.
     let keyword_text = keyword.utf8_text(text.as_bytes()).ok()?;
 
     let edit = TextEdit {
-        range: Range {
-            start: super::Position {
-                line: start_point.row as u32,
-                character: al_syntax::byte_col_to_utf16_col(start_line_text, start_point.column),
-            },
-            end: super::Position {
-                line: end_point.row as u32,
-                character: al_syntax::byte_col_to_utf16_col(end_line_text, end_point.column),
-            },
-        },
+        range: al_syntax::ts_range_to_syntax(&span, source).into(),
         new_text: format!("local {keyword_text}"),
     };
 
@@ -575,6 +594,7 @@ mod tests {
         assert!(has_caller("Übersicht", "Other.übersicht();"));
         assert!(has_caller("Post [A+B]", "Other.\"POST [a+b]\"();"));
         assert!(has_caller("Don't Post", "Other.\"DON'T post\"();"));
+        assert!(has_caller(r#"Post "Now""#, r#"Other."POST ""Now"""();"#));
     }
 
     /// The scan replaced a lowercase-the-whole-file pass; it has to answer the
@@ -924,6 +944,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn make_local_checks_each_package_interface_across_commas_and_comments() {
+        for interfaces in ["IFoo, IBar", "IFoo /* first */, /* second */ IBar"] {
+            let ws = Workspace::new();
+            ws.symbols.add_entries(&[
+                interface_symbol("IFoo", None, vec![method("FirstRequired", 0)]),
+                interface_symbol("IBar", None, vec![method("SecondRequired", 0)]),
+            ]);
+            let source = format!(
+                "codeunit 50100 Worker implements {interfaces}
+{{
+    procedure FirstRequired()
+    begin
+    end;
+
+    procedure SecondRequired()
+    begin
+    end;
+
+    procedure PrivateHelper()
+    begin
+    end;
+}}"
+            );
+            assert!(!offered(&ws, &source, "FirstRequired"), "{interfaces}");
+            assert!(!offered(&ws, &source, "SecondRequired"), "{interfaces}");
+            assert!(offered(&ws, &source, "PrivateHelper"), "{interfaces}");
+        }
+    }
+
     /// A member can come from an interface the implemented one extends, and
     /// either can come from a package.
     #[test]
@@ -1066,6 +1116,107 @@ codeunit 50106 "Second Caller"
         assert!(!offered(&Workspace::new(), source, "\"Called On Rec\""));
         assert!(!offered(&Workspace::new(), source, "CalledInWith"));
         assert!(offered(&Workspace::new(), source, "CalledPlain"));
+    }
+
+    #[test]
+    fn make_local_checks_untitled_buffers_for_bare_quoted_calls() {
+        let source = r#"codeunit 50100 Worker
+{
+    procedure "Post ""Now"""()
+    begin
+    end;
+}"#;
+        let name = r#""Post ""Now""""#;
+        let caller = Url::parse("untitled:Untitled-1").unwrap();
+        let ws = Workspace::new();
+        open_doc(
+            &ws,
+            &caller,
+            r#"codeunit 50101 Caller { trigger OnRun() var W: Codeunit Worker;
+                begin W."POST ""NOW"""; end; }"#,
+        );
+        assert!(!offered(&ws, source, name));
+        open_doc(&ws, &caller, "codeunit 50101 Caller {}");
+        assert!(offered(&ws, source, name));
+    }
+
+    #[test]
+    fn make_local_ignores_comments_between_this_and_the_member() {
+        let source = "codeunit 50100 Worker\n{\n    procedure ActNow()\n    begin\n    end;\n\
+                      trigger OnRun() var Other: Codeunit Worker; begin this /* self */.ActNow(); end; }";
+        assert!(offered(&Workspace::new(), source, "ActNow"));
+        assert!(!offered(
+            &Workspace::new(),
+            &source.replace("this", "Other"),
+            "ActNow"
+        ));
+    }
+
+    #[test]
+    fn make_local_preserves_service_entry_points() {
+        let source = "codeunit 50100 Worker\n{\n    [serviceEnabled]\n    procedure ActNow()\n    begin\n    end;\n}";
+        assert!(!offered(&Workspace::new(), source, "ActNow"));
+        let ordinary = source.replace("[serviceEnabled]", "[Obsolete('ServiceEnabled', '1.0')]");
+        assert!(offered(&Workspace::new(), &ordinary, "ActNow"));
+    }
+
+    #[test]
+    fn make_local_checks_member_calls_even_after_many_unrelated_hits() {
+        let repeated = "        // Repeat Repeat Repeat Repeat\n".repeat(40);
+        let source = format!(
+            r#"codeunit 50100 Worker
+{{
+    procedure RepeatJob()
+    begin
+    end;
+
+    trigger OnRun()
+    var
+        Other: Codeunit Worker;
+    begin
+{repeated}        Other.RepeatJob;
+    end;
+}}
+"#
+        );
+        let ws = Workspace::new();
+        for text in [source.clone(), source.replace("Repeat ", "RepeatJob ")] {
+            assert!(!offered(&ws, &text, "RepeatJob"));
+            assert!(offered(
+                &ws,
+                &text.replace("Other.RepeatJob;", "this.RepeatJob;"),
+                "RepeatJob"
+            ));
+        }
+    }
+
+    #[test]
+    fn make_local_respects_escaped_calls_in_other_objects_and_with_blocks() {
+        let target = r#"codeunit 50100 Worker
+{
+    procedure "Post ""Now"""()
+    begin
+    end;
+"#;
+        let caller = r#"    trigger OnRun()
+    var
+        Other: Codeunit Worker;
+    begin
+        with Other do
+            "POST ""Now"""();
+    end;
+}
+"#;
+        let other = caller.replace("with Other do\n            ", "Other.");
+        let name = r#""Post ""Now""""#;
+        let ws = Workspace::new();
+        assert!(!offered(&ws, &format!("{target}{caller}"), name));
+        assert!(!offered(
+            &ws,
+            &format!("{target}}}\ncodeunit 50101 Client\n{{\n{other}"),
+            name
+        ));
+        assert!(offered(&ws, &format!("{target}}}"), name));
     }
 
     /// An open document is read as the editor has it, not as it was saved.

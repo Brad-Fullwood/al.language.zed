@@ -9,24 +9,42 @@
 //! Unlike the original version of this file, these tests run against the
 //! bundled fixture (`data/test_al_project`) instead of an external,
 //! not-checked-in AL project gated on `AL_TEST_PROJECT_PATH`. The fixture's
-//! `WorkOrder*` objects (table/enums/codeunits/report/page) were added
+//! `WorkOrder*` objects (table/enums/codeunits/report/page/permissions) were added
 //! specifically to give this suite the cross-file member chains, doc-commented
 //! procedures, and dataitem-record patterns these tests exercise.
 
 use al_test_harness::*;
 use std::path::PathBuf;
 
+#[path = "support/arguments.rs"]
+mod arguments;
+#[path = "zed_simulation/edits.rs"]
+mod edits;
+#[path = "zed_simulation/fields.rs"]
+mod fields;
+#[path = "zed_simulation/packages.rs"]
+mod packages;
+#[path = "support/refactors.rs"]
+mod refactors;
+#[path = "zed_simulation/runtime_actions.rs"]
+mod runtime_actions;
+#[path = "support/symbol_package.rs"]
+mod symbol_package;
+#[path = "zed_simulation/typing.rs"]
+mod typing;
+
+use refactors::find_position;
+
 fn test_project_dir() -> PathBuf {
     al_test_harness::test_project_dir()
 }
 
-fn find_position(content: &str, needle: &str) -> Option<(u32, u32)> {
-    for (line_idx, line) in content.lines().enumerate() {
-        if let Some(col_idx) = line.find(needle) {
-            return Some((line_idx as u32, col_idx as u32));
-        }
-    }
-    None
+// A real client sends opens and queries together, without asking for a
+// workspace symbol or waiting for diagnostics between files.
+async fn start_zed_client() -> LspClient {
+    LspClient::spawn_zed(test_project_dir(), serde_json::Value::Null)
+        .await
+        .unwrap()
 }
 
 /// Index of the first line containing `needle`, as a `u32` line number.
@@ -38,35 +56,23 @@ fn find_line(content: &str, needle: &str) -> u32 {
 }
 
 async fn open_test_files(client: &mut LspClient) {
-    let files = [
-        "src/WorkOrderStaging.Table.al",
-        "src/WorkOrderStatus.Enum.al",
-        "src/WorkOrderAction.Enum.al",
-        "src/WorkOrderHelper.Codeunit.al",
-        "src/WorkOrderPostTask.Codeunit.al",
-        "src/WorkOrderProcessStaging.Report.al",
-        "src/WorkOrderStagingList.Page.al",
-    ];
-    for file in &files {
+    for file in WORK_ORDER_FILES {
         let path = test_project_dir().join(file);
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("fixture {} must exist: {error}", path.display()));
-        client.open_file(file, &content).await;
+        client.open_file_no_wait(file, &content).await;
     }
 }
 
 #[tokio::test]
 async fn test_fixture_project_initializes() {
-    let client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let client = start_zed_client().await;
     client.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_fixture_workspace_symbols_after_init() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
-
-    // initialize() (called inside LspClient::spawn) already polls
-    // workspace/symbol until the index is ready.
+    let mut client = start_zed_client().await;
 
     let symbols = client.workspace_symbol("Work Order").await;
     assert!(
@@ -86,25 +92,10 @@ async fn test_fixture_workspace_symbols_after_init() {
 
 #[tokio::test]
 async fn test_fixture_open_real_files() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
-    let files = [
-        "src/WorkOrderStaging.Table.al",
-        "src/WorkOrderStatus.Enum.al",
-        "src/WorkOrderHelper.Codeunit.al",
-        "src/WorkOrderPostTask.Codeunit.al",
-        "src/WorkOrderProcessStaging.Report.al",
-        "src/WorkOrderStagingList.Page.al",
-    ];
-
-    for file in &files {
-        let path = test_project_dir().join(file);
-        let content = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("fixture {} must exist: {error}", path.display()));
-        client.open_file(file, &content).await;
-    }
-
-    for file in &files {
+    open_test_files(&mut client).await;
+    for file in WORK_ORDER_FILES {
         let symbols = client.document_symbols(file).await;
         let names = symbol_names(&symbols);
         assert!(
@@ -119,7 +110,7 @@ async fn test_fixture_open_real_files() {
 
 #[tokio::test]
 async fn test_fixture_semantic_tokens_real_files() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let files = [
         "src/WorkOrderStaging.Table.al",
@@ -131,7 +122,7 @@ async fn test_fixture_semantic_tokens_real_files() {
         let path = test_project_dir().join(file);
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("fixture {} must exist: {error}", path.display()));
-        client.open_file(file, &content).await;
+        client.open_file_no_wait(file, &content).await;
 
         let tokens = client.semantic_tokens(file).await;
         assert!(
@@ -153,12 +144,12 @@ async fn test_fixture_semantic_tokens_real_files() {
 
 #[tokio::test]
 async fn test_fixture_hover_on_procedures() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let path = test_project_dir().join("src/WorkOrderHelper.Codeunit.al");
     let content = std::fs::read_to_string(&path).unwrap();
     client
-        .open_file("src/WorkOrderHelper.Codeunit.al", &content)
+        .open_file_no_wait("src/WorkOrderHelper.Codeunit.al", &content)
         .await;
 
     for (i, line) in content.lines().enumerate() {
@@ -181,12 +172,12 @@ async fn test_fixture_hover_on_procedures() {
 
 #[tokio::test]
 async fn test_fixture_completions_in_procedure() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let path = test_project_dir().join("src/WorkOrderHelper.Codeunit.al");
     let content = std::fs::read_to_string(&path).unwrap();
     client
-        .open_file("src/WorkOrderHelper.Codeunit.al", &content)
+        .open_file_no_wait("src/WorkOrderHelper.Codeunit.al", &content)
         .await;
 
     let (line, col) =
@@ -206,44 +197,40 @@ async fn test_fixture_completions_in_procedure() {
 
 #[tokio::test]
 async fn test_fixture_diagnostics_on_real_files() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
-    let path = test_project_dir().join("src/WorkOrderHelper.Codeunit.al");
-    let content = std::fs::read_to_string(&path).unwrap();
-    client
-        .open_file("src/WorkOrderHelper.Codeunit.al", &content)
-        .await;
-
-    // Real AL code parses cleanly. Lint warnings are fine; an error-severity
-    // diagnostic means the parser or the analysis rejected valid AL. Poll until
-    // the server publishes for this file rather than guessing how long the
-    // first parse takes.
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-    let mut errors: Vec<serde_json::Value> = Vec::new();
-    while tokio::time::Instant::now() < deadline {
-        let published = client.drain_diagnostics();
-        if !published.is_empty() {
-            errors.extend(
-                published
-                    .into_values()
-                    .flatten()
-                    .filter(|diagnostic| diagnostic["severity"].as_u64() == Some(1)),
-            );
-            break;
+    let file = "src/WorkOrderHelper.Codeunit.al";
+    let content = std::fs::read_to_string(test_project_dir().join(file)).unwrap();
+    let uri = client.file_uri(file);
+    let version = client.open_file_no_wait(file, &content).await;
+    assert_eq!(version, 0);
+    // A silent server, a report for another file, or a disk-only preview
+    // cannot establish that the open editor buffer parsed successfully.
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
+    let report = loop {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("no diagnostics for the open buffer");
+        let (method, params) = client
+            .next_notification(remaining)
+            .await
+            .expect("no diagnostics for the open buffer");
+        if method == "textDocument/publishDiagnostics"
+            && params["uri"] == uri
+            && params["version"] == version
+        {
+            break params;
         }
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    }
-    assert!(
-        errors.is_empty(),
-        "real AL must publish no error-severity diagnostics, got: {errors:?}"
-    );
+    };
+    let items = report["diagnostics"].as_array().unwrap();
+    assert!(items.iter().all(|d| d["severity"] != 1), "{report}");
 
     client.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_fixture_cross_file_goto_definition() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let codeunit_path = test_project_dir().join("src/WorkOrderPostTask.Codeunit.al");
     let table_path = test_project_dir().join("src/WorkOrderStaging.Table.al");
@@ -252,10 +239,10 @@ async fn test_fixture_cross_file_goto_definition() {
     let table_content = std::fs::read_to_string(&table_path).unwrap();
 
     client
-        .open_file("src/WorkOrderPostTask.Codeunit.al", &codeunit_content)
+        .open_file_no_wait("src/WorkOrderPostTask.Codeunit.al", &codeunit_content)
         .await;
     client
-        .open_file("src/WorkOrderStaging.Table.al", &table_content)
+        .open_file_no_wait("src/WorkOrderStaging.Table.al", &table_content)
         .await;
 
     let (line_index, column) = codeunit_content
@@ -271,11 +258,8 @@ async fn test_fixture_cross_file_goto_definition() {
         .definition("src/WorkOrderPostTask.Codeunit.al", line_index, column + 1)
         .await
         .expect("a table reference must resolve to its declaration");
-    let uri = definition
-        .get("uri")
-        .or_else(|| definition.get(0).and_then(|first| first.get("uri")))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+    let uri = definition_uri(&definition).expect("definition target");
+    assert_eq!(definition[0]["targetUri"], uri);
     assert!(
         uri.ends_with("WorkOrderStaging.Table.al"),
         "go-to-definition must land in the table's own file, got: {definition:?}"
@@ -286,7 +270,7 @@ async fn test_fixture_cross_file_goto_definition() {
 
 #[tokio::test]
 async fn test_fixture_exact_navigation_and_hover_regressions() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let files = [
         "src/WorkOrderProcessStaging.Report.al",
@@ -299,7 +283,7 @@ async fn test_fixture_exact_navigation_and_hover_regressions() {
     for file in files {
         let path = test_project_dir().join(file);
         let content = std::fs::read_to_string(&path).unwrap();
-        client.open_file(file, &content).await;
+        client.open_file_no_wait(file, &content).await;
         contents.insert(file, content);
     }
 
@@ -416,24 +400,24 @@ async fn test_fixture_exact_navigation_and_hover_regressions() {
 
 #[tokio::test]
 async fn test_fixture_exact_completion_regressions() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let page_path = test_project_dir().join("src/WorkOrderStagingList.Page.al");
     let page_content = std::fs::read_to_string(&page_path).unwrap();
     client
-        .open_file("src/WorkOrderStagingList.Page.al", &page_content)
+        .open_file_no_wait("src/WorkOrderStagingList.Page.al", &page_content)
         .await;
 
     let helper_path = test_project_dir().join("src/WorkOrderHelper.Codeunit.al");
     let helper_content = std::fs::read_to_string(&helper_path).unwrap();
     client
-        .open_file("src/WorkOrderHelper.Codeunit.al", &helper_content)
+        .open_file_no_wait("src/WorkOrderHelper.Codeunit.al", &helper_content)
         .await;
 
     let post_task_path = test_project_dir().join("src/WorkOrderPostTask.Codeunit.al");
     let post_task_content = std::fs::read_to_string(&post_task_path).unwrap();
     client
-        .open_file("src/WorkOrderPostTask.Codeunit.al", &post_task_content)
+        .open_file_no_wait("src/WorkOrderPostTask.Codeunit.al", &post_task_content)
         .await;
 
     let (this_line, this_col) =
@@ -487,23 +471,17 @@ async fn test_fixture_exact_completion_regressions() {
 
 #[tokio::test]
 async fn test_fixture_formatting_all_files() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
-    let files = [
-        "src/WorkOrderStaging.Table.al",
-        "src/WorkOrderHelper.Codeunit.al",
-        "src/WorkOrderPostTask.Codeunit.al",
-        "src/WorkOrderStatus.Enum.al",
-        "src/WorkOrderAction.Enum.al",
-    ];
-
-    for file in &files {
-        let path = test_project_dir().join(file);
-        let content = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("fixture {} must exist: {error}", path.display()));
-        client.open_file(file, &content).await;
-        let _edits = client.format(file).await;
-        // No crash = success
+    for file in WORK_ORDER_FILES {
+        let content = std::fs::read_to_string(test_project_dir().join(file)).unwrap();
+        let unindented = content.replacen("\n    ", "\n", 1);
+        assert_ne!(content, unindented, "missing indented line in {file}");
+        client.open_file_no_wait(file, &unindented).await;
+        let formatted = apply_edits(&unindented, &client.format(file).await);
+        assert_eq!(formatted, content, "formatting {file}");
+        client.change_file_no_wait(file, &formatted).await;
+        assert!(client.format(file).await.is_empty(), "reformatting {file}");
     }
 
     client.shutdown().await;
@@ -511,7 +489,7 @@ async fn test_fixture_formatting_all_files() {
 
 #[tokio::test]
 async fn test_fixture_folding_all_files() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let files = [
         ("src/WorkOrderStaging.Table.al", 4),
@@ -523,7 +501,7 @@ async fn test_fixture_folding_all_files() {
         let path = test_project_dir().join(file);
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("fixture {} must exist: {error}", path.display()));
-        client.open_file(file, &content).await;
+        client.open_file_no_wait(file, &content).await;
 
         let ranges = client.folding_ranges(file).await;
         assert!(
@@ -540,7 +518,7 @@ async fn test_fixture_folding_all_files() {
 
 #[tokio::test]
 async fn test_fixture_member_navigation_hover_and_completion_regressions() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
     let helper_rel = "src/WorkOrderHelper.Codeunit.al";
@@ -554,11 +532,11 @@ async fn test_fixture_member_navigation_hover_and_completion_regressions() {
     let table = std::fs::read_to_string(test_project_dir().join(table_rel)).unwrap();
     let enum_file = std::fs::read_to_string(test_project_dir().join(enum_rel)).unwrap();
 
-    client.open_file(report_rel, &report).await;
-    client.open_file(helper_rel, &helper).await;
-    client.open_file(page_rel, &page).await;
-    client.open_file(table_rel, &table).await;
-    client.open_file(enum_rel, &enum_file).await;
+    client.open_file_no_wait(report_rel, &report).await;
+    client.open_file_no_wait(helper_rel, &helper).await;
+    client.open_file_no_wait(page_rel, &page).await;
+    client.open_file_no_wait(table_rel, &table).await;
+    client.open_file_no_wait(enum_rel, &enum_file).await;
 
     let (helper_line, helper_col) =
         find_position(&report, "this.Helper.SchedulePost").expect("Helper usage");
@@ -702,16 +680,164 @@ async fn test_fixture_member_navigation_hover_and_completion_regressions() {
 }
 
 #[tokio::test]
-async fn test_fixture_dataitem_variable_resolution() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+async fn permission_entries_open_the_matching_object_kind() {
+    let mut client = start_zed_client().await;
+    let file = "src/WorkOrderTest.PermissionSet.al";
+    let text = std::fs::read_to_string(test_project_dir().join(file)).unwrap();
+    client.open_file_no_wait(file, &text).await;
+    // Use a workspace response as an indexing barrier for the closed targets.
+    assert!(!client
+        .workspace_symbol("Work Order Staging")
+        .await
+        .is_empty());
+    for (kind, name, target_file) in [
+        (
+            "tabledata",
+            "Work Order Staging",
+            "WorkOrderStaging.Table.al",
+        ),
+        ("table", "Work Order Staging", "WorkOrderStaging.Table.al"),
+        (
+            "codeunit",
+            "Work Order Helper",
+            "WorkOrderHelper.Codeunit.al",
+        ),
+        (
+            "codeunit",
+            "Work Order Post Task",
+            "WorkOrderPostTask.Codeunit.al",
+        ),
+        (
+            "page",
+            "Work Order Staging List",
+            "WorkOrderStagingList.Page.al",
+        ),
+        (
+            "report",
+            "Work Order Process Staging",
+            "WorkOrderProcessStaging.Report.al",
+        ),
+    ] {
+        let (line, col) = find_position(&text, &format!(r#"{kind} "{name}""#)).unwrap();
+        let target = client
+            .definition(file, line, col + kind.len() as u32 + 3)
+            .await
+            .unwrap_or_else(|| panic!("no definition for {kind} {name}"));
+        let rel = format!("src/{target_file}");
+        let source = std::fs::read_to_string(test_project_dir().join(&rel)).unwrap();
+        let object_kind = if kind == "tabledata" { "table" } else { kind };
+        assert_eq!(
+            definition_uri(&target),
+            Some(client.file_uri(&rel).as_str()),
+            "{kind} {name}"
+        );
+        let header = source
+            .lines()
+            .position(|row| row.starts_with(object_kind) && row.ends_with(&format!(r#""{name}""#)))
+            .unwrap();
+        assert_eq!(
+            definition_start_line(&target),
+            Some(header as u32),
+            "{kind} {name}"
+        );
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn report_dataitem_at_the_keyboard() {
+    let mut client = start_zed_client().await;
+    open_test_files(&mut client).await;
+    let file = "src/WorkOrderProcessStaging.Report.al";
+    let report = std::fs::read_to_string(test_project_dir().join(file)).unwrap();
+    let (line, col) = find_position(&report, "SchedulePost(Staging)").unwrap();
+    let arg = col + "SchedulePost(".len() as u32;
+    let hover = client
+        .hover(file, line, arg + 1)
+        .await
+        .expect("dataitem argument");
+    assert!(
+        hover_content(&hover)
+            .unwrap()
+            .contains(r#"Staging: Record "Work Order Staging""#),
+        "{hover}"
+    );
+    let target = client.definition(file, line, arg + 1).await.unwrap();
+    assert_eq!(
+        definition_uri(&target),
+        Some(client.file_uri(file).as_str())
+    );
+    assert_eq!(
+        definition_start_line(&target),
+        Some(find_line(&report, "dataitem(Staging;"))
+    );
+
+    // Delete the condition back to the dot, then keep typing without a save.
+    let condition = "if Staging.Status = Staging.Status::Pending then";
+    let (line, start) = find_position(&report, condition).unwrap();
+    let dot = start + "if Staging.".len() as u32;
+    let end = start + condition.len() as u32;
+    client
+        .change_range_no_wait(file, (line, dot)..(line, end), "")
+        .await;
+    let menu = client.completion(file, line, dot).await;
+    let labels = completion_labels(&menu);
+    for name in [
+        "Description",
+        "Amount",
+        "Status",
+        "GetJournalData",
+        "SetRange",
+    ] {
+        assert!(
+            labels.contains(&name),
+            "missing {name} after Staging.: {labels:?}"
+        );
+    }
+    let mut col = dot;
+    for typed in ["Status = Staging.Status::", "Pen"] {
+        client
+            .change_range_no_wait(file, (line, col)..(line, col), typed)
+            .await;
+        col += typed.len() as u32;
+        let menu = client.completion(file, line, col).await;
+        let mut values: Vec<_> = completion_labels(&menu)
+            .into_iter()
+            .map(|name| name.trim_matches('"'))
+            .collect();
+        values.sort();
+        assert_eq!(
+            values,
+            [" ", "Failed", "Pending", "Posted", "Posting", "Precheck"]
+        );
+    }
+    client
+        .change_range_no_wait(file, (line, col)..(line, col), "ding then")
+        .await;
+    let target = client.definition(file, line, col - 1).await.unwrap();
+    let enum_file = "src/WorkOrderStatus.Enum.al";
+    let statuses = std::fs::read_to_string(test_project_dir().join(enum_file)).unwrap();
+    assert_eq!(
+        definition_uri(&target),
+        Some(client.file_uri(enum_file).as_str())
+    );
+    assert_eq!(
+        definition_start_line(&target),
+        Some(find_line(&statuses, "; Pending)"))
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_fixture_report_global_variable_resolution() {
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
     let report = std::fs::read_to_string(test_project_dir().join(report_rel)).unwrap();
 
-    // StagingRec is a dataitem variable, not a regular var
     let (staging_line, _staging_col) =
-        find_position(&report, "this.Helper.PrecheckRecord(StagingRec)")
+        find_position(&report, "this.Helper.PrecheckRecord(this.StagingRec)")
             .expect("StagingRec usage in PrecheckRecord call");
     let staging_col = report
         .lines()
@@ -724,7 +850,7 @@ async fn test_fixture_dataitem_variable_resolution() {
         .await;
     assert!(
         staging_hover.is_some(),
-        "StagingRec (dataitem variable) should have hover info"
+        "StagingRec (report global) should have hover info"
     );
     let staging_hover_text = hover_content(staging_hover.as_ref().unwrap()).unwrap_or("");
     assert!(
@@ -763,7 +889,7 @@ async fn test_fixture_dataitem_variable_resolution() {
 /// Test cross-file go-to-definition: StagingRec.GetJournalData() should resolve to the table procedure.
 #[tokio::test]
 async fn test_fixture_cross_file_procedure_definition() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
@@ -792,22 +918,22 @@ async fn test_fixture_cross_file_procedure_definition() {
     client.shutdown().await;
 }
 
-/// Test multi-level member chain: this.PostTask.Run() in report.
+/// Test multi-level member chain: this.PostTask.PostOrder() in report.
 /// PostTask is a Codeunit "Work Order Post Task" var.
 #[tokio::test]
 async fn test_fixture_multilevel_member_chain() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
     let report = std::fs::read_to_string(test_project_dir().join(report_rel)).unwrap();
 
-    let (run_line, _) =
-        find_position(&report, "this.PostTask.Run(Staging)").expect("PostTask.Run() usage");
-    let run_line_text = report.lines().nth(run_line as usize).unwrap();
+    let (post_line, _) = find_position(&report, "this.PostTask.PostOrder(Staging)")
+        .expect("PostTask.PostOrder() usage");
+    let post_line_text = report.lines().nth(post_line as usize).unwrap();
 
-    let post_task_col = run_line_text.find("PostTask").expect("PostTask in line") as u32;
-    let post_task_hover = client.hover(report_rel, run_line, post_task_col + 2).await;
+    let post_task_col = post_line_text.find("PostTask").expect("PostTask in line") as u32;
+    let post_task_hover = client.hover(report_rel, post_line, post_task_col + 2).await;
     assert!(
         post_task_hover.is_some(),
         "PostTask should have hover info (codeunit variable)"
@@ -820,33 +946,46 @@ async fn test_fixture_multilevel_member_chain() {
     );
 
     let post_task_def = client
-        .definition(report_rel, run_line, post_task_col + 2)
-        .await;
-    assert!(
-        post_task_def.is_some(),
-        "PostTask should have a definition (var declaration)"
-    );
-    if let Some(ref def) = post_task_def {
-        assert!(
-            definition_uri(def)
-                .map(|uri| uri.ends_with("WorkOrderProcessStaging.Report.al"))
-                .unwrap_or(false),
-            "PostTask should resolve within the report. Got: {:?}",
-            def
-        );
-    }
-
-    let run_col = run_line_text.find("Run(").expect("Run( in line") as u32;
-    let run_hover = client
-        .hover(report_rel, run_line, run_col + 1)
+        .definition(report_rel, post_line, post_task_col + 2)
         .await
-        .expect("Run() must resolve through the PostTask codeunit variable");
-    let run_text = hover_content(&run_hover).unwrap_or("");
+        .expect("PostTask variable definition");
+    assert_eq!(
+        definition_uri(&post_task_def),
+        Some(client.file_uri(report_rel).as_str())
+    );
+    assert_eq!(
+        definition_start_line(&post_task_def),
+        Some(find_line(&report, "PostTask: Codeunit"))
+    );
+
+    let post_col = post_line_text
+        .find("PostOrder(")
+        .expect("PostOrder( in line") as u32;
+    let post_hover = client
+        .hover(report_rel, post_line, post_col + 1)
+        .await
+        .expect("PostOrder() must resolve through the PostTask codeunit variable");
+    let post_text = hover_content(&post_hover).unwrap_or("");
     assert!(
-        run_text.contains("procedure Run")
-            && run_text.contains("Record")
-            && run_text.contains("Work Order Staging"),
-        "Run() hover should show the resolved codeunit procedure. Got: {run_text:?}"
+        post_text.contains("procedure PostOrder")
+            && post_text.contains("Record")
+            && post_text.contains("Work Order Staging"),
+        "PostOrder() hover should show the resolved codeunit procedure. Got: {post_text:?}"
+    );
+
+    let target = client
+        .definition(report_rel, post_line, post_col + 1)
+        .await
+        .expect("PostOrder procedure definition");
+    let task_rel = "src/WorkOrderPostTask.Codeunit.al";
+    let task = std::fs::read_to_string(test_project_dir().join(task_rel)).unwrap();
+    assert_eq!(
+        definition_uri(&target),
+        Some(client.file_uri(task_rel).as_str())
+    );
+    assert_eq!(
+        definition_start_line(&target),
+        Some(find_line(&task, "procedure PostOrder("))
     );
 
     client.shutdown().await;
@@ -855,7 +994,7 @@ async fn test_fixture_multilevel_member_chain() {
 /// Test Codeunit::"Work Order Post Task" scope access syntax.
 #[tokio::test]
 async fn test_fixture_codeunit_scope_access() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let post_task_rel = "src/WorkOrderPostTask.Codeunit.al";
@@ -899,7 +1038,7 @@ async fn test_fixture_codeunit_scope_access() {
 /// Test Rec.SystemId hover — SystemId is a native platform field on all records.
 #[tokio::test]
 async fn test_fixture_builtin_system_field_hover() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let page_rel = "src/WorkOrderStagingList.Page.al";
@@ -926,12 +1065,12 @@ async fn test_fixture_builtin_system_field_hover() {
 /// Test GetLastErrorText() hover — built-in global function.
 #[tokio::test]
 async fn test_fixture_builtin_global_function_hover() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let post_task_rel = "src/WorkOrderPostTask.Codeunit.al";
     let post_task_path = test_project_dir().join(post_task_rel);
     let post_task = std::fs::read_to_string(&post_task_path).unwrap();
-    client.open_file(post_task_rel, &post_task).await;
+    client.open_file_no_wait(post_task_rel, &post_task).await;
 
     let (gle_line, _) =
         find_position(&post_task, "GetLastErrorText()").expect("GetLastErrorText usage");
@@ -958,7 +1097,7 @@ async fn test_fixture_builtin_global_function_hover() {
 #[tokio::test]
 #[ignore = "requires the Microsoft built-in catalog; run via make microsoft-contracts"]
 async fn test_fixture_builtin_type_method_hover() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let post_task_rel = "src/WorkOrderPostTask.Codeunit.al";
@@ -1000,12 +1139,12 @@ async fn test_fixture_builtin_type_method_hover() {
 /// Test semantic tokens for the report file — ensures highlighting works.
 #[tokio::test]
 async fn test_fixture_report_semantic_tokens() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
     let report_path = test_project_dir().join(report_rel);
     let report = std::fs::read_to_string(&report_path).unwrap();
-    client.open_file(report_rel, &report).await;
+    client.open_file_no_wait(report_rel, &report).await;
 
     let tokens = client.semantic_tokens(report_rel).await;
     assert!(
@@ -1033,11 +1172,79 @@ async fn test_fixture_report_semantic_tokens() {
     client.shutdown().await;
 }
 
+/// With the live compiler disabled and a fresh cache, the first requests
+/// can only use the bundled catalog matching this installation.
+#[tokio::test]
+async fn cold_builtin_hover_and_signature_follow_the_installed_package() {
+    use serde_json::{json, Value};
+
+    let catalog: Value =
+        serde_json::from_str(include_str!("../../al-semantic/data/builtin_types.json")).unwrap();
+    let pinned = catalog["toolchainVersion"].as_str().unwrap();
+    let installation = tempfile::tempdir().unwrap();
+    let extension = installation.path().join("extension");
+    let bin = extension.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Discovery checks the DLLs exist. No .NET runtime or real compiler is
+    // needed to exercise initializing and selecting a packaged catalog.
+    for file in ["alc.dll", "Microsoft.Dynamics.Nav.CodeAnalysis.dll"] {
+        std::fs::write(bin.join(file), b"").unwrap();
+    }
+    let helper = "src/WorkOrderHelper.Codeunit.al";
+    let task = "src/WorkOrderPostTask.Codeunit.al";
+    let helper_text = std::fs::read_to_string(test_project_dir().join(helper)).unwrap();
+    let task_text = std::fs::read_to_string(test_project_dir().join(task)).unwrap();
+    let find = find_position(&helper_text, "FindSet(false)").unwrap();
+    let set = find_position(&task_text, "Status, Staging.Status::Posted").unwrap();
+
+    for (version, expected) in [(pinned, true), ("0.0.0.0", false)] {
+        let manifest = json!({"name":"al", "publisher":"ms-dynamics-smb", "version":version});
+        std::fs::write(extension.join("package.json"), manifest.to_string()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let mut client = LspClient::spawn_zed_with_env(
+            test_project_dir(),
+            json!({"al":{"enableCodeAnalysis":false,"diagnosticsTrigger":"onSave"}}),
+            &[
+                ("AL_TOOL_PATH", bin.as_os_str()),
+                ("AL_LSP_CACHE_DIR", cache.path().as_os_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        client.open_file_no_wait(helper, &helper_text).await;
+        let hover = client.hover(helper, find.0, find.1 + 2).await;
+        let text = hover.as_ref().and_then(hover_content).unwrap_or_default();
+        client.open_file_no_wait(task, &task_text).await;
+        let signature = client
+            .signature_help(task, set.0, set.1)
+            .await
+            .unwrap_or_default();
+        client.shutdown().await;
+
+        assert_eq!(
+            text.contains("FindSet") && text.contains("ForUpdate"),
+            expected,
+            "FindSet on {version}: {text}"
+        );
+        let mut labels = signature["signatures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["label"].as_str());
+        assert_eq!(
+            labels
+                .any(|s| s.contains("SetRange") && s.contains("Field") && s.contains("FromValue")),
+            expected,
+            "SetRange on {version}: {signature}"
+        );
+    }
+}
+
 /// Test live built-in class method hover (Record.FindSet, JsonObject.ReadFrom).
 #[tokio::test]
 #[ignore = "requires the Microsoft built-in catalog; run via make microsoft-contracts"]
 async fn test_fixture_builtin_method_hover() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let helper_rel = "src/WorkOrderHelper.Codeunit.al";
@@ -1091,7 +1298,7 @@ async fn test_fixture_builtin_method_hover() {
 /// Bug: ResolvedMemberKind::Field fell through to `_ => {}` in definition.rs.
 #[tokio::test]
 async fn test_fixture_field_definition_navigates() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
@@ -1124,7 +1331,7 @@ async fn test_fixture_field_definition_navigates() {
 /// Bug: ResolvedMemberKind::EnumValue fell through to `_ => {}` in definition.rs.
 #[tokio::test]
 async fn test_fixture_enum_value_definition_navigates() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
@@ -1153,7 +1360,7 @@ async fn test_fixture_enum_value_definition_navigates() {
 
 #[tokio::test]
 async fn test_fixture_signature_help_local_procedure() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let post_task_rel = "src/WorkOrderPostTask.Codeunit.al";
@@ -1194,7 +1401,7 @@ async fn test_fixture_signature_help_local_procedure() {
 #[tokio::test]
 #[ignore = "requires the Microsoft built-in catalog; run via make microsoft-contracts"]
 async fn test_fixture_signature_help_builtin_method() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let post_task_rel = "src/WorkOrderPostTask.Codeunit.al";
@@ -1230,7 +1437,7 @@ async fn test_fixture_signature_help_builtin_method() {
 /// Signature help for a cross-file workspace procedure: ProcessReport.SetAction(...).
 #[tokio::test]
 async fn test_fixture_signature_help_cross_file_workspace_procedure() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
 
     let page_rel = "src/WorkOrderStagingList.Page.al";
     let page = std::fs::read_to_string(test_project_dir().join(page_rel)).unwrap();
@@ -1259,7 +1466,7 @@ async fn test_fixture_signature_help_cross_file_workspace_procedure() {
 
 #[tokio::test]
 async fn test_fixture_inlay_hints_local_procedure_calls() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let post_task_rel = "src/WorkOrderPostTask.Codeunit.al";
@@ -1290,13 +1497,10 @@ async fn test_fixture_inlay_hints_local_procedure_calls() {
 
 #[tokio::test]
 async fn test_fixture_references_cross_file() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
-    let report = std::fs::read_to_string(test_project_dir().join(report_rel)).unwrap();
-    client.open_file(report_rel, &report).await;
-
     let table_rel = "src/WorkOrderStaging.Table.al";
     let table = std::fs::read_to_string(test_project_dir().join(table_rel)).unwrap();
 
@@ -1309,17 +1513,21 @@ async fn test_fixture_references_cross_file() {
         .expect("GetJournalData position") as u32;
 
     let refs = client.references(table_rel, line, col + 2).await;
-    assert!(
-        refs.len() >= 2,
-        "GetJournalData should have at least 2 references (declaration + usages across files). Got: {}",
-        refs.len()
-    );
-
-    let ref_uris: std::collections::HashSet<&str> = refs
-        .iter()
-        .filter_map(|r| r.get("uri").and_then(|u| u.as_str()))
-        .collect();
-    eprintln!("GetJournalData reference URIs: {:?}", ref_uris);
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    for file in [report_rel, table_rel] {
+        let uri = client.file_uri(file);
+        let source = std::fs::read_to_string(test_project_dir().join(file)).unwrap();
+        let (line, col) = find_position(&source, "GetJournalData").unwrap();
+        assert!(
+            refs.iter().any(|reference| reference["uri"] == uri
+                && reference["range"]
+                    == serde_json::json!({
+                        "start": {"line":line, "character":col},
+                        "end": {"line":line, "character":col+"GetJournalData".len() as u32}
+                    })),
+            "missing exact reference in {file}: {refs:?}"
+        );
+    }
 
     client.shutdown().await;
 }
@@ -1327,7 +1535,7 @@ async fn test_fixture_references_cross_file() {
 /// Go-to-definition on `"Work Order Status"` in a table field type.
 #[tokio::test]
 async fn test_fixture_type_reference_definition() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let table_rel = "src/WorkOrderStaging.Table.al";
@@ -1361,7 +1569,7 @@ async fn test_fixture_type_reference_definition() {
 
 #[tokio::test]
 async fn test_fixture_codeunit_type_reference_definition() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
@@ -1395,12 +1603,11 @@ async fn test_fixture_codeunit_type_reference_definition() {
 
 #[tokio::test]
 async fn test_fixture_this_completions_in_page() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let page_rel = "src/WorkOrderStagingList.Page.al";
     let page = std::fs::read_to_string(test_project_dir().join(page_rel)).unwrap();
-    client.open_file(page_rel, &page).await;
 
     let (line, _) = find_position(&page, "this.ErrorMessageText := CopyStr")
         .expect("this.ErrorMessageText usage");
@@ -1429,12 +1636,11 @@ async fn test_fixture_this_completions_in_page() {
 
 #[tokio::test]
 async fn test_fixture_enum_completions_through_field_chain() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let page_rel = "src/WorkOrderStagingList.Page.al";
     let page = std::fs::read_to_string(test_project_dir().join(page_rel)).unwrap();
-    client.open_file(page_rel, &page).await;
 
     let (line, _) = find_position(&page, "Rec.Status::Posted").expect("Rec.Status::Posted usage");
     let col = page
@@ -1463,12 +1669,11 @@ async fn test_fixture_enum_completions_through_field_chain() {
 /// Hover on `SetAction` at the call site in the staging list page.
 #[tokio::test]
 async fn test_fixture_hover_cross_file_workspace_procedure() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let page_rel = "src/WorkOrderStagingList.Page.al";
     let page = std::fs::read_to_string(test_project_dir().join(page_rel)).unwrap();
-    client.open_file(page_rel, &page).await;
 
     let (line, _) = find_position(
         &page,
@@ -1498,7 +1703,7 @@ async fn test_fixture_hover_cross_file_workspace_procedure() {
 
 #[tokio::test]
 async fn test_fixture_hover_workspace_procedure_with_return_type() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
@@ -1529,73 +1734,60 @@ async fn test_fixture_hover_workspace_procedure_with_return_type() {
 
 #[tokio::test]
 async fn test_fixture_rename_local_variable() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let post_task_rel = "src/WorkOrderPostTask.Codeunit.al";
     let post_task = std::fs::read_to_string(test_project_dir().join(post_task_rel)).unwrap();
 
-    let (line, _) =
-        find_position(&post_task, "LocalCounter: Integer;").expect("LocalCounter declaration");
-    let col = post_task
-        .lines()
-        .nth(line as usize)
-        .and_then(|l| l.find("LocalCounter"))
-        .expect("LocalCounter position") as u32;
-
-    let rename_result = client
+    let (line, col) = find_position(&post_task, "LocalCounter: Integer;").unwrap();
+    let edit = client
         .rename(post_task_rel, line, col + 2, "EntryCounter")
-        .await;
-    assert!(rename_result.is_some(), "LocalCounter should be renameable");
-
-    if let Some(ref edit) = rename_result {
-        let changes = edit.get("changes").and_then(|c| c.as_object());
+        .await
+        .unwrap();
+    let changes = edit["documentChanges"]
+        .as_array()
+        .expect("Zed supports versioned edits");
+    assert_eq!(changes.len(), 1, "{edit}");
+    assert_eq!(
+        changes[0]["textDocument"],
+        serde_json::json!({
+            "uri": client.file_uri(post_task_rel),
+            "version": 0
+        })
+    );
+    let edits = changes[0]["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 3, "{edit}");
+    for marker in [
+        "LocalCounter: Integer;",
+        "LocalCounter :=",
+        "LocalCounter < 1",
+    ] {
+        let (line, col) = find_position(&post_task, marker).unwrap();
         assert!(
-            changes.is_some() && !changes.unwrap().is_empty(),
-            "Rename should produce workspace edits. Got: {:?}",
-            edit
-        );
-        let change_count: usize = changes
-            .unwrap()
-            .values()
-            .filter_map(|edits| edits.as_array())
-            .map(|arr| arr.len())
-            .sum();
-        assert!(
-            change_count >= 2,
-            "Rename should affect at least 2 locations (declaration + usage). Got: {}",
-            change_count
-        );
-    }
-
-    client.shutdown().await;
-}
-
-/// Verify code actions don't crash on real files with all lint rules active.
-#[tokio::test]
-async fn test_fixture_code_actions_no_crash() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
-    open_test_files(&mut client).await;
-
-    let post_task_rel = "src/WorkOrderPostTask.Codeunit.al";
-    let post_task = std::fs::read_to_string(test_project_dir().join(post_task_rel)).unwrap();
-    let line_count = post_task.lines().count() as u32;
-
-    let actions = client.code_actions(post_task_rel, 0, line_count).await;
-    for action in &actions {
-        let title = action
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        assert!(
-            !title.is_empty(),
-            "every code action needs a title the editor can show: {action:?}"
-        );
-        assert!(
-            action.get("edit").is_some() || action.get("command").is_some(),
-            "a code action must carry an edit or a command: {action:?}"
+            edits.contains(&serde_json::json!({
+                "range": {
+                    "start": {"line":line,"character":col},
+                    "end": {"line":line,"character":col+"LocalCounter".len() as u32}
+                },
+                "newText": "EntryCounter"
+            })),
+            "missing edit for {marker}: {edit}"
         );
     }
+
+    let renamed = apply_edits(&post_task, edits);
+    assert_eq!(renamed, post_task.replace("LocalCounter", "EntryCounter"));
+    client.change_file_no_wait(post_task_rel, &renamed).await;
+    let (line, col) = find_position(&renamed, "EntryCounter < 1").unwrap();
+    let definition = client
+        .definition(post_task_rel, line, col + 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        definition_start_line(&definition),
+        Some(find_line(&renamed, "EntryCounter: Integer;"))
+    );
 
     client.shutdown().await;
 }
@@ -1603,13 +1795,13 @@ async fn test_fixture_code_actions_no_crash() {
 /// 2-level chain hover: this.Helper.PrecheckRecord → should show procedure sig.
 #[tokio::test]
 async fn two_level_member_chain_hover_resolves() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
     let report = std::fs::read_to_string(test_project_dir().join(report_rel)).unwrap();
 
-    let (line, _) = find_position(&report, "this.Helper.PrecheckRecord(StagingRec)")
+    let (line, _) = find_position(&report, "this.Helper.PrecheckRecord(this.StagingRec)")
         .expect("PrecheckRecord usage");
     let line_text = report.lines().nth(line as usize).unwrap();
 
@@ -1634,7 +1826,7 @@ async fn two_level_member_chain_hover_resolves() {
 /// Hover on quoted field access: Rec."Journal Data" in the staging list page.
 #[tokio::test]
 async fn quoted_field_hover_resolves() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let page_rel = "src/WorkOrderStagingList.Page.al";
@@ -1662,10 +1854,10 @@ async fn quoted_field_hover_resolves() {
     client.shutdown().await;
 }
 
-/// Hover on StagingRec.Status (field access on dataitem Record variable).
+/// Hover on a field of the report global through this.StagingRec.Status.
 #[tokio::test]
-async fn dataitem_field_hover_resolves() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+async fn report_global_field_hover_resolves() {
+    let mut client = start_zed_client().await;
     open_test_files(&mut client).await;
 
     let report_rel = "src/WorkOrderProcessStaging.Report.al";
@@ -1680,10 +1872,9 @@ async fn dataitem_field_hover_resolves() {
         .expect("StagingRec.Status:: in line") as u32
         + 11; // after "StagingRec."
     let hover = client.hover(report_rel, line, status_col + 2).await;
-    // Status is a field on "Work Order Staging" — should resolve via dataitem type
     assert!(
         hover.is_some(),
-        "StagingRec.Status should have hover info — field on dataitem record"
+        "StagingRec.Status should have hover info — field on report global"
     );
     let text = hover_content(hover.as_ref().unwrap()).unwrap_or("");
     assert!(

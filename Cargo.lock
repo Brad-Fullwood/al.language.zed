@@ -316,6 +316,7 @@ version = "0.1.0"
 dependencies = [
  "al-types",
  "netcorehost",
+ "quick-xml",
  "serde",
  "serde_json",
  "serial_test",
@@ -394,6 +395,7 @@ name = "al-syntax"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "memchr",
  "proptest",
  "serde",
  "serde_json",
@@ -453,6 +455,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "vt100",
  "zip",
 ]

@@ -1,11 +1,10 @@
 //! Zed Fidelity Test Suite
 //!
-//! These tests simulate the exact LSP message sequences that Zed sends, and
-//! verify that al-lsp responses match what Zed expects. Every test reflects
-//! a documented Zed client behaviour:
+//! These tests exercise capabilities and responses used by Zed.
 //!
 //! - Zed declares specific capabilities during `initialize`
-//! - Zed uses `TextDocumentSyncKind::Full` (sends full text on every change)
+//! - Zed sends incremental UTF-16 ranges (see `edit_lifecycle`). These
+//!   tests also cover a client replacing its entire buffer.
 //! - Zed renders completion items with `label` and optional `detail`
 //! - Zed uses the semantic token legend from the server's capabilities
 //! - Zed's outline panel relies on `DocumentSymbol` (hierarchical)

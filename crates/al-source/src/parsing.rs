@@ -36,40 +36,24 @@ pub fn get_or_parse(
     documents: &DocumentStore,
     uri: &Url,
 ) -> Option<(Arc<String>, tree_sitter::Tree)> {
-    // Capture text and version under a single read lock so the pair cannot be
-    // skewed by a concurrent `apply_changes` (see `get_text_and_version`).
-    let Some((text, version)) = documents.get_text_and_version(uri) else {
-        // Downgrade to debug — this fires on every keystroke against a
-        // closed/virtual document and is not actionable for the user.
-        tracing::debug!(uri = %uri, "get_or_parse: document not in store (not opened?)");
-        return None;
-    };
-
-    // Match the captured version, not only the live document version, so a
-    // concurrent edit cannot pair older text with a newer tree.
-    if let Some(cached) = documents.get_cached_tree_at_version(uri, version) {
-        tracing::trace!(uri = %uri, version, "get_or_parse: cache hit (fast path)");
-        return Some((text, cached));
+    if let Some(cached) = documents.get_cached_parse(uri) {
+        tracing::trace!(uri = %uri, "get_or_parse: cache hit (fast path)");
+        return Some(cached);
     }
 
-    // Serialize cache misses per URI so concurrent LSP requests do not all
-    // parse the same document version.
-    let lock = documents.parse_lock(uri);
+    // Serialize misses per URI. Neither text nor tree from before the
+    // wait is valid here: a didClose/didOpen can also restart version zero.
+    let lock = documents.parse_lock_if_open(uri)?;
     let _guard = lock_parse_coordination(&lock);
-
-    // The document may have changed while this request waited for the lock.
-    let (text, version) = documents.get_text_and_version(uri)?;
-
-    // Another waiter may have populated the cache while this request blocked.
-    if let Some(cached) = documents.get_cached_tree_at_version(uri, version) {
-        tracing::trace!(uri = %uri, version, "get_or_parse: cache hit (post-lock)");
-        return Some((text, cached));
+    if let Some(cached) = documents.get_cached_parse(uri) {
+        tracing::trace!(uri = %uri, "get_or_parse: cache hit (post-lock)");
+        return Some(cached);
     }
-
+    let (text, version) = documents.get_text_and_version(uri)?;
     tracing::debug!(uri = %uri, version, len = text.len(), "get_or_parse: parsing");
     let (symbols, symbol_generation) = documents.preprocessor_symbols_with_generation(uri);
     let tree = AlParser::parse_editor_tree(&text, &symbols, None);
-    documents.cache_tree_parsed_with(uri, version, symbol_generation, tree.clone());
+    documents.cache_tree_parsed_with(uri, &text, version, symbol_generation, tree.clone());
     Some((text, tree))
 }
 

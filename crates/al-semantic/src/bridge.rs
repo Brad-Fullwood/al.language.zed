@@ -267,6 +267,9 @@ pub struct BuiltinMethod {
     pub name: String,
     #[serde(default)]
     pub is_static: bool,
+    /// Compiler scope for this overload, which can differ from its siblings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_prem_only: bool,
     #[serde(default)]
     pub parameters: Vec<MethodParameter>,
     #[serde(default)]
@@ -275,7 +278,27 @@ pub struct BuiltinMethod {
     pub documentation: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl BuiltinType {
+    /// AL exposes the static methods of these classes without a receiver.
+    /// A static flag alone also includes methods like Page.RunModal and
+    /// NumberSequence.Exists, which cannot be called as global functions.
+    pub fn global_methods(&self) -> impl Iterator<Item = &BuiltinMethod> {
+        let methods = match self.name.as_str() {
+            "SystemClass" | "DialogClass" | "DatabaseClass" | "SessionClass" | "FileClass"
+            | "TextClass" | "SecretTextClass" => self.methods.as_slice(),
+            _ => &[],
+        };
+        methods.iter().filter(|m| m.is_static)
+    }
+}
+
+impl BuiltinMethod {
+    pub fn available_in(&self, target: al_types::app_json::Target) -> bool {
+        !self.on_prem_only || target == al_types::app_json::Target::OnPrem
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MethodParameter {
     #[serde(default)]
@@ -284,6 +307,10 @@ pub struct MethodParameter {
     pub type_name: String,
     #[serde(default)]
     pub is_var: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_optional: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_params: bool,
 }
 
 impl std::fmt::Display for MethodParameter {
@@ -1367,6 +1394,7 @@ mod tests {
             methods: vec![
                 BuiltinMethod {
                     is_static: false,
+                    on_prem_only: false,
                     name: "StrLen".to_string(),
                     parameters: vec![],
                     return_type: Some("Integer".to_string()),
@@ -1374,17 +1402,20 @@ mod tests {
                 },
                 BuiltinMethod {
                     is_static: false,
+                    on_prem_only: false,
                     name: "CopyStr".to_string(),
                     parameters: vec![
                         MethodParameter {
                             name: "Position".to_string(),
                             type_name: "Integer".to_string(),
                             is_var: false,
+                            ..Default::default()
                         },
                         MethodParameter {
                             name: "Length".to_string(),
                             type_name: "Integer".to_string(),
                             is_var: false,
+                            ..Default::default()
                         },
                     ],
                     return_type: Some("Text".to_string()),
@@ -1462,6 +1493,7 @@ mod tests {
             name: "Result".to_string(),
             type_name: "Text".to_string(),
             is_var: true,
+            ..Default::default()
         };
         let json = serde_json::to_value(&param).unwrap();
         assert_eq!(json["isVar"], true);
@@ -1750,6 +1782,7 @@ mod tests {
             name: "Position".to_string(),
             type_name: "Integer".to_string(),
             is_var: false,
+            ..Default::default()
         };
         assert_eq!(p.to_string(), "Position: Integer");
     }
@@ -1760,6 +1793,7 @@ mod tests {
             name: "Result".to_string(),
             type_name: "Text".to_string(),
             is_var: true,
+            ..Default::default()
         };
         assert_eq!(p.to_string(), "var Result: Text");
     }

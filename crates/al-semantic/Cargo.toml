@@ -10,6 +10,7 @@ build = "build.rs"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+quick-xml = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
@@ -26,11 +27,3 @@ semantic = ["dep:netcorehost"]
 [dev-dependencies]
 tempfile = { workspace = true }
 serial_test = "3"
-
-# The exporter's toolchain-version discovery decides whether
-# `make check-record-methods` reports real catalog drift or a spurious one, so
-# its unit tests must run in the ordinary (non-`semantic`) workspace test pass.
-# Cargo defaults examples to `test = false`.
-[[example]]
-name = "export_record_methods"
-test = true

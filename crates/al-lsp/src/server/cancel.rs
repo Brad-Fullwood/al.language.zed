@@ -1,4 +1,4 @@
-//! Stops the blocking work of a debounced pass that a newer edit aborted.
+//! Cancellation of blocking work and requests to the editor.
 //!
 //! `JoinHandle::abort` drops the task's future at its next await, but a
 //! `spawn_blocking` closure that has started runs to the end. A debounced task
@@ -15,6 +15,28 @@ use std::future::Future;
 use std::sync::Arc;
 
 use al_project::cancel::{CancelFlag, CancelOnDrop};
+
+/// Finish an outgoing request even if its caller is cancelled. tower-lsp
+/// 0.20 keeps the reply sender after dropping the waiting future and panics
+/// on the editor's next response. Only the round trip belongs here: acting
+/// on its result must remain in the cancellable caller.
+pub(super) async fn editor_request<T: Send + 'static>(
+    request: impl Future<Output = tower_lsp::jsonrpc::Result<T>> + Send + 'static,
+) -> tower_lsp::jsonrpc::Result<T> {
+    use futures::FutureExt;
+
+    // Start the request in the caller so cancelling before the first poll
+    // cannot leave an unsent edit or navigation queued in a detached task.
+    let mut request = Box::pin(request);
+    if let Some(result) = request.as_mut().now_or_never() {
+        return result;
+    }
+    // Dropping a JoinHandle detaches the task without aborting it.
+    tokio::spawn(request).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "editor request task failed");
+        Err(tower_lsp::jsonrpc::Error::internal_error())
+    })
+}
 
 tokio::task_local! {
     static RUN: CancelFlag;

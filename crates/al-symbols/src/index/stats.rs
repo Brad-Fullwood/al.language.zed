@@ -131,8 +131,8 @@ impl SymbolIndex {
             .iter()
             .map(|entry| {
                 let value = entry.value();
-                std::mem::size_of::<(ObjectKind, String)>()
-                    + entry.key().1.capacity()
+                std::mem::size_of_val(entry.key())
+                    + entry.key().name.capacity()
                     + arc_allocation_overhead
                     + std::mem::size_of::<crate::model::ComposedObject>()
                     + value.extensions.capacity() * arc_bytes
