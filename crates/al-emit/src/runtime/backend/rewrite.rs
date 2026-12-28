@@ -63,7 +63,108 @@ fn parts(node: Node<'_>) -> Vec<Node<'_>> {
         .collect()
 }
 
-fn page_section(node: Node, source: &str) -> bool {
+// ObjectNames records whether a global is a record, not its exact type.
+// Index each Card once, permanently excluding duplicate declarations.
+fn card_codeunits(page: Node, source: &str) -> HashSet<String> {
+    let mut globals = HashMap::new();
+    super::helpers::declarations(page, source, |scope, decl, name| {
+        if scope != page {
+            return;
+        }
+        let mut parents = binding::ancestors(decl);
+        let global = decl.kind() == "regular_variable_declaration"
+            && parents
+                .next()
+                .is_some_and(|n| n.kind() == "object_variable_declaration")
+            && parents
+                .next()
+                .is_some_and(|n| n.kind() == "object_var_section")
+            && parents.next() == page.child_by_field_name("body");
+        let codeunit = global
+            && decl.child_by_field_name("type").is_some_and(|ty| {
+                let children = parts(ty);
+                let [kind, subtype] = children.as_slice() else {
+                    return false;
+                };
+                kind.kind() == "kw_codeunit"
+                    && subtype.kind() == "name_or_keyword"
+                    && !key(&source[subtype.byte_range()]).is_empty()
+            });
+        globals
+            .entry(name)
+            .and_modify(|v| *v = false)
+            .or_insert(codeunit);
+    });
+    globals
+        .into_iter()
+        .filter_map(|(name, valid)| valid.then_some(name))
+        .collect()
+}
+
+// Only a Card without an implicit record can use these visible display calls.
+fn card_page<'a>(field: Node<'a>, source: &str) -> Option<Node<'a>> {
+    let keyword = |n: &Node| {
+        n.child_by_field_name("keyword")
+            .map(|k| key(&source[k.byte_range()]))
+    };
+    let mut parents = binding::ancestors(field)
+        .filter(|n| n.kind() != "object_body")
+        .skip_while(|n| keyword(n).as_deref() == Some("group"));
+    let area = parents.next()?;
+    let layout = parents.next()?;
+    let page = parents.next()?;
+    if keyword(&area)? != "area"
+        || keyword(&layout)? != "layout"
+        || page.child_by_field_name("kind")?.kind() != "kw_page"
+    {
+        return None;
+    }
+    let args = parts(area);
+    let content = parts(*args.get(1)?);
+    if !matches!(content.as_slice(), [n] if source[n.byte_range()].eq_ignore_ascii_case("Content"))
+    {
+        return None;
+    }
+    let mut card = false;
+    for property in parts(page.child_by_field_name("body")?)
+        .into_iter()
+        .filter(|p| p.kind() == "property_assignment")
+    {
+        let prop = property.child_by_field_name("name")?;
+        match key(&source[prop.byte_range()]).as_str() {
+            "sourcetable" => return None,
+            "pagetype" => {
+                let value = property.child_by_field_name("value")?;
+                if card
+                    || parts(property).len() != 3
+                    || !source[value.byte_range()].eq_ignore_ascii_case("Card")
+                {
+                    return None;
+                }
+                card = true;
+            }
+            _ => {}
+        }
+    }
+    card.then_some(page)
+}
+
+fn numeric_arguments(args: Node, source: &str) -> bool {
+    let values = parts(args);
+    args.kind() == "parenthesized_block"
+        && values.len() % 2 == 1
+        && values.iter().enumerate().all(|(i, n)| {
+            if i % 2 == 1 {
+                n.kind() == "comma"
+            } else {
+                n.kind() == "decimal"
+                    || (n.kind() == "integer"
+                        && source[n.byte_range()].bytes().all(|b| b.is_ascii_digit()))
+            }
+        })
+}
+
+fn page_section(node: Node, source: &str, cards: &mut HashMap<usize, HashSet<String>>) -> bool {
     let children = parts(node);
     let Some(kw) = node.child_by_field_name("keyword") else {
         return false;
@@ -84,6 +185,33 @@ fn page_section(node: Node, source: &str) -> bool {
                         && binding::is_name_node(*name)
                         && sep.kind() == "semicolon"
                         && binding::is_name_node(*value)
+                }
+                [name, sep, receiver, dot, method, arguments] => {
+                    let Some(receiver_name) =
+                        super::helpers::reference_key(&source[receiver.byte_range()])
+                    else {
+                        return false;
+                    };
+                    keyword == "field"
+                        && binding::is_name_node(*name)
+                        && sep.kind() == "semicolon"
+                        && receiver.kind() == "identifier"
+                        && !matches!(receiver_name.as_str(), "rec" | "xrec" | "currpage")
+                        && dot.kind() == "operator"
+                        && &source[dot.byte_range()] == "."
+                        && method.kind() == "identifier"
+                        && super::helpers::reference_key(&source[method.byte_range()]).is_some()
+                        && numeric_arguments(*arguments, source)
+                        && !parts(*body).iter().any(|n| {
+                            n.child_by_field_name("name")
+                                .is_some_and(|p| key(&source[p.byte_range()]) == "sourceexpr")
+                        })
+                        && card_page(node, source).is_some_and(|page| {
+                            cards
+                                .entry(page.id())
+                                .or_insert_with(|| card_codeunits(page, source))
+                                .contains(&receiver_name)
+                        })
                 }
                 _ => false,
             }
@@ -124,6 +252,7 @@ fn tokens(root: Node, source: &str, names: &mut Names) -> Result<String, String>
     let mut out = String::new();
     let mut valid = true;
     let mut omit = HashSet::new();
+    let mut cards = HashMap::new();
     walk_with_ancestors(root, |node, path| {
         if !valid || node.kind() == "comment" || omit.remove(&node.start_byte()) {
             return false;
@@ -157,12 +286,23 @@ fn tokens(root: Node, source: &str, names: &mut Names) -> Result<String, String>
             | "event_declaration"
             | "event_procedure_declaration"
             | "index_suffix" => false,
-            "parenthesized_block" => parent == Some("object_section"),
+            // page_section has already validated the entire header. Only the
+            // numeric argument list can be nested directly inside that header.
+            "parenthesized_block" => {
+                parent == Some("object_section")
+                    || (parent == Some("parenthesized_block")
+                        && path
+                            .iter()
+                            .rev()
+                            .nth(1)
+                            .is_some_and(|n| n.kind() == "object_section")
+                        && numeric_arguments(node, source))
+            }
             "bracketed_block" => {
                 parent == Some("type_reference")
                     && matches!(parts(node).as_slice(), [n] if n.kind() == "integer")
             }
-            "object_section" => page_section(node, source),
+            "object_section" => page_section(node, source, &mut cards),
             "property_assignment" => omit_translation_notes(node, source, &mut omit),
             "label_property" => {
                 if field("name").is_some_and(|name| name.eq_ignore_ascii_case("Comment")) {
@@ -581,6 +721,109 @@ mod tests {
         assert!(!out.contains("begin exit(A + B);"));
         assert_eq!(compile("// private").unwrap(), "");
         assert_eq!(compile("").unwrap(), "");
+    }
+
+    #[test]
+    fn strict_card_preserves_display_calls_and_omits_private_notes() {
+        let source = r#"page 50102 "Calculation Card" {
+            PageType = Card;
+            Editable = false;
+            layout { area(Content) { group(Results) {
+                field(ComputedValue; Engine.Score(/* PrivateArgument */ 7)) {
+                    ApplicationArea = All;
+                    Caption = 'Value', Comment = 'PrivateTranslation';
+                    ToolTip = 'Calculated value';
+                }
+                field(GrossAmount; engine.Price(3, 19.95, 20)) {}
+                field(BelowLimit; Engine.AtLimit(9.99, 10)) {}
+                field(Existing; ExistingValue) {}
+            } } }
+            /// <summary>PrivateDocumentation</summary>
+            var Engine: Codeunit "Calculation Engine"; ExistingValue: Integer;
+        }"#;
+        let mut counts = ProcedureCounts::default();
+        let out = compile_unit(source, &mut counts, true).unwrap();
+        assert_eq!((counts.bytecode, counts.typed), (0, 0));
+        for expected in [
+            "Engine.Score(7)",
+            "engine.Price(3, 19.95, 20)",
+            "Engine.AtLimit(9.99, 10)",
+            "ExistingValue)",
+            "ApplicationArea = All;",
+            "Caption = 'Value';",
+            "ToolTip = 'Calculated value';",
+            "Editable = false;",
+        ] {
+            assert!(out.contains(expected), "{expected}");
+        }
+        assert!(!out.contains("Private"));
+        assert_eq!(compile_unit(&out, &mut counts, true).unwrap(), out);
+    }
+
+    #[test]
+    fn card_calls_reject_other_expressions_and_uncertain_receivers() {
+        let card = "page 50102 P { PageType = Card; layout { area(Content) {
+            field(Result; Engine.Score(7)) { Caption = 'PrivateMarker'; }
+        } } var Engine: Codeunit Calc; }";
+        let reject = |source: String| {
+            for strict in [false, true] {
+                let err =
+                    compile_unit(&source, &mut ProcedureCounts::default(), strict).unwrap_err();
+                assert!(!err.contains("PrivateMarker"));
+            }
+        };
+        for expr in [
+            "Engine.Score()",
+            "Engine.Score(-7)",
+            "Engine.Score(7L)",
+            "Engine.Score(1 + 2)",
+            "Engine.Score(7,)",
+            "Engine.Score(1,,2)",
+            "Engine.Score(1 2)",
+            "Engine.Score(1;2)",
+            "Engine.Score('PrivateMarker')",
+            "Engine.Score(PrivateMarker)",
+            "Engine.Score((7))",
+            "Engine.Score(Other.Get(1))",
+            "Engine.Score(7).Next(1)",
+            "Engine.Score(7) + 1",
+            "Engine.Score(7, Comment = 'PrivateMarker')",
+            "Engine::Score(7)",
+            "Engine+Score(7)",
+            "Other.Score(7)",
+            "Engine.Score(7)(8)",
+            "Engine.Score(7 /* PrivateMarker */ 8)",
+        ] {
+            reject(card.replace("Engine.Score(7)", expr));
+        }
+        for vars in [
+            "",
+            "Engine: Integer;",
+            "Engine: Codeunit;",
+            "Engine: Codeunit 50100;",
+            "Engine: Codeunit Calc; ENGINE: Codeunit Other;",
+            "Engine: Codeunit Calc; \"engine\": Integer;",
+            "Engine: Codeunit Calc; procedure Engine(): Integer begin exit(1); end;",
+        ] {
+            reject(card.replace("Engine: Codeunit Calc;", vars));
+        }
+        reject(card.replace(
+            "var Engine: Codeunit Calc;",
+            "local procedure Probe() var Engine: Codeunit Calc; begin end;",
+        ));
+        reject(card.replace("Engine", "Rec"));
+        reject(card.replace("PageType = Card;", ""));
+        reject(card.replace("Card;", "List;"));
+        reject(card.replace("Card;", "Card; SourceTable = Other;"));
+        reject(card.replace("Card;", "Card; PageType = List;"));
+        reject(card.replace("layout", "actions"));
+        reject(card.replace("area(Content)", "area(FactBoxes)"));
+        reject(card.replace("field(Result;", "group(Result;"));
+        reject(card.replace("Caption =", "SourceExpr = Other; Caption ="));
+        reject(
+            card.replace("var Engine: Codeunit Calc;", "")
+                + " codeunit 50103 Other { var Engine: Codeunit Calc; }",
+        );
     }
 
     #[test]
