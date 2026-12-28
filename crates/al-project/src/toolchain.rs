@@ -255,7 +255,10 @@ fn build_toolchain(dir: &Path) -> Result<AlToolchain, DiscoveryError> {
     }
 
     let analyzers = find_analyzers(dir);
-    let version = extract_version_from_path(dir);
+    let version = extract_version_from_path(dir)
+        .map(str::to_owned)
+        .or_else(|| al_semantic::toolchain::discover_extension_version(&code_analysis))
+        .unwrap_or_else(|| "unknown".to_owned());
 
     Ok(AlToolchain {
         alc,
@@ -292,24 +295,19 @@ fn find_analyzers(dir: &Path) -> AnalyzerPaths {
     }
 }
 
-fn extract_version_from_path(dir: &Path) -> String {
-    for component in dir.components().rev() {
-        if let std::path::Component::Normal(s) = component {
-            let s = s.to_string_lossy();
-            // A bare version directory (`18.0.43.1464`) or an extension
-            // directory that ends in one (`ms-dynamics-smb.al-18.1.2842859`).
-            let candidate = s.rsplit('-').next().unwrap_or(&s);
-            if candidate.chars().next().is_some_and(|c| c.is_ascii_digit())
-                && candidate.contains('.')
-            {
-                let parts: Vec<&str> = candidate.split('.').collect();
-                if parts.len() >= 2 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
-                    return candidate.to_string();
-                }
-            }
-        }
-    }
-    "unknown".to_string()
+fn extract_version_from_path(dir: &Path) -> Option<&str> {
+    // A bare dotnet version or an extension folder ending in that version.
+    dir.iter()
+        .rev()
+        .filter_map(|s| s.to_str())
+        .find_map(|part| {
+            let version = part.rsplit('-').next()?;
+            (version.contains('.')
+                && version
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+            .then_some(version)
+        })
 }
 
 fn search_dotnet_tool_store(store: &Path) -> Result<Option<AlToolchain>, DiscoveryError> {
@@ -407,7 +405,9 @@ enum NaturalPiece {
 /// Rank a candidate toolchain directory by the dotted numeric version in its
 /// path. Versioned candidates outrank version-less ones; higher versions win.
 fn toolchain_version_rank(dir: &Path) -> (bool, Vec<u64>) {
-    let version = extract_version_from_path(dir);
+    let Some(version) = extract_version_from_path(dir) else {
+        return (false, Vec::new());
+    };
     let parts: Option<Vec<u64>> = version.split('.').map(|part| part.parse().ok()).collect();
     match parts {
         Some(parts) if !parts.is_empty() => (true, parts),
@@ -854,13 +854,77 @@ mod tests {
     #[test]
     fn version_is_read_from_an_extension_directory_name() {
         let dir = Path::new("/home/u/.cursor/extensions/ms-dynamics-smb.al-18.1.2842859/bin");
-        assert_eq!(extract_version_from_path(dir), "18.1.2842859");
+        assert_eq!(extract_version_from_path(dir), Some("18.1.2842859"));
         let tool = Path::new("/store/pkg/18.0.43.1464/tools/net8.0/any");
-        assert_eq!(extract_version_from_path(tool), "18.0.43.1464");
-        assert_eq!(
-            extract_version_from_path(Path::new("/opt/al/bin")),
-            "unknown"
-        );
+        assert_eq!(extract_version_from_path(tool), Some("18.0.43.1464"));
+        assert_eq!(extract_version_from_path(Path::new("/opt/al/bin")), None);
+    }
+
+    #[test]
+    fn versionless_compiler_uses_the_al_extension_manifest_at_both_bin_depths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("extension");
+        let bin = root.join("bin");
+        write_minimal_toolchain(&bin);
+        write_minimal_toolchain(&bin.join("linux"));
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"al","publisher":"ms-dynamics-smb","version":"18.1.2842859"}"#,
+        )
+        .unwrap();
+        for dir in [bin.clone(), bin.join("linux")] {
+            assert_eq!(build_toolchain(&dir).unwrap().version, "18.1.2842859");
+        }
+    }
+
+    #[test]
+    fn versionless_dotnet_tool_uses_its_own_package_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tools/net8.0/any");
+        write_minimal_toolchain(&dir);
+        let id = "Microsoft.Dynamics.BusinessCentral.Development.Tools";
+        let manifest = tmp.path().join(format!("{id}.nuspec"));
+        std::fs::write(
+            &manifest,
+            format!("\u{feff}<package><metadata><id>{id}</id><version>18.1.43.24897</version></metadata></package>"),
+        )
+        .unwrap();
+        assert_eq!(build_toolchain(&dir).unwrap().version, "18.1.43.24897");
+        std::fs::write(
+            manifest,
+            "<package><metadata><id>Other</id><version>18.1.43.24897</version></metadata></package>",
+        )
+        .unwrap();
+        assert_eq!(build_toolchain(&dir).unwrap().version, "unknown");
+    }
+
+    #[test]
+    fn versionless_standalone_compiler_checks_the_active_dotnet_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_minimal_toolchain(dir);
+        let deps = dir.join("alc.deps.json");
+        let mut manifest = serde_json::json!({
+            "runtimeTarget": {"name": "net8"},
+            "targets": {
+                "net9": {"alc/20.0.0.0": {"runtime": {"alc.dll": {}}}},
+                "net8": {
+                    "alc/18.1.43.24897": {"runtime": {"alc.dll": {}}},
+                    "Microsoft.Dynamics.Nav.CodeAnalysis/1.0.0": {
+                        "runtime": {"Microsoft.Dynamics.Nav.CodeAnalysis.dll": {"fileVersion": "18.1.43.24897"}}
+                    }
+                }
+            }
+        });
+        std::fs::write(&deps, manifest.to_string()).unwrap();
+        assert_eq!(build_toolchain(dir).unwrap().version, "18.1.43.24897");
+        let target = &mut manifest["targets"]["net8"];
+        target["Microsoft.Dynamics.Nav.CodeAnalysis/1.0.0"]["runtime"]
+            ["Microsoft.Dynamics.Nav.CodeAnalysis.dll"]["fileVersion"] = "18.1.43.24898".into();
+        std::fs::write(&deps, manifest.to_string()).unwrap();
+        assert_eq!(build_toolchain(dir).unwrap().version, "unknown");
+        std::fs::write(&deps, "{").unwrap();
+        assert_eq!(build_toolchain(dir).unwrap().version, "unknown");
     }
 
     #[test]

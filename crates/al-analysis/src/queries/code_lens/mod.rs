@@ -1,8 +1,7 @@
 //! CodeLens query — reference count lenses on procedure/method/event declarations.
 
 use al_syntax::IdentifierText;
-use std::collections::HashMap;
-use std::ops::RangeInclusive;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -106,78 +105,141 @@ pub fn code_lens(workspace: &Workspace, uri: &Url) -> Result<Vec<CodeLensEntry>,
         return Ok(vec![]);
     };
 
-    let symbols = al_syntax::extract_document_symbols(&tree, &text);
-
-    let procedures = symbols
-        .iter()
-        .flat_map(|sym| sym.children.iter().flatten().chain(std::iter::once(sym)))
-        .filter(|sym| super::is_procedure_symbol(sym.kind.into()));
-    let proc_names: Vec<_> = procedures.clone().map(|sym| sym.name.as_str()).collect();
+    if al_project::cancel::cancelled() {
+        return Err(references::CANCELLED.to_string());
+    }
+    let procedures = procedure_layout(workspace, &text, &tree, generation);
+    let proc_names: Vec<_> = procedures.iter().map(|p| p.name.as_str()).collect();
     if proc_names.is_empty() {
         return profiler_lenses(workspace, uri, &text, &tree);
     }
 
-    let test_lens_ctx = build_test_lens_context(workspace, uri, &text, &tree)?;
+    let test_results = test_lens_results(workspace, &procedures)?;
     let ref_counts = reference_counts(workspace, uri, &proc_names, generation)?;
-    let mut seen = std::collections::HashSet::new();
-    let repeated: std::collections::HashSet<_> = proc_names
-        .iter()
-        .map(|name| name.identifier_key())
-        .filter(|name| !seen.insert(name.clone()))
-        .collect();
-
     let mut lenses = Vec::new();
-    for sym in procedures {
-        let name_raw = sym.name.unquote_identifier();
-        let count =
-            reference_count_for_declaration(uri, sym.selection_range.start.into(), &ref_counts);
-        if count != 0
-            || !repeated.contains(&sym.name.identifier_key())
-            || !overlaps(&tree, &text, sym)
-        {
+    for procedure in procedures.iter() {
+        let count = reference_count_for_declaration(uri, procedure.range.start, &ref_counts);
+        if count != 0 || !procedure.ambiguous {
             lenses.push(CodeLensEntry {
-                range: sym.selection_range.into(),
+                range: procedure.range,
                 title: reference_label(count),
                 kind: CodeLensKind::Reference(count),
                 test_target: None,
             });
         }
-        if let Some((ctx, status)) = test_lens_ctx
-            .as_ref()
-            .and_then(|ctx| ctx.status_for(&name_raw).map(|status| (ctx, status)))
-        {
+        if let Some(codeunit_id) = procedure.test_codeunit_id {
+            // Document symbols already contain the decoded AL identifier.
+            let status = test_status(&test_results, codeunit_id, &procedure.name);
             lenses.push(CodeLensEntry {
-                range: sym.selection_range.into(),
+                range: procedure.range,
                 title: test_lens_title(&status),
                 kind: CodeLensKind::Test(status),
                 test_target: Some(TestTarget {
-                    codeunit_id: ctx.codeunit_id,
-                    method_name: name_raw.to_string(),
+                    codeunit_id,
+                    method_name: procedure.name.clone(),
                 }),
             });
         }
     }
 
-    lenses.extend(event_lenses(workspace, &text, &tree, &symbols));
+    lenses.extend(event_lenses(workspace, &procedures)?);
     lenses.extend(profiler_lenses(workspace, uri, &text, &tree)?);
 
     Ok(lenses)
 }
 
+struct LensProcedure {
+    name: String,
+    range: Range,
+    event: Option<super::events::EventRole>,
+    test_codeunit_id: Option<i32>,
+    ambiguous: bool,
+}
+
+/// Repeated requests for one buffer share the declarations, not live
+/// subscriber counts, test results or profiler readings. The editor can
+/// reuse a version number when reopening a file, so use the text identity.
+fn procedure_layout(
+    workspace: &Workspace,
+    text: &Arc<String>,
+    tree: &tree_sitter::Tree,
+    generation: u64,
+) -> Arc<Vec<LensProcedure>> {
+    super::native_facts::memo(
+        workspace,
+        "code lens declarations",
+        (generation, super::pass_rows::Same(Arc::clone(text))),
+        true,
+        || {
+            let symbols = al_syntax::extract_document_symbols(tree, text);
+            let procedures = symbols
+                .iter()
+                .flat_map(|sym| sym.children.iter().flatten().chain(std::iter::once(sym)))
+                .filter(|sym| super::is_procedure_symbol(sym.kind.into()));
+            let mut seen = HashSet::new();
+            let repeated: HashSet<_> = procedures
+                .clone()
+                .map(|sym| sym.name.identifier_key())
+                .filter(|name| !seen.insert(name.clone()))
+                .collect();
+            let mut source = super::definition::DefinitionSource::batch(tree, text);
+            let mut calls = HashMap::new();
+            let codeunits: HashMap<_, _> = al_syntax::find_object_declarations(tree, text)
+                .into_iter()
+                .filter(|obj| al_syntax::language_data::is_test_container_kind(&obj.kind))
+                .filter_map(|obj| {
+                    let kind = obj.kind.parse::<al_symbols::ObjectKind>().ok()?;
+                    Some((
+                        obj.range.start_byte,
+                        kind.normalize_declaration_id(obj.id).ok()?,
+                    ))
+                })
+                .collect();
+            let lines = al_syntax::SourceLines::new(text.as_bytes());
+            procedures
+                .map(|sym| {
+                    let range: Range = sym.selection_range.into();
+                    let node = lines.node_at_position(tree, sym.selection_range.start);
+                    LensProcedure {
+                        name: sym.name.clone(),
+                        range,
+                        test_codeunit_id: node.and_then(|n| test_codeunit_id(n, text, &codeunits)),
+                        event: node.and_then(|n| super::events::event_role_at_node(text, n)),
+                        ambiguous: repeated.contains(&sym.name.identifier_key())
+                            && node.is_none_or(|n| {
+                                overlaps(&mut source, &repeated, &mut calls, n, &sym.name)
+                            }),
+                    }
+                })
+                .collect()
+        },
+    )
+}
+
+type CallArities = HashMap<String, HashSet<Option<usize>>>;
+
 /// The binder cannot count a call that could refer to either overload.
 /// A zero on either declaration would be indistinguishable from unused code.
-fn overlaps(tree: &tree_sitter::Tree, text: &str, sym: &al_syntax::SyntaxDocumentSymbol) -> bool {
+fn overlaps<'tree>(
+    source: &mut super::definition::DefinitionSource<'tree>,
+    repeated: &HashSet<String>,
+    calls: &mut HashMap<usize, CallArities>,
+    node: tree_sitter::Node<'tree>,
+    target: &str,
+) -> bool {
+    let text = source.text;
     use crate::resolution::calls::{is_local, parameter_counts};
-    let Some(node) = al_syntax::find_node_at_position(tree, text, sym.selection_range.start) else {
-        return true;
-    };
     let name = al_syntax::binding::outermost_name(node);
     let Some(arity) = name.parent().and_then(parameter_counts) else {
         return true;
     };
     let local = name.parent().is_some_and(is_local);
-    super::definition::procedure_names_in_scope(tree, text.as_bytes(), &sym.name, node)
-        .into_iter()
+    let Some(candidates) = source.batch_procedures(target, node) else {
+        return true;
+    };
+    candidates
+        .iter()
+        .copied()
         .filter(|n| *n != name)
         .any(|other| {
             let Some(declaration) = other.parent() else {
@@ -192,34 +254,90 @@ fn overlaps(tree: &tree_sitter::Tree, text: &str, sym: &al_syntax::SyntaxDocumen
             }
             // Calls from other objects cannot reach a local overload and
             // bind to the visible one. Only calls inside the object stay open.
-            !(local || is_local(declaration)) || own_calls_fit(text, name, &shared)
+            if !(local || is_local(declaration)) {
+                return true;
+            }
+            let Some(object) = al_syntax::find_ancestor(name, |n| n.kind() == "object_declaration")
+            else {
+                return true;
+            };
+            let object_calls = calls
+                .entry(object.id())
+                .or_insert_with(|| local_calls(object, text, repeated));
+            object_calls
+                .get(&target.identifier_key())
+                .is_some_and(|arities| {
+                    arities
+                        .iter()
+                        .any(|count| count.is_none_or(|count| shared.contains(&count)))
+                })
         })
 }
 
-/// Whether the object declaring `name` calls that name with an argument
-/// count in `counts`, or with a count the parse cannot give.
-fn own_calls_fit(text: &str, name: tree_sitter::Node<'_>, counts: &RangeInclusive<usize>) -> bool {
-    use crate::resolution::calls::argument_count;
-    let Some(object) = al_syntax::find_ancestor(name, |n| n.kind() == "object_declaration") else {
-        return true;
-    };
-    let Ok(target) = name.utf8_text(text.as_bytes()) else {
-        return true;
-    };
-    al_syntax::find_variable_references_under(object, text, target)
-        .into_iter()
-        .filter_map(|range| object.descendant_for_byte_range(range.start_byte, range.end_byte))
-        .map(al_syntax::binding::outermost_name)
-        .filter(|node| {
-            !node.parent().is_some_and(|parent| {
-                parent.child_by_field_name("name") == Some(*node)
-                    && matches!(
-                        parent.kind(),
-                        "procedure_declaration" | "event_procedure_declaration"
-                    )
-            })
-        })
-        .any(|node| argument_count(node).is_none_or(|count| counts.contains(&count)))
+/// A reference search per pair of overloads walks the same object over
+/// and over. Record the distinct arities of its repeated names in one walk.
+/// As in find_variable_references_under, ignore quotes on both sides.
+fn local_calls(
+    object: tree_sitter::Node<'_>,
+    text: &str,
+    repeated: &HashSet<String>,
+) -> CallArities {
+    let names: Vec<_> = repeated.iter().map(String::as_str).collect();
+    let matcher = super::identifier_matcher(&names);
+    let mut calls = CallArities::new();
+    walk_candidates(object, text, matcher.as_ref(), |node| {
+        if !al_syntax::binding::is_identifier_occurrence(node) {
+            return;
+        }
+        let Ok(value) = node.utf8_text(text.as_bytes()) else {
+            return;
+        };
+        let key = value.unquote_identifier().identifier_key();
+        if !repeated.contains(&key) {
+            return;
+        }
+        let node = al_syntax::binding::outermost_name(node);
+        if node.parent().is_some_and(|parent| {
+            parent.child_by_field_name("name") == Some(node)
+                && matches!(
+                    parent.kind(),
+                    "procedure_declaration" | "event_procedure_declaration"
+                )
+        }) {
+            return;
+        }
+        calls
+            .entry(key)
+            .or_default()
+            .insert(crate::resolution::calls::argument_count(node));
+    });
+    calls
+}
+
+/// Skip only subtrees with no overlap with a literal hit. An overlapping
+/// name omitted by find_iter still intersects a reported hit, including
+/// when one quoted name is a prefix of another. The syntax check remains
+/// responsible for deciding what each candidate actually refers to.
+fn walk_candidates<'tree>(
+    root: tree_sitter::Node<'tree>,
+    text: &str,
+    matcher: Option<&aho_corasick::AhoCorasick>,
+    mut visit: impl FnMut(tree_sitter::Node<'tree>),
+) {
+    let mut hits = matcher.map(|matcher| {
+        let input = aho_corasick::Input::new(text).span(root.byte_range());
+        matcher.find_iter(input).peekable()
+    });
+    al_syntax::traversal::walk_with_ancestors(root, |node, _| {
+        if let Some(hits) = &mut hits {
+            while hits.next_if(|hit| hit.end() <= node.start_byte()).is_some() {}
+            if hits.peek().is_none_or(|hit| hit.start() >= node.end_byte()) {
+                return false;
+            }
+        }
+        visit(node);
+        true
+    });
 }
 
 /// A lens on each event publisher with its subscriber count, and on each
@@ -227,24 +345,27 @@ fn own_calls_fit(text: &str, name: tree_sitter::Node<'_>, counts: &RangeInclusiv
 /// other side of the event.
 fn event_lenses(
     workspace: &Workspace,
-    text: &str,
-    tree: &tree_sitter::Tree,
-    symbols: &[al_syntax::SyntaxDocumentSymbol],
-) -> Vec<CodeLensEntry> {
-    let procedures = symbols
-        .iter()
-        .flat_map(|symbol| std::iter::once(symbol).chain(symbol.children.iter().flatten()))
-        .filter(|symbol| super::is_procedure_symbol(symbol.kind.into()));
+    procedures: &[LensProcedure],
+) -> Result<Vec<CodeLensEntry>, String> {
     let mut lenses = Vec::new();
-    let mut subscribers = None;
+    let subscribers = if procedures
+        .iter()
+        .any(|p| matches!(p.event, Some(super::events::EventRole::Publisher { .. })))
+    {
+        super::events::workspace_subscribers(workspace)?
+    } else {
+        HashMap::new()
+    };
     for procedure in procedures {
-        let range: Range = procedure.selection_range.into();
-        match super::events::event_role(text, tree, range.start) {
-            Some(super::events::EventRole::Publisher { object, event }) => {
-                let subscribers = subscribers
-                    .get_or_insert_with(|| super::events::workspace_subscribers(workspace));
+        let range = procedure.range;
+        match &procedure.event {
+            Some(super::events::EventRole::Publisher {
+                object_type,
+                object,
+                event,
+            }) => {
                 let count = subscribers
-                    .get(&(object.identifier_key(), event.identifier_key()))
+                    .get(&super::events::event_key(object_type, object, event))
                     .map_or(0, Vec::len);
                 let title = if count == 1 {
                     "1 subscriber".to_string()
@@ -263,6 +384,8 @@ fn event_lenses(
                 object,
                 event,
             }) => {
+                let object = super::events::publisher_name(workspace, object_type, object)
+                    .unwrap_or_else(|| std::borrow::Cow::Owned(object.to_string()));
                 let label = format!("Handles {object_type} \"{object}\".{event}");
                 lenses.push(CodeLensEntry {
                     range,
@@ -274,7 +397,7 @@ fn event_lenses(
             None => {}
         }
     }
-    lenses
+    Ok(lenses)
 }
 
 fn profiler_lenses(
@@ -295,96 +418,67 @@ fn profiler_lenses(
     })
 }
 
-struct TestLensContext {
-    codeunit_id: i32,
-    test_proc_names_lower: std::collections::HashSet<String>,
-    store_snapshot: Option<Vec<al_types::TestRunRecord>>,
-}
-
-impl TestLensContext {
-    fn status_for(&self, proc_name: &str) -> Option<TestLensStatus> {
-        let lower = proc_name.identifier_key();
-        if !self.test_proc_names_lower.contains(&lower) {
-            return None;
-        }
-        let status = match &self.store_snapshot {
-            None => TestLensStatus::NotRun,
-            Some(records) => {
-                let matching = records.iter().filter(|r| {
-                    r.codeunit_id == self.codeunit_id && r.method_name.identifier_key() == lower
-                });
-                match matching.max_by_key(|r| r.timestamp) {
-                    None => TestLensStatus::NotRun,
-                    Some(r) => match r.status {
-                        al_types::TestStatus::Pass => TestLensStatus::Pass {
-                            duration_ms: r.duration_ms,
-                        },
-                        al_types::TestStatus::Fail => TestLensStatus::Fail {
-                            error: r.error.clone(),
-                        },
-                        al_types::TestStatus::Skip => TestLensStatus::Skip,
-                    },
-                }
-            }
-        };
-        Some(status)
-    }
-}
-
-fn build_test_lens_context(
-    workspace: &Workspace,
-    uri: &Url,
+// Test discovery returns method names and keyword lines. Neither uniquely
+// identifies a declaration when an overload or a second object shares a name.
+fn test_codeunit_id(
+    node: tree_sitter::Node<'_>,
     text: &str,
-    tree: &tree_sitter::Tree,
-) -> Result<Option<TestLensContext>, String> {
-    let source = text.as_bytes();
-    let root = tree.root_node();
-
-    if !crate::queries::tests::has_test_subtype(root, source)
-        && crate::queries::tests::collect_test_procedures(root, source).is_empty()
+    codeunits: &HashMap<usize, i32>,
+) -> Option<i32> {
+    use super::tests::procedure_attributes;
+    let procedure = al_syntax::find_ancestor(node, |n| n.kind() == "procedure_declaration")?;
+    if !procedure_attributes(procedure)
+        .iter()
+        .filter_map(|attr| attr.child_by_field_name("name"))
+        .filter_map(|name| name.utf8_text(text.as_bytes()).ok())
+        .any(|name| name.is_identifier("Test"))
     {
-        return Ok(None);
+        return None;
     }
+    let object = al_syntax::find_ancestor(procedure, |n| n.kind() == "object_declaration")?;
+    codeunits.get(&object.start_byte()).copied()
+}
 
-    let Some(obj_info) = al_syntax::find_object_declaration(tree, text) else {
-        return Ok(None);
-    };
-    if !al_syntax::language_data::is_test_container_kind(&obj_info.kind) {
-        return Ok(None);
+fn test_status(
+    records: &[al_types::TestRunRecord],
+    codeunit_id: i32,
+    proc_name: &str,
+) -> TestLensStatus {
+    let lower = proc_name.identifier_key();
+    let matching = records
+        .iter()
+        .filter(|r| r.codeunit_id == codeunit_id && r.method_name.identifier_key() == lower);
+    match matching.max_by_key(|r| r.timestamp) {
+        None => TestLensStatus::NotRun,
+        Some(r) => match r.status {
+            al_types::TestStatus::Pass => TestLensStatus::Pass {
+                duration_ms: r.duration_ms,
+            },
+            al_types::TestStatus::Fail => TestLensStatus::Fail {
+                error: r.error.clone(),
+            },
+            al_types::TestStatus::Skip => TestLensStatus::Skip,
+        },
     }
-    let Some(kind) = obj_info.kind.parse::<al_symbols::ObjectKind>().ok() else {
-        return Ok(None);
-    };
-    let Some(codeunit_id) = kind.normalize_declaration_id(obj_info.id).ok() else {
-        return Ok(None);
-    };
+}
 
-    let test_procs = crate::queries::tests::collect_test_procedures(root, source);
-    let test_proc_names_lower: std::collections::HashSet<String> =
-        test_procs.iter().map(|p| p.name.identifier_key()).collect();
-
-    if test_proc_names_lower.is_empty() {
-        return Ok(None);
+fn test_lens_results(
+    workspace: &Workspace,
+    procedures: &[LensProcedure],
+) -> Result<Vec<al_types::TestRunRecord>, String> {
+    if !procedures.iter().any(|p| p.test_codeunit_id.is_some()) {
+        return Ok(Vec::new());
     }
-
-    let store_snapshot = {
-        let guard = workspace
-            .test_results
-            .read()
-            .map_err(|_| "test-result store lock is poisoned".to_string())?;
-        guard
-            .as_ref()
-            .map(|store| store.all_records())
-            .transpose()
-            .map_err(|error| format!("failed to read test-result history: {error}"))?
-    };
-
-    let _ = uri; // URI currently unused — codeunit_id identifies the codeunit.
-    Ok(Some(TestLensContext {
-        codeunit_id,
-        test_proc_names_lower,
-        store_snapshot,
-    }))
+    let guard = workspace
+        .test_results
+        .read()
+        .map_err(|_| "test-result store lock is poisoned".to_string())?;
+    guard
+        .as_ref()
+        .map(|store| store.all_records())
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|error| format!("failed to read test-result history: {error}"))
 }
 
 /// Maximum number of bytes of a test failure message to embed in a code lens
@@ -696,6 +790,38 @@ codeunit 50100 MyCodeunit
     /// names the event it handles. Each opens the other side of the event,
     /// which a global editor task used to do for whatever the cursor was on.
     #[test]
+    fn subscriber_lens_and_its_command_agree_across_a_unicode_prefix() {
+        let uri = Url::parse("file:///project/Orchard.Codeunit.al").unwrap();
+        // An inline comment can put the UTF-16 column before the attribute
+        // when interpreted as a byte offset. Exercise the actual click range.
+        let prefix = format!(
+            "    /*{}*/ [IntegrationEvent(false, false)] procedure ",
+            "🍏果".repeat(16)
+        );
+        let text = format!(
+            "codeunit 50111 Orchard\r\n{{\r\n{prefix}OnPicked()\r\n    begin\r\n    end;\r\n}}"
+        );
+        let ws = workspace_with_doc(&uri, &text);
+        let lenses = code_lens(&ws, &uri).unwrap();
+        let publisher = lenses
+            .iter()
+            .find(|lens| lens.kind == CodeLensKind::Subscribers(0))
+            .expect("an event publisher should have a subscriber lens");
+        let start = publisher.range.start;
+        assert_eq!(start.line, 2);
+        assert_eq!(start.character as usize, prefix.encode_utf16().count());
+        let (_, tree) = al_source::parsing::get_or_parse(&ws.documents, &uri).unwrap();
+        assert_eq!(
+            crate::queries::events::event_role(&text, &tree, start),
+            Some(crate::queries::events::EventRole::Publisher {
+                object_type: "codeunit".to_owned(),
+                object: "Orchard".to_owned(),
+                event: "OnPicked".to_owned(),
+            })
+        );
+    }
+
+    #[test]
     fn event_lenses_link_a_publisher_and_its_subscribers() {
         let publisher_uri = Url::parse("file:///project/Publishers.al").unwrap();
         let publishers = r#"codeunit 50101 "Second CU"
@@ -874,6 +1000,31 @@ codeunit 50101 "Second CU"
         assert_eq!(value.kind, CodeLensKind::Reference(0), "{}", value.title);
     }
 
+    #[test]
+    fn layout_reuses_only_the_same_buffer_and_revision() {
+        let uri = Url::parse("file:///project/Reloaded.al").unwrap();
+        let ws = workspace_with_doc(&uri, PROF_SRC);
+        let layout = || {
+            let (text, tree) = al_source::parsing::get_or_parse(&ws.documents, &uri).unwrap();
+            procedure_layout(&ws, &text, &tree, ws.generation_revision())
+        };
+        let first = layout();
+        assert_eq!(first[0].name, "SlowProc");
+        assert!(Arc::ptr_eq(&first, &layout()));
+
+        // Opening a different buffer at the same URI can reuse its version.
+        // Check the window before the new workspace generation is published.
+        assert!(ws.documents.close(&uri));
+        ws.documents
+            .open(uri.clone(), PROF_SRC.replace("SlowProc", "NewProc"))
+            .unwrap();
+        let reopened = layout();
+        assert_eq!(reopened[0].name, "NewProc");
+        assert!(!Arc::ptr_eq(&first, &reopened));
+        ws.mark_generation_changed();
+        assert!(!Arc::ptr_eq(&reopened, &layout()));
+    }
+
     /// Building the counts walks every workspace file, so a fresh build per
     /// request made the lens cost proportional to the project.
     #[test]
@@ -985,6 +1136,12 @@ codeunit 50101 "Second CU"
             lenses.iter().map(|l| &l.title).collect::<Vec<_>>()
         );
         assert_eq!(prof_lenses[0].title, "⏱ 42ms · 3 samples");
+
+        // Closing the profile doesn't change the AL buffer.
+        *ws.profiler_session.write().unwrap() = None;
+        let refreshed = code_lens(&ws, &uri).unwrap();
+        assert_eq!(refreshed.len(), lenses.len() - 1);
+        assert!(refreshed.iter().all(|lens| !lens.title.contains('⏱')));
     }
 
     #[test]
@@ -1105,6 +1262,84 @@ codeunit 50101 "Second CU"
     }
 
     #[test]
+    fn test_lenses_follow_the_annotated_declaration_and_its_own_history() {
+        let uri = Url::parse("file:///namesakes.al").unwrap();
+        let source = r#"codeunit 50100 Helpers {
+    procedure Verify() begin end;
+}
+codeunit 50101 Checks {
+    Subtype = Test;
+    [Test] procedure Verify() begin end;
+    procedure Verify(Value: Integer) begin end;
+}
+codeunit 50102 MoreChecks {
+    Subtype = Test;
+    [Test] procedure Verify() begin end;
+}"#;
+        let record = TestRunRecord {
+            codeunit_id: 50102,
+            codeunit_name: "MoreChecks".into(),
+            method_name: "Verify".into(),
+            status: TestStatus::Skip,
+            duration_ms: None,
+            error: None,
+            timestamp: 1000,
+        };
+        let ws = workspace_with_test_results(&uri, source, vec![record]);
+        let lenses = code_lens(&ws, &uri).unwrap();
+        let tests = test_lenses(&lenses);
+        assert_eq!(tests.len(), 2);
+        for (lens, line, codeunit_id, status) in [
+            (tests[0], 5, 50101, TestLensStatus::NotRun),
+            (tests[1], 10, 50102, TestLensStatus::Skip),
+        ] {
+            assert_eq!(lens.range.start.line, line);
+            assert_eq!(lens.kind, CodeLensKind::Test(status));
+            assert_eq!(
+                lens.test_target,
+                Some(TestTarget {
+                    codeunit_id,
+                    method_name: "Verify".into(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn test_lens_ignores_attribute_arguments_and_preserves_literal_quotes() {
+        let uri = Url::parse("file:///quoted.al").unwrap();
+        let source = r#"codeunit 50101 Checks {
+    Subtype = Test;
+    [Obsolete('Use New; Test; legacy', '1.0')]
+    procedure Legacy() begin end;
+    [tEsT]
+    procedure "Verify ""OK"""() begin end;
+}"#;
+        let record = TestRunRecord {
+            codeunit_id: 50101,
+            codeunit_name: "Checks".into(),
+            method_name: "Verify \"OK\"".into(),
+            status: TestStatus::Skip,
+            duration_ms: None,
+            error: None,
+            timestamp: 1000,
+        };
+        let ws = workspace_with_test_results(&uri, source, vec![record]);
+        let lenses = code_lens(&ws, &uri).unwrap();
+        let tests = test_lenses(&lenses);
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].range.start.line, 5);
+        assert_eq!(tests[0].kind, CodeLensKind::Test(TestLensStatus::Skip));
+        assert_eq!(
+            tests[0].test_target,
+            Some(TestTarget {
+                codeunit_id: 50101,
+                method_name: "Verify \"OK\"".into(),
+            })
+        );
+    }
+
+    #[test]
     fn test_lens_not_run_when_no_history() {
         let uri = Url::parse("file:///my_tests.al").unwrap();
         let ws = workspace_with_doc(&uri, TEST_CODEUNIT_SRC);
@@ -1146,6 +1381,13 @@ codeunit 50101 "Second CU"
                 duration_ms: Some(123)
             })
         );
+        *ws.test_results.write().unwrap() = None;
+        let refreshed = code_lens(&ws, &uri).unwrap();
+        let tests = test_lenses(&refreshed);
+        assert_eq!(tests.len(), 2);
+        assert!(tests
+            .iter()
+            .all(|lens| lens.kind == CodeLensKind::Test(TestLensStatus::NotRun)));
     }
 
     #[test]

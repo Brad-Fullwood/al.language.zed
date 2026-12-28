@@ -461,15 +461,22 @@ impl Editors {
         .unwrap();
         program(
             &checkout.join("scripts/check-zed-wasm-component.sh"),
-            "exit 0",
+            r#"echo "validated $1"; test -s "$1""#,
         );
         program(&checkout.join("target/debug/al-lsp"), "exit 0");
+        program(&checkout.join("target/debug/gen-zed-index"), "echo '{}'");
+        fs::create_dir_all(checkout.join("grammars")).unwrap();
+        fs::write(checkout.join("grammars/al.wasm"), "host grammar").unwrap();
+        fs::write(checkout.join("extension.wasm"), "host extension").unwrap();
         program(
             &machine.path("bin/cargo"),
             "mkdir -p target/wasm32-wasip2/release; echo x > target/wasm32-wasip2/release/zed_al.wasm",
         );
         program(&machine.path("bin/rustup"), "exit 0");
-        program(&machine.path("bin/tree-sitter"), "exit 0");
+        program(
+            &machine.path("bin/tree-sitter"),
+            r#"echo wasm > "${@: -1}""#,
+        );
         Self { machine }
     }
 
@@ -479,7 +486,17 @@ impl Editors {
             &self.machine.path("bin/podman"),
             &format!(
                 r#"[[ $1 == run ]] || exit 0
-for a in "$@"; do [[ $a == *:/out:rw ]] && O=${{a%:/out:rw}}; done
+for a in "$@"; do
+  case "$a" in
+    *:/out:rw) O=${{a%:/out:rw}} ;;
+    *:/opt/al-bin:ro) bin=${{a%:/opt/al-bin:ro}} ;;
+    *:/opt/extension.wasm:ro) component=${{a%:/opt/extension.wasm:ro}} ;;
+    *:/opt/al.wasm:ro) grammar=${{a%:/opt/al.wasm:ro}} ;;
+  esac
+done
+if [[ -n ${{bin:-}} ]]; then
+  sha256sum "$bin/al-lsp" "$component" "$grammar" > "$O/zed.sha256"
+fi
 for f in zed vscode compare; do echo "new $f" > "$O/$f.png"; done
 for f in zed vscode; do
   echo '{SHOWN_TEXT}' > "$O/$f.txt"
@@ -530,6 +547,168 @@ fn assert_fails(output: &Output, picture: &str, behaviour: &str, reason: &str) {
     ] {
         assert!(said.contains(&expected), "no `{expected}` in:\n{said}");
     }
+}
+
+#[test]
+fn stopping_the_editor_reaps_its_compositor_and_preserves_the_exit_status() {
+    let machine = Machine::new();
+    let runtime = machine.path("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let output = machine
+        .bash()
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+cage() {
+    [[ $1 == -- ]] || exit 2
+    shift
+    "$@" || exit 3
+    exit "$result"
+}
+for result in 0 7; do
+    # Stop immediately, even before the launcher can read the pipe.
+    start_cage sleep 10
+    status=0
+    stop_cage || status=$?
+    [[ $status == "$result" ]]
+    ! kill -0 "$CAGE_PID" 2>/dev/null
+done
+"#,
+        )
+        .arg("bash")
+        .arg(scripts().join("container/frame.sh"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(children(&runtime).is_empty());
+}
+
+#[test]
+fn trust_waits_for_the_dialog_and_does_not_type_into_the_editor() {
+    let machine = Machine::new();
+    let output = machine
+        .bash()
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+grim() { echo frame; }
+tesseract() {
+    cat >/dev/null
+    case $frame in
+        0) return 1 ;;                         # compositor starting
+        1) echo 'Restricted Mode' ;;            # partial paint
+        2|5) echo 'Restricted Mode  Trust and Continue Enter' ;;
+        *) echo 'codeunit 50100 "Hello"' ;;     # editor ready, server starting
+    esac
+}
+pgrep() { (( frame >= 12 )); }
+wtype() { echo "$frame: $*" ; }
+sleep() { (( frame += $1 )); }
+frame=0
+wait_for_zed_lsp
+wait_for_zed_lsp  # already trusted
+"#,
+        )
+        .arg("bash")
+        .arg(scripts().join("container/frame.sh"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(text(&output), "2: -s 200 -k Return\n5: -s 200 -k Return\n");
+}
+
+#[test]
+fn a_failed_or_missing_editor_interaction_cannot_pass_on_a_good_frame() {
+    let editors = Editors::new();
+    let args = ["--keys", "false"];
+    assert_fails(
+        &editors.drive(&args, r#"echo 7 > "$O/zed.keys-status"; rc=7"#),
+        "PASS",
+        "FAIL",
+        "interaction exited with code 7",
+    );
+    assert_fails(
+        &editors.drive(&args, ""),
+        "PASS",
+        "FAIL",
+        "did not report the interaction result",
+    );
+    let output = editors.drive(&["--keys", "true"], r#"echo 0 > "$O/zed.keys-status""#);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_fails(
+        &editors.drive(&args, r#"echo 0 > "$O/zed.keys-status"; rc=8"#),
+        "FAIL",
+        "PASS",
+        "container ended with exit code 8",
+    );
+}
+
+#[test]
+fn a_good_frame_cannot_hide_a_stale_or_missing_build() {
+    let editors = Editors::new();
+    for change in [
+        r#"rm "$O/zed.sha256""#,
+        r#"sed -i '1s/^/wrong/' "$O/zed.sha256""#,
+        r#"sed -i '2s/^/wrong/' "$O/zed.sha256""#,
+        r#"sed -i '3d' "$O/zed.sha256""#,
+    ] {
+        assert_fails(
+            &editors.drive(&["--prebuilt"], change),
+            "PASS",
+            "FAIL",
+            "did not report the selected al-lsp, extension and grammar hashes",
+        );
+    }
+}
+
+#[test]
+fn the_component_under_test_is_validated_and_mounted_without_touching_the_host_install() {
+    let editors = Editors::new();
+    let checkout = editors.machine.path("checkout");
+    let wasm = editors.machine.path("separate component.wasm");
+    fs::write(&wasm, "isolated extension").unwrap();
+    let args = ["--prebuilt", "--extension-wasm", wasm.to_str().unwrap()];
+    let print_args = r#"printf 'PODMAN_ARG %s\n' "$@""#;
+    for (flags, component, grammar) in [
+        (
+            args.as_slice(),
+            wasm.clone(),
+            checkout.join("grammars/al.wasm"),
+        ),
+        (
+            &[][..],
+            checkout.join("target/wasm32-wasip2/release/zed_al.wasm"),
+            checkout.join("target/editor-e2e/al.wasm"),
+        ),
+    ] {
+        let output = editors.drive(flags, print_args);
+        let said = text(&output);
+        assert!(output.status.success(), "{said}");
+        for expected in [
+            format!("validated {}", component.display()),
+            format!("PODMAN_ARG {}:/opt/extension.wasm:ro", component.display()),
+            format!("PODMAN_ARG {}:/opt/al.wasm:ro", grammar.display()),
+        ] {
+            assert!(said.contains(&expected), "missing {expected} in {said}");
+        }
+        assert_eq!(
+            fs::read(checkout.join("extension.wasm")).unwrap(),
+            b"host extension"
+        );
+        assert_eq!(
+            fs::read(checkout.join("grammars/al.wasm")).unwrap(),
+            b"host grammar"
+        );
+    }
+    fs::write(&wasm, "").unwrap();
+    let output = editors.drive(&args, print_args);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(!text(&output).contains("PODMAN_ARG"));
 }
 
 #[test]

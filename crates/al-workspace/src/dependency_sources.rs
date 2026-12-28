@@ -122,10 +122,11 @@ fn summarize_embedded(
         );
         return None;
     }
-    Some(SourceFileSummary::from_tree(
+    Some(SourceFileSummary::from_tree_with_symbols(
         archive_path,
         &parsed.tree,
         source,
+        symbols,
     ))
 }
 
@@ -232,7 +233,7 @@ mod tests {
     use super::*;
     use std::io::{Cursor, Write};
 
-    /// `NewApi` exists only while `CLEAN24` is defined.
+    /// `CLEAN24` controls declaration visibility and record lookup in the page.
     const GATED: &str = r#"codeunit 50100 "Gated"
 {
 #if CLEAN24
@@ -243,6 +244,15 @@ mod tests {
     procedure Always()
     begin
     end;
+}
+#pragma implicitwith disable
+#if CLEAN24
+#pragma implicitwith enable
+#endif
+page 50101 Card
+{
+    SourceTable = Parcel;
+    procedure RunIt() begin SaveValue(); end;
 }
 "#;
 
@@ -296,6 +306,10 @@ mod tests {
     #[test]
     fn summary_uses_the_manifest_symbols() {
         let dir = tempfile::tempdir().unwrap();
+        let implicit_calls = |summary: &PackageSourceSummary| {
+            let calls = &summary.files[0].objects[1].calls.get("runit").unwrap()[0];
+            calls.implicit_calls.to_vec()
+        };
 
         // Case 1: the manifest defines CLEAN24, so the gated procedure is summarized.
         let defined = dir.path().join("Defined.app");
@@ -307,6 +321,7 @@ mod tests {
         let summary = PackageSourceSummary::build(&defined, || {}).unwrap();
         assert_eq!(summary.skipped_files, 0);
         assert_eq!(procedure_names(&summary), ["NewApi", "Always"]);
+        assert_eq!(implicit_calls(&summary), [0]);
 
         // Case 2: the manifest defines no symbols, so the gated procedure is absent.
         let undefined = dir.path().join("Undefined.app");
@@ -318,5 +333,6 @@ mod tests {
         let summary = PackageSourceSummary::build(&undefined, || {}).unwrap();
         assert_eq!(summary.skipped_files, 0);
         assert_eq!(procedure_names(&summary), ["Always"]);
+        assert!(implicit_calls(&summary).is_empty());
     }
 }

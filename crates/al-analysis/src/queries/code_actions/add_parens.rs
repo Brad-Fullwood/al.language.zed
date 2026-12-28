@@ -1,58 +1,123 @@
 //! Add-parentheses source action.
 
+use crate::queries::definition::{enclosing_record_object, procedure_names_in_scope};
+use crate::resolution::calls::{parameter_counts, select_overload, ProcedureLookup};
+use crate::resolution::{self, AccessTarget, ResolvedMemberKind};
 use al_syntax::IdentifierText;
 use url::Url;
 
 use super::single_edit_ws;
 use super::{CodeActionEntry, CodeActionKind, Range, TextEdit};
-use al_workspace::Workspace;
 
 pub(super) fn source_action_add_parens(
-    _workspace: &Workspace,
+    workspace: &al_workspace::Workspace,
     uri: &Url,
+    cursor: super::ActionCursor<'_>,
     text: &str,
-    range: Range,
+    tree: &tree_sitter::Tree,
 ) -> Option<CodeActionEntry> {
-    let line_idx = range.start.line as usize;
-    let line = text.lines().nth(line_idx)?;
-    let trimmed = line.trim();
+    let line = cursor.line;
+    let prefix = line.trim_end().strip_suffix(';')?.trim_end();
+    let start = tree_sitter::Point::new(cursor.point.row, prefix.len() - prefix.trim_start().len());
+    let end = tree_sitter::Point::new(cursor.point.row, prefix.len());
 
-    // Must end with semicolon and look like a bare identifier call: word chars only, then ';'
-    // e.g. "Commit;" or "MyHelper;" — not "Commit();" or "x := Commit;"
-    let is_bare_call = {
-        let s = trimmed;
-        if let Some(body) = s.strip_suffix(';') {
-            let body = body.trim_end();
-            !body.is_empty()
-                && !body.contains('(')
-                && !body.contains(":=")
-                && body
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '"')
-                && is_callable_identifier_path(body)
-        } else {
-            false
-        }
-    };
-
-    if !is_bare_call {
+    // A line alone cannot distinguish a call from a continued assignment,
+    // a block comment or inactive code. Require just this expression to be
+    // a complete statement, even if the surrounding procedure is unfinished.
+    let first = tree.root_node().descendant_for_point_range(start, start)?;
+    let postfix = al_syntax::find_ancestor(first, |n| n.kind() == "postfix_expression")?;
+    let statement = al_syntax::find_ancestor(postfix, |n| n.kind() == "expression_statement")?;
+    if statement.start_position() != start
+        || statement.end_position() != end
+        || statement.has_error()
+        || postfix.byte_range() != statement.byte_range()
+        || !is_callable_identifier_path(postfix, text)
+    {
         return None;
     }
 
-    // rfind returns a byte index; convert to UTF-16 code unit offset for LSP.
-    let semicolon_byte = line.rfind(';')?;
-    let semicolon_col = line[..semicolon_byte].encode_utf16().count() as u32;
+    let range = al_syntax::ts_range_to_syntax(&postfix.range(), text.as_bytes());
+    let source = text.as_bytes();
+    let bare = postfix.named_child_count() == 1;
+    let last = postfix.named_child(postfix.named_child_count().checked_sub(1)?)?;
+    let callee = if bare {
+        first
+    } else {
+        last.child_by_field_name("member")?.named_child(0)?
+    };
+    let name = al_syntax::node_text_clean(callee, source)?;
+    let resolver = al_syntax::TypeResolver::new(tree, text);
+    if bare && resolver.resolve_type(&name, range.start).is_some() {
+        return None;
+    }
 
+    // The open table need not have been indexed yet. Its own procedures
+    // take precedence over fields, including through Rec and xRec.
+    let table = enclosing_record_object(callee);
+    let own = bare
+        || (postfix.named_child_count() == 2
+            && match first.utf8_text(source).ok()?.identifier_key().as_str() {
+                "this" => true,
+                "rec" | "xrec" => table.is_some(),
+                _ => false,
+            });
+    let local = if own {
+        select_overload(
+            procedure_names_in_scope(tree, source, &name, callee).into_iter(),
+            ProcedureLookup::Call(Some(0)),
+            false,
+            |name| name.parent(),
+        )
+        .ok()?
+    } else {
+        None
+    };
+    if let Some(procedure) = local {
+        // Navigation accepts a sole declaration regardless of arity. An
+        // edit inserting () must also fit that declaration's parameters.
+        if !parameter_counts(procedure.parent()?)?.contains(&0) {
+            return None;
+        }
+    } else {
+        if own
+            && table
+                .is_some_and(|object| resolution::find_field_under(text, object, &name).is_some())
+        {
+            return None;
+        }
+        let at = al_syntax::ts_range_to_syntax(&callee.range(), source)
+            .start
+            .into();
+        let member =
+            match resolution::access_target(workspace, uri, text, tree, &resolver, callee, at)
+                .ok()?
+            {
+                Some(AccessTarget::Member {
+                    receiver,
+                    name,
+                    via,
+                }) => via
+                    .resolve(workspace, uri, &receiver, &name, Some(0), at)
+                    .ok()?,
+                Some(AccessTarget::SectionName) => return None,
+                None => None,
+            };
+        // Keep incomplete calls such as MyHelper and Rec.Modify. A quoted
+        // member without a binding could instead be a field such as "No.".
+        match member.map(|m| m.kind) {
+            Some(
+                ResolvedMemberKind::Procedure { .. } | ResolvedMemberKind::BuiltinMethod { .. },
+            ) => {}
+            None if bare || callee.kind() != "quoted_identifier" => {}
+            _ => return None,
+        }
+    }
+
+    let position = range.end.into();
     let edit = TextEdit {
         range: Range {
-            start: super::Position {
-                line: line_idx as u32,
-                character: semicolon_col,
-            },
-            end: super::Position {
-                line: line_idx as u32,
-                character: semicolon_col,
-            },
+            start: position,
+            end: position,
         },
         new_text: "()".to_string(),
     };
@@ -77,45 +142,47 @@ const BARE_STATEMENT_WORDS: &[&str] = &["skip", "quit", "trap"];
 /// Words that are not a call on their own but are the standard receivers of
 /// one: `CurrPage.Update;` and `Rec.Modify;` are exactly the bare calls
 /// AL0604 asks you to parenthesise.
-const RECEIVER_WORDS: &[&str] = &["rec", "xrec", "currpage", "currreport", "currxmlport"];
+const RECEIVER_WORDS: &[&str] = &[
+    "rec",
+    "xrec",
+    "currpage",
+    "currreport",
+    "currxmlport",
+    "this",
+];
 
-/// Whether `body` (the text between the statement start and its `;`) is an
-/// identifier path that could name a parameterless method.
-///
-/// A word-only line is not enough: a cursor on `end;` or `break;` used to be
-/// offered an action whose edit produced `end();` and corrupted the file.
-///
-/// The segments are not all alike. The last one is the member being called and
-/// lives in its own namespace — `Rec.Modify` and `Rec.Count` are method calls
-/// even though `modify` and `count` are grammar keywords — so only the
-/// receiver chain is keyword-checked. A lone segment has no receiver, so it
-/// must be neither a keyword nor a receiver word.
-fn is_callable_identifier_path(body: &str) -> bool {
-    // A trailing/leading dot or an empty quoted segment is not an identifier
-    // path (the AL field name `"No."` splits this way); refuse rather than
-    // guess.
-    let segments: Vec<String> = body
-        .split('.')
-        .map(|segment| segment.unquote_identifier().identifier_key())
-        .collect();
-    if segments.iter().any(String::is_empty) {
-        return false;
-    }
-    let Some((member, receivers)) = segments.split_last() else {
-        return false;
-    };
-    if segments
-        .iter()
-        .any(|segment| BARE_STATEMENT_WORDS.contains(&segment.as_str()))
-    {
-        return false;
-    }
-    if receivers.is_empty() {
-        return !al_syntax::language_data::is_keyword(member)
-            && !RECEIVER_WORDS.contains(&member.as_str());
-    }
-    receivers.iter().all(|segment| {
-        RECEIVER_WORDS.contains(&segment.as_str()) || !al_syntax::language_data::is_keyword(segment)
+/// Use the grammar's name boundaries so dots and doubled quotes inside a
+/// quoted name stay together. A final member can be a keyword (Rec.Count).
+fn is_callable_identifier_path(postfix: tree_sitter::Node, text: &str) -> bool {
+    let mut cursor = postfix.walk();
+    let count = postfix.named_child_count();
+    let mut parts = postfix.named_children(&mut cursor).enumerate();
+    parts.all(|(index, part)| {
+        let name = match part.kind() {
+            "primary_expression" => part.named_child(0).filter(|n| n.kind() == "name"),
+            "member_suffix" => part.child_by_field_name("member"),
+            _ => None,
+        };
+        let Some(raw) = name.and_then(|n| n.utf8_text(text.as_bytes()).ok()) else {
+            return false;
+        };
+        if raw.starts_with('"') {
+            return !raw.unquote_identifier().is_empty();
+        }
+        let key = raw.identifier_key();
+        let word = key.as_str();
+        if word.is_empty()
+            || BARE_STATEMENT_WORDS.contains(&word)
+            || matches!(word, "true" | "false")
+        {
+            return false;
+        }
+        if index + 1 < count {
+            RECEIVER_WORDS.contains(&word) || !al_syntax::language_data::is_keyword(word)
+        } else {
+            index > 0
+                || (!RECEIVER_WORDS.contains(&word) && !al_syntax::language_data::is_keyword(word))
+        }
     })
 }
 
@@ -128,6 +195,125 @@ mod tests {
 
     fn open_doc(ws: &al_workspace::Workspace, uri: &url::Url, al_code: &str) {
         ws.documents.open(uri.clone(), al_code.to_string()).unwrap();
+    }
+
+    fn paren_edit(code: &str, line: u32) -> Option<TextEdit> {
+        paren_edit_in(Workspace::new(), code, line)
+    }
+
+    fn paren_edit_in(ws: Workspace, code: &str, line: u32) -> Option<TextEdit> {
+        let uri = Url::parse("file:///test/BareCall.al").unwrap();
+        open_doc(&ws, &uri, code);
+        let start = super::super::Position { line, character: 0 };
+        let mut actions = source_actions(&ws, &uri, Range { start, end: start })
+            .into_iter()
+            .filter(|a| a.title == "Add parentheses to method call");
+        let action = actions.next()?;
+        assert!(actions.next().is_none());
+        let edit = action.edit.unwrap();
+        assert_eq!(edit.changes.len(), 1);
+        let (target, edits) = &edit.changes[0];
+        assert_eq!(target, &uri);
+        assert_eq!(edits.len(), 1);
+        Some(edits[0].clone())
+    }
+
+    #[test]
+    fn fields_are_not_calls_but_a_same_named_procedure_wins() {
+        let code = r#"table 50100 Sample
+{
+    fields
+    {
+        field(1; "No."; Code[20]) { }
+        field(2; "Run It"; Integer) { }
+    }
+    procedure Caller()
+    begin
+        "No.";
+        Rec."No.";
+        xRec."No.";
+        Unknown."Other Field";
+        "Run It";
+        Rec."Run It";
+    end;
+    procedure "Run It"()
+    begin
+    end;
+}"#;
+        for line in [9, 10, 11, 12] {
+            assert!(paren_edit(code, line).is_none(), "field on line {line}");
+        }
+        let required = code.replace(
+            r#"procedure "Run It"()"#,
+            r#"procedure "Run It"(Required: Integer)"#,
+        );
+        for line in [13, 14] {
+            assert!(paren_edit(code, line).is_some(), "procedure on line {line}");
+            assert!(
+                paren_edit(&required, line).is_none(),
+                "required argument on line {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_record_uses_its_own_fields() {
+        use crate::resolution::test_support::{field, table_entry, workspace_with};
+        for member in ["Amount", r#""No.""#] {
+            let ws = workspace_with(vec![table_entry(
+                50101,
+                "OtherTable",
+                vec![field(1, "Amount", "Integer"), field(2, "No.", "Code")],
+            )]);
+            let code = format!("codeunit 50100 Sample\n{{\nprocedure Caller()\nvar\n    Other: Record OtherTable;\nbegin\n    Other.{member};\nend;\n}}");
+            assert!(paren_edit_in(ws, &code, 6).is_none(), "{member}");
+        }
+    }
+
+    #[test]
+    fn only_standalone_active_calls_are_edited() {
+        for body in [
+            "/*\n    Commit;\n*/",
+            "#if NEVER_DEFINED\n    Commit;\n#endif",
+            "Amount :=\n    Amount;",
+            "Amount :=\n    Rec.Amount;",
+            "Amount :=\n    123.45;",
+            "\n    Amount;",
+            "\n    123;",
+            "\n    true;",
+            "\n    false;",
+            "\n    this;",
+            "\n    'Commit';",
+            "\n    Commit();",
+        ] {
+            let code = format!(
+                "codeunit 50100 Sample\n{{\nprocedure Caller()\nvar\n    Amount: Integer;\nbegin\n{body}\nend;\n}}"
+            );
+            assert!(paren_edit(&code, 7).is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn insert_at_end_of_call_before_whitespace_in_utf16() {
+        for call in ["Commit", r#""Café 😀.Test""X""#, r#""Quoted.Name".Modify"#] {
+            let code = format!(
+                "codeunit 50100 Sample\r\n{{\r\nprocedure Caller()\r\nbegin\r\n    if true then\r\n        {call}  \t;\r\nend;\r\n}}"
+            );
+            let edit = paren_edit(&code, 5).unwrap_or_else(|| panic!("{call}"));
+            assert_eq!(edit.new_text, "()");
+            assert_eq!(edit.range.start, edit.range.end);
+            assert_eq!(edit.range.start.line, 5);
+            assert_eq!(
+                edit.range.start.character,
+                8 + call.encode_utf16().count() as u32
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_surrounding_object_keeps_the_call_action() {
+        let code = "codeunit 50100 Sample\n{\nprocedure Caller()\nbegin\n    MyHelper;\nend;";
+        assert_eq!(paren_edit(code, 4).unwrap().new_text, "()");
     }
 
     #[test]

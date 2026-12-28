@@ -1,5 +1,6 @@
 //! Namespace and using-directive code actions.
 
+use al_syntax::lint::mask_non_code_keep_quoted_identifiers;
 use al_syntax::IdentifierText;
 use url::Url;
 
@@ -43,226 +44,204 @@ pub(super) fn source_action_add_using(
     text: &str,
     range: Range,
 ) -> Vec<CodeActionEntry> {
+    add_using_actions(workspace, uri, text, range, None)
+}
+
+pub(super) fn add_using_actions(
+    workspace: &Workspace,
+    uri: &Url,
+    text: &str,
+    range: Range,
+    diagnostic_name: Option<&str>,
+) -> Vec<CodeActionEntry> {
     let word = extract_word_at_position(text, range);
-    if word.is_empty() {
+    // Some compiler messages have no source span. Keep the message-based
+    // fallback, but don't act on a stale diagnostic over masked text.
+    if word.is_empty() && (diagnostic_name.is_none() || range != Range::default()) {
         return Vec::new();
     }
-
-    let matches = workspace.symbols.get_by_name(&word);
+    let matches = workspace
+        .symbols
+        .get_by_name(diagnostic_name.unwrap_or(&word));
     if matches.is_empty() {
         return Vec::new();
     }
 
-    let mut candidate_namespaces: Vec<String> = matches
-        .iter()
-        .filter(|e| !e.namespace.is_empty())
-        .map(|e| e.namespace.clone())
-        .collect();
-    candidate_namespaces.sort();
-    candidate_namespaces.dedup();
-
-    if candidate_namespaces.is_empty() {
+    let header = using_header(text);
+    if header.unsafe_location {
         return Vec::new();
     }
+    let mut namespaces: Vec<_> = matches
+        .iter()
+        .map(|e| e.namespace.as_str())
+        .filter(|ns| !ns.is_empty() && !header.in_scope(ns))
+        .collect();
+    namespaces.sort_unstable_by_key(|ns| (ns.identifier_key(), *ns));
+    namespaces.dedup_by(|a, b| a.is_identifier(b));
 
-    let (existing_usings, insert_line) = parse_using_directives(text);
-
-    candidate_namespaces.retain(|ns| !existing_usings.iter().any(|u| u.eq_ignore_ascii_case(ns)));
-
-    candidate_namespaces
+    let preferred = diagnostic_name.is_some() && namespaces.len() == 1;
+    let eol = super::doc_region::line_ending(text);
+    let prefix = if header.inline { eol } else { "" };
+    let at = header.at;
+    namespaces
         .into_iter()
         .map(|ns| {
-            let new_text = format!("using {};\n", ns);
             let edit = TextEdit {
-                range: Range {
-                    start: super::Position {
-                        line: insert_line,
-                        character: 0,
-                    },
-                    end: super::Position {
-                        line: insert_line,
-                        character: 0,
-                    },
-                },
-                new_text,
+                range: Range { start: at, end: at },
+                new_text: format!("{prefix}using {ns};{eol}"),
             };
             CodeActionEntry {
-                title: format!("Add using {}", ns),
+                title: format!("Add using {ns}"),
                 kind: CodeActionKind::QuickFix,
                 edit: Some(single_edit_ws(uri, vec![edit])),
-                is_preferred: false,
+                is_preferred: preferred,
             }
         })
         .collect()
 }
 
-/// Extract the word at the given range position from text.
-/// Handles both plain identifiers and quoted identifiers like "Customer".
-///
-/// LSP positions are UTF-16 code units — we convert to byte offsets before slicing.
+/// The syntax mask preserves bytes, not UTF-16 columns. Translate against
+/// the original line before looking up the identifier in the masked one.
 fn extract_word_at_position(text: &str, range: Range) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let line_idx = range.start.line as usize;
-    if line_idx >= lines.len() {
+    if range.start.line != range.end.line || range.start.character > range.end.character {
         return String::new();
     }
-    let line = lines[line_idx];
-
-    let start_byte =
-        crate::resolution::utf16_col_to_byte_offset(line, range.start.character as usize);
-    let end_byte = crate::resolution::utf16_col_to_byte_offset(line, range.end.character as usize);
-
-    // A namespace is never needed for text inside a comment or a string
-    // literal, and offering `Add using` there is pure noise.
-    if in_comment_or_string_literal(line, start_byte) {
-        return String::new();
-    }
-
-    if start_byte < end_byte && end_byte <= line.len() {
-        return line[start_byte..end_byte].unquote_identifier().into_owned();
-    }
-
-    // Non-ASCII bytes (>= 0x80) are not alphanumeric, so they act as word boundaries.
-    if start_byte >= line.len() {
-        return String::new();
-    }
-    let bytes = line.as_bytes();
-    let cursor = start_byte;
-
-    // If cursor is inside a quoted identifier like `"Sales Header"`, expand the full span.
-    if let Some(quoted) = try_extract_quoted_identifier(bytes, cursor) {
-        return quoted;
-    }
-
-    let mut word_start = cursor;
-    let mut word_end = cursor;
-
-    while word_start > 0
-        && (bytes[word_start - 1].is_ascii_alphanumeric() || bytes[word_start - 1] == b'_')
-    {
-        word_start -= 1;
-    }
-    while word_end < bytes.len()
-        && (bytes[word_end].is_ascii_alphanumeric() || bytes[word_end] == b'_')
-    {
-        word_end += 1;
-    }
-
-    line[word_start..word_end].to_string()
-}
-
-/// Whether byte `offset` on `line` lies inside a `//` comment or a
-/// single-quoted AL string literal. Double quotes delimit *identifiers*, not
-/// literals, so they do not count.
-fn in_comment_or_string_literal(line: &str, offset: usize) -> bool {
-    let bytes = line.as_bytes();
-    let limit = offset.min(bytes.len());
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0usize;
-    while i < limit {
-        match bytes[i] {
-            b'/' if !in_single && !in_double && bytes.get(i + 1) == Some(&b'/') => return true,
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            _ => {}
-        }
-        i += 1;
-    }
-    in_single
-}
-
-/// Extract the quoted identifier that *contains* `cursor`.
-///
-/// Quoted spans are walked left-to-right from the start of the line. Scanning
-/// leftwards from the cursor (as this used to) paired the *closing* quote of an
-/// earlier identifier with the *opening* quote of the next one, so a cursor
-/// between `... "X"; B: Record "Y"` extracted the garbage `; B: Record`.
-fn try_extract_quoted_identifier(bytes: &[u8], cursor: usize) -> Option<String> {
-    if cursor >= bytes.len() {
-        return None;
-    }
-
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'"' {
-            i += 1;
+    let mut in_block = false;
+    for (row, line) in text.lines().enumerate() {
+        if row != range.start.line as usize && !in_block && !line.contains("/*") {
             continue;
         }
-        let open_quote = i;
-        let mut close = open_quote + 1;
-        while close < bytes.len() && bytes[close] != b'"' {
-            close += 1;
+        let (code, next) = mask_non_code_keep_quoted_identifiers(line, in_block);
+        in_block = next;
+        if row != range.start.line as usize {
+            continue;
         }
-        if close >= bytes.len() {
-            // Unterminated quote — no identifier to extract.
-            return None;
+        let start = al_syntax::utf16_col_to_byte_offset(line, range.start.character as usize);
+        let end = al_syntax::utf16_col_to_byte_offset(line, range.end.character as usize);
+        if start >= line.len()
+            || al_syntax::byte_col_to_utf16_col(line, start) != range.start.character
+            || al_syntax::byte_col_to_utf16_col(line, end) != range.end.character
+        {
+            return String::new();
         }
-        if cursor >= open_quote && cursor <= close {
-            let inner = std::str::from_utf8(&bytes[open_quote + 1..close]).ok()?;
-            if inner.is_empty() {
-                return None;
-            }
-            return Some(inner.to_string());
+        let Some(token) = al_syntax::context::completion_identifier(&code, start) else {
+            return String::new();
+        };
+        if token.needs_closing_quote || !token.range.contains(&start) || end > token.range.end {
+            return String::new();
         }
-        if open_quote > cursor {
-            // Spans are ordered; everything from here on starts after the cursor.
-            return None;
-        }
-        i = close + 1;
+        return code[token.range].unquote_identifier().into_owned();
     }
-    None
+    String::new()
 }
 
-/// Parse all `using ...;` directives from the file and return the list of namespace strings
-/// plus the line number where a new `using` directive should be inserted.
-pub(super) fn parse_using_directives(text: &str) -> (Vec<String>, u32) {
-    let mut usings = Vec::new();
-    let mut last_directive_line: u32 = 0;
-    let mut found_any_directive = false;
+#[derive(Default)]
+struct UsingHeader {
+    namespace: Option<String>,
+    usings: Vec<String>,
+    at: super::Position,
+    inline: bool,
+    unsafe_location: bool,
+}
 
-    for (i, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        // AL keywords are case-insensitive per language spec — we
-        // only recognised two case variants ("namespace " / "Namespace ",
-        // "using " / "Using ") which silently dropped legitimate
-        // NAMESPACE / USING / mixed-case forms (e.g. "uSiNg ").
-        let leader_is = |kw: &str| {
-            trimmed
-                .get(..kw.len())
-                .map(|p| p.eq_ignore_ascii_case(kw))
-                .unwrap_or(false)
-                && trimmed[kw.len()..].starts_with(' ')
-        };
-        if leader_is("namespace") {
-            last_directive_line = i as u32;
-            found_any_directive = true;
-        } else if leader_is("using") {
-            // Extract namespace name: "using Foo.Bar;" -> "Foo.Bar"
-            // Strip trailing inline comment before the semicolon (e.g. "using Foo; // comment")
-            let after_keyword = trimmed.get(6..).unwrap_or("");
-            let without_comment = if let Some(pos) = after_keyword.find("//") {
-                &after_keyword[..pos]
-            } else {
-                after_keyword
-            };
-            let ns = without_comment.trim_end_matches(';').trim();
-            if !ns.is_empty() {
-                usings.push(ns.to_string());
+impl UsingHeader {
+    fn in_scope(&self, name: &str) -> bool {
+        self.namespace
+            .iter()
+            .chain(&self.usings)
+            .any(|ns| ns.is_identifier(name))
+    }
+}
+
+#[cfg(test)]
+fn parse_using_directives(text: &str) -> (Vec<String>, u32) {
+    let header = using_header(text);
+    (header.usings, header.at.line)
+}
+
+fn using_header(text: &str) -> UsingHeader {
+    let mut header = UsingHeader::default();
+    header.at.character = u32::from(text.starts_with('\u{feff}'));
+    // The syntax mask works one line at a time. Keep a directive open
+    // across comments and newlines until its terminating semicolon.
+    let mut pending = None;
+    let mut name = String::new();
+    let mut depth = 0usize;
+    let mut in_block = false;
+    for (row, raw) in text.split_inclusive('\n').enumerate() {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let (code, next) = mask_non_code_keep_quoted_identifiers(line, in_block);
+        in_block = next;
+        let mut rest = code.trim_start_matches('\u{feff}').trim_start();
+        if let Some(directive) = rest.strip_prefix('#') {
+            if pending.is_some() {
+                header.unsafe_location = true;
+                return header;
             }
-            last_directive_line = i as u32;
-            found_any_directive = true;
-        } else if found_any_directive && !trimmed.is_empty() && !trimmed.starts_with("//") {
-            break;
+            let word = directive
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap_or_default();
+            if word.eq_ignore_ascii_case("if") {
+                depth += 1;
+            } else if word.eq_ignore_ascii_case("endif") {
+                depth = depth.saturating_sub(1);
+            }
+            continue;
+        }
+        while !rest.is_empty() {
+            if pending.is_none() {
+                let (keyword, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let is_namespace = keyword.eq_ignore_ascii_case("namespace");
+                if !is_namespace && !keyword.eq_ignore_ascii_case("using") {
+                    // A sibling branch may still declare its own namespace.
+                    header.unsafe_location = depth != 0;
+                    return header;
+                }
+                if is_namespace && depth != 0 {
+                    // There may be no common point after the namespace.
+                    header.unsafe_location = true;
+                    return header;
+                }
+                pending = Some(is_namespace);
+                rest = tail;
+            }
+            let Some((part, after)) = rest.split_once(';') else {
+                name.push_str(rest.trim());
+                break;
+            };
+            name.push_str(part.trim());
+            let path = name.split('.').map(str::trim).collect::<Vec<_>>().join(".");
+            name.clear();
+            if pending.take() == Some(true) {
+                header.namespace = Some(path);
+            } else {
+                header.usings.push(path);
+            }
+            rest = after.trim_start();
+            // A conditional import can conflict with a new one, but it
+            // cannot anchor an unconditional edit.
+            if depth != 0 {
+                continue;
+            }
+            // Never insert inside a trailing block comment, beyond EOF,
+            // or after an object sharing the directive's physical line.
+            header.inline = in_block || !rest.is_empty() || !raw.ends_with('\n');
+            header.at = if header.inline {
+                super::Position {
+                    line: row as u32,
+                    character: al_syntax::byte_col_to_utf16_col(line, code.len() - after.len()),
+                }
+            } else {
+                super::Position {
+                    line: row as u32 + 1,
+                    character: 0,
+                }
+            };
         }
     }
-
-    let insert_line = if found_any_directive {
-        last_directive_line + 1
-    } else {
-        0
-    };
-    (usings, insert_line)
+    header
 }
 
 #[cfg(test)]
@@ -474,6 +453,156 @@ codeunit 50100 "My Codeunit"
             2,
             "Should offer one action per namespace"
         );
+    }
+
+    #[test]
+    fn conditional_imports_do_not_anchor_unconditional_edits() {
+        let header = using_header("namespace Demo;\n#if DEBUG\nusing Other;\n#if TEST\nusing A;\n#endif\n#else\nusing B;\n#endif\ncodeunit 1 Test {}");
+        assert_eq!(header.at.line, 1);
+        assert!(!header.unsafe_location);
+        assert!(header.in_scope("Other"));
+        assert!(header.in_scope("B"));
+        let body =
+            using_header("namespace Demo;\ncodeunit 1 Test {\n#if DEBUG\nusing Fake;\n#endif\n}");
+        assert_eq!(body.at.line, 1);
+        assert!(!body.unsafe_location);
+        assert!(!body.in_scope("Fake"));
+        assert!(using_header("#if DEBUG\nnamespace A;\n#endif\n").unsafe_location);
+    }
+
+    #[test]
+    fn an_object_in_one_branch_can_hide_a_namespace_in_another() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/Branches.al").unwrap();
+        ws.symbols.add_entries(&[make_entry_with_namespace(
+            ObjectKind::Table,
+            18,
+            "Customer",
+            "Microsoft.Sales",
+        )]);
+        let plain = "namespace Demo;\ncodeunit 50100 App { var Cust: Record Customer; }\n";
+        let mixed = format!("#if LEGACY\ncodeunit 50100 LegacyApp {{}}\n#else\n{plain}#endif\n");
+        let actions = |text: &str, line, diagnostic| {
+            let range = Range {
+                start: super::super::Position {
+                    line,
+                    character: 38,
+                },
+                end: super::super::Position {
+                    line,
+                    character: 46,
+                },
+            };
+            if diagnostic {
+                add_using_actions(&ws, &uri, text, range, Some("Customer"))
+            } else {
+                source_action_add_using(&ws, &uri, text, range)
+            }
+        };
+        for diagnostic in [false, true] {
+            assert!(actions(&mixed, 4, diagnostic).is_empty());
+            let valid = actions(plain, 1, diagnostic);
+            assert_eq!(valid.len(), 1);
+            assert_eq!(valid[0].title, "Add using Microsoft.Sales");
+            assert_eq!(
+                valid[0].edit.as_ref().unwrap().changes[0].1[0]
+                    .range
+                    .start
+                    .line,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_directives_end_at_the_real_semicolon() {
+        let header = using_header("namespace\r\n Demo;\r\nusing /* ; */\r\n One. /*\r\n #if DEBUG\r\n */ Stock\r\n ; // done\r\ncodeunit 1 Test {}");
+        assert!(header.in_scope("Demo"));
+        assert!(header.in_scope("One.Stock"));
+        assert_eq!(header.at.line, 7);
+        assert!(!header.inline);
+        let header = using_header("using Microsoft.Sales\n;\ncodeunit 1 Test {}");
+        assert!(header.in_scope("Microsoft.Sales"));
+        assert_eq!(header.at.line, 2);
+    }
+
+    #[test]
+    fn commented_imports_and_current_namespace_are_already_in_scope() {
+        let text = "\u{feff}namespace Here;\r\n/*\r\nusing Fake;\r\n*/\r\nuSiNg\tOne.Stock; // keep\r\nusing Two /* note */ . Stock; /* keep */\r\ncodeunit 1 Test {}";
+        let header = using_header(text);
+        assert!(header.in_scope("here"));
+        assert!(header.in_scope("ONE.Stock"));
+        assert!(header.in_scope("Two.Stock"));
+        assert!(!header.in_scope("Fake"));
+        assert_eq!(
+            header.at,
+            super::super::Position {
+                line: 6,
+                character: 0
+            }
+        );
+    }
+
+    #[test]
+    fn quoted_utf16_reference_ignores_multiline_comments_and_escaped_strings() {
+        let text = "/*\nCustomer\n*/ Message('It''s \"Customer\"'); /* 😀 */ C: Record \"A \"\"Blue\"\" Box\";";
+        let cursor = |line, character| {
+            let at = super::super::Position { line, character };
+            extract_word_at_position(text, Range { start: at, end: at })
+        };
+        assert_eq!(cursor(1, 3), "");
+        assert_eq!(cursor(2, 21), "");
+        let line = text.lines().nth(2).unwrap();
+        let col = line[..line.find("Blue").unwrap()].encode_utf16().count() as u32;
+        assert_eq!(cursor(2, col), "A \"Blue\" Box");
+    }
+
+    #[test]
+    fn add_using_preserves_bom_crlf_and_does_not_repeat_after_application() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/Using.al").unwrap();
+        ws.symbols.add_entries(&[
+            make_entry_with_namespace(ObjectKind::Table, 1, "Blue Box", "One.Stock"),
+            make_entry_with_namespace(ObjectKind::Table, 2, "Blue Box", "Two.Stock"),
+        ]);
+        let body = "codeunit 50100 Demo { var \"😀\": Record \"Blue Box\"; }\r\n";
+        for (prefix, expected) in [
+            ("\u{feff}", "\u{feff}using One.Stock;\r\n"),
+            (
+                "\u{feff}namespace Demo;\r\n",
+                "\u{feff}namespace Demo;\r\nusing One.Stock;\r\n",
+            ),
+            (
+                "namespace Demo; /*\r\n fake */\r\n",
+                "namespace Demo;\r\nusing One.Stock;\r\n /*\r\n fake */\r\n",
+            ),
+        ] {
+            let source = format!("{prefix}{body}");
+            let range = |text: &str| {
+                let (before, _) = text.split_once("\"Blue Box\"").unwrap();
+                let line = before.matches('\n').count() as u32;
+                let character = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+                Range {
+                    start: super::super::Position { line, character },
+                    end: super::super::Position {
+                        line,
+                        character: character + 10,
+                    },
+                }
+            };
+            let span = range(&source);
+            let actions = source_action_add_using(&ws, &uri, &source, span);
+            assert_eq!(actions.len(), 2);
+            assert_eq!(actions[0].title, "Add using One.Stock");
+            assert_eq!(actions[1].title, "Add using Two.Stock");
+            let edits = &actions[0].edit.as_ref().unwrap().changes[0].1;
+            let updated = super::super::test_support::apply_text_edits(&source, edits);
+            assert_eq!(updated, format!("{expected}{body}"));
+            let again = add_using_actions(&ws, &uri, &updated, range(&updated), Some("Blue Box"));
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0].title, "Add using Two.Stock");
+            assert!(again[0].is_preferred);
+        }
     }
 
     #[test]

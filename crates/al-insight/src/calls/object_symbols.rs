@@ -346,15 +346,10 @@ pub(super) fn extract_method_symbol(
     }
 
     let is_local = has_local_modifier(proc_node, source);
-    let attributes = collect_procedure_attributes(proc_node, source);
-    let al_attrs: Vec<al_symbols::AttributeSymbol> = attributes
-        .iter()
-        .map(|(name, args_text)| {
-            let arguments = parse_attr_args_from_text(args_text);
-            al_symbols::AttributeSymbol {
-                name: name.clone(),
-                arguments,
-            }
+    let attributes = procedure_attribute_nodes(proc_node, source)
+        .map(|(name, node)| al_symbols::AttributeSymbol {
+            name: name.to_owned(),
+            arguments: attribute_arguments(node, source),
         })
         .collect();
 
@@ -366,7 +361,7 @@ pub(super) fn extract_method_symbol(
         name: proc_name,
         parameters,
         return_type,
-        attributes: al_attrs,
+        attributes,
         is_local,
     })
 }
@@ -454,24 +449,39 @@ pub(super) fn extract_return_type(proc_node: tree_sitter::Node, source: &[u8]) -
     None
 }
 
-/// Parse attribute arguments from the raw attribute text.
-/// Input: `[IntegrationEvent(false, false)]` → `["false", "false"]`
-pub(super) fn parse_attr_args_from_text(attr_text: &str) -> Vec<String> {
-    let start = match attr_text.find('(') {
-        Some(i) => i + 1,
-        None => return Vec::new(),
-    };
-    let end = match attr_text.rfind(')') {
-        Some(i) => i,
-        None => return Vec::new(),
-    };
-    if start >= end {
+/// Tree-sitter knows which commas separate arguments. Splitting the raw
+/// attribute also splits strings, quoted identifiers and comments.
+fn attribute_arguments(attribute: tree_sitter::Node, source: &[u8]) -> Vec<String> {
+    let mut cursor = attribute.walk();
+    let Some(list) = attribute
+        .children(&mut cursor)
+        .find(|child| child.kind() == "attribute_argument_list")
+    else {
         return Vec::new();
+    };
+    let mut cursor = list.walk();
+    let mut arguments = Vec::new();
+    for argument in list
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "attribute_argument")
+    {
+        let raw = argument.utf8_text(source).unwrap_or_default();
+        if !raw.contains("/*") && !raw.contains("//") {
+            arguments.push(raw.to_owned());
+            continue;
+        }
+        // A comment between the scope operator and its operand is inside
+        // the argument. Only remove syntax nodes, preserving literal text.
+        let mut text = String::with_capacity(raw.len());
+        let mut offset = 0;
+        al_syntax::walk_tree(argument, &mut |node| {
+            if node.kind() == "comment" {
+                text.push_str(&raw[offset..node.start_byte() - argument.start_byte()]);
+                offset = node.end_byte() - argument.start_byte();
+            }
+        });
+        text.push_str(&raw[offset..]);
+        arguments.push(text);
     }
-    let inner = &attr_text[start..end];
-    inner
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    arguments
 }

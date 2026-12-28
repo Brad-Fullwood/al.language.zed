@@ -24,7 +24,6 @@ pub fn extract_folding_ranges(tree: &Tree, text: &str) -> Vec<FoldingRange> {
 
     extract_structural_ranges(root, &line_index, &mut ranges);
     extract_region_ranges(root, source, &line_index, &mut ranges);
-    extract_comment_block_ranges(text, &mut ranges);
 
     ranges
 }
@@ -128,6 +127,7 @@ fn extract_structural_ranges(
     line_index: &SourceLines<'_>,
     ranges: &mut Vec<FoldingRange>,
 ) {
+    let mut comment_lines = Vec::new();
     walk_tree(root, &mut |node| {
         match node.kind() {
             // Object bodies (`{ ... }`) fold via the `object_body` arm below,
@@ -162,23 +162,39 @@ fn extract_structural_ranges(
             "comment" => {
                 let start = node.start_position();
                 let end = node.end_position();
-                // Only fold multi-line block comments (/* ... */)
                 if start.row < end.row {
-                    let start_line_str = line_index.line(start.row);
-                    let end_line_str = line_index.line(end.row);
-                    ranges.push(FoldingRange {
-                        start_line: start.row as u32,
-                        start_character: Some(byte_col_to_utf16_col(start_line_str, start.column)),
-                        end_line: end.row as u32,
-                        end_character: Some(byte_col_to_utf16_col(end_line_str, end.column)),
-                        kind: Some(FoldingRangeKind::Comment),
-                    });
+                    add_range(node, FoldingRangeKind::Comment, line_index, ranges);
+                } else {
+                    // Only standalone comment nodes count. A raw line scan also
+                    // matches // inside verbatim strings and block comments.
+                    let line = line_index.line_bytes(start.row);
+                    if line.get(start.column..start.column + 2) == Some(b"//")
+                        && line_index
+                            .line(start.row)
+                            .get(..start.column)
+                            .is_some_and(|prefix| prefix.trim().is_empty())
+                    {
+                        comment_lines.push(start.row);
+                    }
                 }
             }
 
             _ => {}
         }
     });
+
+    // The tree walk visits comments in source order.
+    for run in comment_lines.chunk_by(|a, b| *b == *a + 1) {
+        if let [first, .., last] = run {
+            ranges.push(FoldingRange {
+                start_line: *first as u32,
+                start_character: None,
+                end_line: *last as u32,
+                end_character: None,
+                kind: Some(FoldingRangeKind::Comment),
+            });
+        }
+    }
 }
 
 fn add_range(
@@ -202,46 +218,6 @@ fn add_range(
         end_character: Some(byte_col_to_utf16_col(end_line_str, end.column)),
         kind: Some(kind),
     });
-}
-
-fn extract_comment_block_ranges(text: &str, ranges: &mut Vec<FoldingRange>) {
-    let mut block_start: Option<u32> = None;
-    let mut block_end: u32 = 0;
-
-    for (line_num, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") {
-            if block_start.is_none() {
-                block_start = Some(line_num as u32);
-            }
-            block_end = line_num as u32;
-        } else {
-            if let Some(start) = block_start {
-                if block_end > start {
-                    ranges.push(FoldingRange {
-                        start_line: start,
-                        start_character: None,
-                        end_line: block_end,
-                        end_character: None,
-                        kind: Some(FoldingRangeKind::Comment),
-                    });
-                }
-            }
-            block_start = None;
-        }
-    }
-
-    if let Some(start) = block_start {
-        if block_end > start {
-            ranges.push(FoldingRange {
-                start_line: start,
-                start_character: None,
-                end_line: block_end,
-                end_character: None,
-                kind: Some(FoldingRangeKind::Comment),
-            });
-        }
-    }
 }
 
 #[cfg(test)]
@@ -333,6 +309,38 @@ codeunit 50100 Test
             "Should have at least one comment folding range"
         );
         assert_eq!(comment_ranges[0].start_line, 0);
+    }
+
+    #[test]
+    fn only_standalone_line_comments_form_runs() {
+        let src = r#"codeunit 50100 Test
+{
+    procedure P()
+    begin
+        /*
+        // inside
+        // block
+        */
+        Message(@'text
+// inside
+// string'); // trailing
+        // single
+
+        // first
+        // second
+    end;
+}
+/// <summary>
+/// Documentation
+/// </summary>"#;
+        let mut parser = AlParser::new();
+        let result = parser.parse(src);
+        let comments: Vec<_> = extract_folding_ranges(&result.tree, src)
+            .into_iter()
+            .filter(|r| r.kind == Some(FoldingRangeKind::Comment))
+            .map(|r| (r.start_line, r.end_line))
+            .collect();
+        assert_eq!(comments, [(4, 7), (13, 14), (17, 19)]);
     }
 
     #[test]

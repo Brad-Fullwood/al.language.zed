@@ -212,3 +212,56 @@ async fn repeated_cancellation_keeps_same_named_files_in_their_own_session() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+/// A real cancellation comes after the request was sent. Leave its reply
+/// outstanding while the editor changes the text, then read the newest
+/// outline first. Both responses must be delivered to the right caller.
+#[tokio::test]
+async fn cancel_in_flight_then_edit_and_read_the_new_outline_first() {
+    use serde_json::json;
+
+    let mut client = LspClient::spawn_zed(test_project_dir(), json!({"enableCodeAnalysis":false}))
+        .await
+        .unwrap();
+    let file = "src/CancelTyping.Codeunit.al";
+    assert_eq!(client.open_file_no_wait(file, TEST_DOC).await, 0);
+    let params = json!({"textDocument":{"uri":client.file_uri(file)}});
+    let obsolete = client
+        .begin_request("textDocument/documentSymbol", params.clone())
+        .await
+        .unwrap();
+    client.cancel_request(obsolete.id()).await.unwrap();
+
+    let (line, column) = TEST_DOC
+        .lines()
+        .enumerate()
+        .find_map(|(line, text)| {
+            text.find("Multiply")
+                .map(|col| (line as u32, text[..col].encode_utf16().count() as u32))
+        })
+        .unwrap();
+    client
+        .change_range_no_wait(file, (line, column)..(line, column + 8), "Product")
+        .await;
+    let latest = client
+        .begin_request("textDocument/documentSymbol", params)
+        .await
+        .unwrap();
+    let symbols = client.finish_request(latest).await.unwrap();
+    let names = symbol_names(symbols.as_array().unwrap());
+    assert!(
+        names.contains(&"Product") && names.contains(&"Divide") && !names.contains(&"Multiply"),
+        "{names:?}"
+    );
+
+    // The obsolete request might have finished before cancellation arrived.
+    match client.finish_request(obsolete).await {
+        Ok(reply) => assert!(symbol_names(reply.as_array().unwrap()).contains(&"Divide")),
+        Err(e) => assert!(e.to_string().contains("-32800"), "{e}"),
+    }
+    assert_eq!(
+        &client.document_symbols(file).await,
+        symbols.as_array().unwrap()
+    );
+    client.shutdown().await;
+}

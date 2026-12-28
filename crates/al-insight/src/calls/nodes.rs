@@ -149,7 +149,7 @@ pub fn workspace_objects_fingerprint(objects: &[WorkspaceObject]) -> Vec<u8> {
 ///
 /// Must be called **before** the graph is wrapped in Arc. Detects:
 /// - `[EventSubscriber]` attributes → `InsightNode::Subscriber`
-/// - `[IntegrationEvent]` / `[BusinessEvent]` attributes → `InsightNode::Event`
+/// - `[IntegrationEvent]`, `[BusinessEvent]` or `[InternalEvent]` attributes → `InsightNode::Event`
 /// - All other procedures → `InsightNode::Procedure`
 ///
 /// Also adds `Contains` edges from the parent object to each member.
@@ -271,14 +271,43 @@ pub(super) fn register_procedures_from_tree(
     }
 }
 
+/// Only a subscriber needs a payload. Most of the procedures in a dependency
+/// package are ordinary methods, so keep their summaries small.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ProcedureRole {
+    Ordinary,
+    Publisher(EventNodeType),
+    Subscriber(Box<al_symbols::events::SubscriberTarget>),
+}
+
+impl ProcedureRole {
+    fn from_node(procedure: tree_sitter::Node, source: &[u8]) -> Self {
+        let mut role = Self::Ordinary;
+        for (name, attribute) in procedure_attribute_nodes(procedure, source) {
+            if let Some(kind) = al_symbols::EventType::from_attribute(name) {
+                return Self::Publisher(kind.into());
+            }
+            if role == Self::Ordinary
+                && name.eq_ignore_ascii_case(crate::attr_names::EVENT_SUBSCRIBER)
+            {
+                let target = al_syntax::event_subscriber_attribute(attribute, source)
+                    .map(Into::into)
+                    .unwrap_or_default();
+                role = Self::Subscriber(Box::new(target));
+            }
+        }
+        role
+    }
+}
+
 /// What the graph records about one procedure or trigger declaration, kept
 /// without the tree it came from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcedureDecl {
     /// The declared name, unquoted, with its original casing.
     pub name: CompactString,
-    /// `(attribute name, full attribute text)` pairs, as written.
-    pub attributes: Box<[(String, String)]>,
+    /// The attribute-derived role, resolved while the syntax tree is available.
+    pub role: ProcedureRole,
     /// Whether the declaration carries the `local` modifier.
     pub is_local: bool,
 }
@@ -298,7 +327,7 @@ impl ProcedureDecl {
         }
         Some(Self {
             name,
-            attributes: collect_procedure_attributes(proc_node, source).into_boxed_slice(),
+            role: ProcedureRole::from_node(proc_node, source),
             is_local: has_local_modifier(proc_node, source),
         })
     }
@@ -338,29 +367,7 @@ pub(super) fn register_procedure_decl(
     insight: &mut InsightGraph,
 ) {
     let proc_name = decl.name.to_string();
-    let attributes = &decl.attributes;
-
-    // AL attributes are case-insensitive at the language level — `[eventsubscriber(...)]`,
-    // `[EventSubscriber(...)]`, and `[EVENTSUBSCRIBER(...)]` are all valid. Attribute
-    // names here come from raw tree-sitter text (preserves source case), unlike
-    // `AttributeSymbol.name` in .app metadata which is normalised.
-    let is_integration_event = attributes
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case(crate::attr_names::INTEGRATION_EVENT));
-    let is_business_event = attributes
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case(crate::attr_names::BUSINESS_EVENT));
-    let is_subscriber = attributes
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case(crate::attr_names::EVENT_SUBSCRIBER));
-    let is_local = decl.is_local;
-
-    if is_integration_event || is_business_event {
-        let event_type = if is_business_event {
-            EventNodeType::Business
-        } else {
-            EventNodeType::Integration
-        };
+    if let ProcedureRole::Publisher(event_type) = decl.role {
         let key = NodeKey::Event(
             object_kind,
             object_name.identifier_key(),
@@ -376,9 +383,7 @@ pub(super) fn register_procedure_decl(
             },
         );
         insight.add_edge(obj_idx, evt_idx, InsightEdge::Publishes);
-    } else if is_subscriber {
-        let (target_object, target_event) = parse_subscriber_target_from_attrs(attributes);
-        let target_kind = subscriber_target_kind(attributes);
+    } else if let ProcedureRole::Subscriber(target) = &decl.role {
         let key = NodeKey::Subscriber(
             object_kind,
             object_name.identifier_key(),
@@ -390,9 +395,10 @@ pub(super) fn register_procedure_decl(
                 object_kind,
                 object_name: object_name.to_string(),
                 name: proc_name,
-                target_kind,
-                target_object,
-                target_event,
+                target_kind: target.kind,
+                target_id: target.id,
+                target_object: target.object.clone(),
+                target_event: target.event.clone(),
             },
         );
         insight.add_edge(obj_idx, sub_idx, InsightEdge::Contains);
@@ -408,34 +414,50 @@ pub(super) fn register_procedure_decl(
                 object_kind,
                 object_name: object_name.to_string(),
                 name: proc_name,
-                is_local,
+                is_local: decl.is_local,
             },
         );
         insight.add_edge(obj_idx, proc_idx, InsightEdge::Contains);
     }
 }
 
+/// Direct attributes on a procedure, in declaration order. The cursor keeps
+/// the walk allocation-free when the method has no attributes.
+pub fn procedure_attribute_nodes<'tree, 'source>(
+    procedure: tree_sitter::Node<'tree>,
+    source: &'source [u8],
+) -> impl Iterator<Item = (&'source str, tree_sitter::Node<'tree>)> {
+    let mut cursor = procedure.walk();
+    let mut more = cursor.goto_first_child();
+    std::iter::from_fn(move || {
+        while more {
+            let node = cursor.node();
+            more = cursor.goto_next_sibling();
+            if node.kind() == "attribute" {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                {
+                    return Some((name, node));
+                }
+            }
+        }
+        None
+    })
+}
+
 pub fn collect_procedure_attributes(
     proc_node: tree_sitter::Node,
     source: &[u8],
 ) -> Vec<(String, String)> {
-    let mut attrs = Vec::new();
-    let mut cursor = proc_node.walk();
-    for child in proc_node.children(&mut cursor) {
-        if child.kind() == "attribute" {
-            if let Some(name_node) = child.child_by_field_name("name") {
-                if let Ok(name_text) = name_node.utf8_text(source) {
-                    let args = child
-                        .utf8_text(source)
-                        .ok()
-                        .map(|t| t.to_string())
-                        .unwrap_or_default();
-                    attrs.push((name_text.to_string(), args));
-                }
-            }
-        }
-    }
-    attrs
+    procedure_attribute_nodes(proc_node, source)
+        .map(|(name, node)| {
+            (
+                name.to_owned(),
+                node.utf8_text(source).unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
 }
 
 pub(super) fn has_local_modifier(proc_node: tree_sitter::Node, source: &[u8]) -> bool {
@@ -450,42 +472,6 @@ pub(super) fn has_local_modifier(proc_node: tree_sitter::Node, source: &[u8]) ->
         }
     }
     false
-}
-
-/// Parse EventSubscriber attribute args to get target object and event names.
-///
-/// The args text looks like: `[EventSubscriber(ObjectType::Codeunit, Codeunit::"Sales-Post", 'OnAfterPost', '', false, false)]`
-/// We extract arg[1] (object name) and arg[2] (event name).
-pub(super) fn parse_subscriber_target_from_attrs(attrs: &[(String, String)]) -> (String, String) {
-    for (name, args_text) in attrs {
-        // Case-insensitive: see the corresponding comment at the procedure-attribute
-        // collection site — raw tree-sitter text preserves source case.
-        if name.eq_ignore_ascii_case(crate::attr_names::EVENT_SUBSCRIBER) {
-            let args = extract_attribute_args(args_text);
-            let target_object = args
-                .get(1)
-                .map(|s| al_syntax::clean_attr_arg(s))
-                .unwrap_or_default();
-            let target_event = args
-                .get(2)
-                .map(|s| al_syntax::clean_attr_arg(s))
-                .unwrap_or_default();
-            return (target_object, target_event);
-        }
-    }
-    (String::new(), String::new())
-}
-
-/// The publisher kind an `EventSubscriber` attribute names in its first
-/// argument (`ObjectType::Codeunit`, or a bare `Codeunit`).
-pub(super) fn subscriber_target_kind(attrs: &[(String, String)]) -> Option<ObjectKind> {
-    let (_, args_text) = attrs
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(crate::attr_names::EVENT_SUBSCRIBER))?;
-    let first = extract_attribute_args(args_text).into_iter().next()?;
-    let first = first.trim();
-    let kind = first.rsplit_once("::").map_or(first, |(_, kind)| kind);
-    kind.trim().parse::<ObjectKind>().ok()
 }
 
 /// Extract comma-separated arguments from an attribute text like `[Attr(a, b, c)]`.

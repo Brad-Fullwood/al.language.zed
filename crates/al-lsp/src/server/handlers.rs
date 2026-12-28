@@ -1,3 +1,4 @@
+use al_analysis::queries::code_actions::CodeActionEntry;
 use tower_lsp::lsp_types::*;
 
 use super::AlServer;
@@ -25,7 +26,13 @@ pub(crate) fn handle_signature_help(
     else {
         return Ok(None);
     };
-    Ok(Some(SignatureHelp {
+    Ok(Some(signature_response(result)))
+}
+
+pub(crate) fn signature_response(
+    result: al_analysis::queries::signature::SignatureHelpResult,
+) -> SignatureHelp {
+    SignatureHelp {
         signatures: result
             .signatures
             .into_iter()
@@ -53,7 +60,7 @@ pub(crate) fn handle_signature_help(
             .collect(),
         active_signature: result.active_signature,
         active_parameter: result.active_parameter,
-    }))
+    }
 }
 
 /// Whether the client asked for actions of `kind`.
@@ -76,6 +83,33 @@ fn kind_requested(only: Option<&Vec<CodeActionKind>>, kind: &CodeActionKind) -> 
                 .strip_prefix(requested)
                 .is_some_and(|rest| rest.starts_with('.'))
     })
+}
+
+/// Diagnostic fixes come first. Keep their diagnostic and preference
+/// when a cursor action offers exactly the same import in this request.
+pub(super) fn unique_using_actions() -> impl FnMut(&CodeActionEntry) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    move |entry| {
+        if !entry.title.starts_with("Add using ") {
+            return true;
+        }
+        let Some(edit) = &entry.edit else { return true };
+        let [(uri, edits)] = edit.changes.as_slice() else {
+            return true;
+        };
+        let [insert] = edits.as_slice() else {
+            return true;
+        };
+        let at = insert.range.start;
+        at != insert.range.end
+            || seen.insert((
+                entry.title.clone(),
+                uri.clone(),
+                at.line,
+                at.character,
+                insert.new_text.clone(),
+            ))
+    }
 }
 
 pub(crate) fn handle_code_action(
@@ -107,6 +141,7 @@ pub(crate) fn handle_code_action(
     let quickfix_requested = kind_requested(only, &CodeActionKind::QUICKFIX);
     let source_requested = kind_requested(only, &CodeActionKind::SOURCE);
 
+    let mut unique = unique_using_actions();
     for diag in diagnostics.iter().filter(|_| quickfix_requested) {
         let code = diag.code.as_ref().map(|c| match c {
             NumberOrString::String(s) => s.clone(),
@@ -125,17 +160,17 @@ pub(crate) fn handle_code_action(
         ) {
             actions.push(core_action_to_lsp(server, entry, Some(diag), uri, version));
         }
-        // AL0185 (and similar "Type … not found") namespace
-        // quick-fix lives in `namespace_quick_fix_for_diagnostic` but
-        // wasn't wired into the LSP code-action surface. Plumb it
-        // through so the user sees the suggested namespace `using`
-        // imports next to the AL compiler diagnostic.
+        // Keep the compiler diagnostic on the import even when the cursor
+        // producer below independently identifies the same missing type.
         for entry in al_analysis::queries::code_actions::namespace_quick_fix_for_diagnostic(
             &server.workspace,
             uri,
             &text,
             &diag_info,
-        ) {
+        )
+        .into_iter()
+        .filter(&mut unique)
+        {
             actions.push(core_action_to_lsp(server, entry, Some(diag), uri, version));
         }
     }
@@ -146,16 +181,38 @@ pub(crate) fn handle_code_action(
         al_analysis::queries::code_actions::CodeActionKind::Refactor => CodeActionKind::REFACTOR,
         al_analysis::queries::code_actions::CodeActionKind::Source => CodeActionKind::SOURCE,
     };
-    for entry in al_analysis::queries::code_actions::source_actions_filtered(
+    let (entries, targets) = al_analysis::queries::code_actions::source_actions_with_targets(
         &server.workspace,
         uri,
         core_range,
         |kind| kind_requested(only, &lsp_kind(&kind)),
-    ) {
-        if !kind_requested(only, &lsp_kind(&entry.kind)) {
+    );
+    #[cfg(test)]
+    if let Some(hold) = server.code_action_hold.lock().unwrap().clone() {
+        hold.wait();
+        hold.wait();
+    }
+    for (index, entry) in entries.into_iter().enumerate() {
+        if !kind_requested(only, &lsp_kind(&entry.kind)) || !unique(&entry) {
             continue;
         }
-        actions.push(core_action_to_lsp(server, entry, None, uri, version));
+        // Read versions before checking the snapshots. If a table changed
+        // during the query its old ranges cannot inherit its new version.
+        let affected: Vec<_> = entry
+            .edit
+            .iter()
+            .flat_map(|edit| &edit.changes)
+            .filter(|(target, _)| target != uri)
+            .map(|(target, _)| target.clone())
+            .collect();
+        let action = core_action_to_lsp(server, entry, None, uri, version);
+        if targets.dependencies_current(index, &server.workspace, |uri, check| {
+            server.with_restored_target(uri, check)
+        }) && affected.iter().all(|target| {
+            server.with_restored_target(target, || targets.is_current(&server.workspace, target))
+        }) {
+            actions.push(action);
+        }
     }
 
     if source_requested {
@@ -467,7 +524,7 @@ pub(crate) fn core_workspace_edit_to_lsp(
 
 fn core_action_to_lsp(
     server: &AlServer,
-    entry: al_analysis::queries::code_actions::CodeActionEntry,
+    entry: CodeActionEntry,
     diag: Option<&Diagnostic>,
     uri: &Url,
     version: Option<i32>,
@@ -508,6 +565,61 @@ pub(crate) async fn handle_inlay_hint(
 #[cfg(test)]
 mod object_action_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn add_using_keeps_the_diagnostic_once_and_resets_on_the_next_request() {
+        let (service, _socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///test/Use.al").unwrap();
+        let prefix = "codeunit 50100 App { var \"📦\": Record ";
+        let source = format!("namespace Sales;\r\n{prefix}\"Blue Box\"; }}\r\n");
+        server
+            .workspace
+            .documents
+            .open(uri.clone(), source)
+            .unwrap();
+        server
+            .workspace
+            .symbols
+            .add_entries(&[al_symbols::SymbolEntry {
+                kind: al_symbols::ObjectKind::Table,
+                id: 50150,
+                name: "Blue Box".into(),
+                package: "Boxes".into(),
+                namespace: "One.Stock".into(),
+                ..Default::default()
+            }]);
+        let col = prefix.encode_utf16().count() as u32;
+        let range = Range::new(Position::new(1, col), Position::new(1, col + 10));
+        let diagnostic = Diagnostic {
+            range,
+            code: Some(NumberOrString::String("AL0185".into())),
+            message: "Type 'Blue Box' could not be found".into(),
+            ..Default::default()
+        };
+        let only = vec![CodeActionKind::QUICKFIX];
+        for count in [2, 0, 1] {
+            let diagnostics = vec![diagnostic.clone(); count];
+            let actions =
+                handle_code_action(server, &uri, range, &diagnostics, Some(&only)).unwrap();
+            let [CodeActionOrCommand::CodeAction(action)] = actions.as_slice() else {
+                panic!("expected one import for {count} diagnostics: {actions:?}");
+            };
+            assert_eq!(action.title, "Add using One.Stock");
+            assert_eq!(action.is_preferred, Some(count > 0));
+            assert_eq!(
+                action.diagnostics,
+                (count > 0).then(|| vec![diagnostic.clone()])
+            );
+            let edits = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri];
+            assert_eq!(edits.len(), 1);
+            assert_eq!(edits[0].new_text, "using One.Stock;\r\n");
+            assert_eq!(
+                edits[0].range,
+                Range::new(Position::new(1, 0), Position::new(1, 0))
+            );
+        }
+    }
 
     fn tree(text: &str) -> tree_sitter::Tree {
         al_syntax::AlParser::parse_quick(text).tree

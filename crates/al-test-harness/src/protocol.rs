@@ -54,46 +54,47 @@ pub fn semantic_token_data(result: &Value) -> Vec<[u32; 5]> {
         .collect()
 }
 
+// LSP permits a single Location, Location[] or LocationLink[]. Zed asks
+// for links. Use the identifier the editor selects, not the enclosing
+// declaration or the origin of the jump.
+fn first_definition(result: &Value) -> Option<&Value> {
+    match result {
+        Value::Array(items) => items.first(),
+        location => Some(location),
+    }
+}
+
 pub fn definition_uri(result: &Value) -> Option<&str> {
-    // Can be a single Location or an array
-    if let Some(uri) = result.get("uri").and_then(|u| u.as_str()) {
-        return Some(uri);
-    }
-    if let Some(arr) = result.as_array() {
-        return arr
-            .first()
-            .and_then(|loc| loc.get("uri").and_then(|u| u.as_str()));
-    }
-    None
+    let definition = first_definition(result)?;
+    definition
+        .get("uri")
+        .or_else(|| definition.get("targetUri"))?
+        .as_str()
 }
 
-/// Handles both a single `Location` object and a `Location[]` array.
-pub fn definition_start_line(result: &Value) -> Option<u32> {
-    if let Some(line) = result
+pub fn definition_start(result: &Value) -> Option<&Value> {
+    let definition = first_definition(result)?;
+    let range = definition
         .get("range")
-        .and_then(|range| range.get("start"))
-        .and_then(|start| start.get("line"))
-        .and_then(|line| line.as_u64())
-    {
-        return Some(line as u32);
-    }
-
-    result
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|loc| loc.get("range"))
-        .and_then(|range| range.get("start"))
-        .and_then(|start| start.get("line"))
-        .and_then(|line| line.as_u64())
-        .map(|line| line as u32)
+        .or_else(|| definition.get("targetSelectionRange"))?;
+    range.get("start")
 }
 
-/// Extract the label of the first signature from a `textDocument/signatureHelp` result.
+pub fn definition_start_line(result: &Value) -> Option<u32> {
+    u32::try_from(definition_start(result)?["line"].as_u64()?).ok()
+}
+
+/// The signature the editor highlights. Without an explicit selection the
+/// LSP default is the first one. An invalid selection must fail the check.
 pub fn sig_label(result: &Value) -> Option<&str> {
+    let active = match result.get("activeSignature") {
+        None | Some(Value::Null) => 0,
+        Some(index) => usize::try_from(index.as_u64()?).ok()?,
+    };
     result
         .get("signatures")
         .and_then(|s| s.as_array())
-        .and_then(|a| a.first())
+        .and_then(|a| a.get(active))
         .and_then(|s| s.get("label"))
         .and_then(|l| l.as_str())
 }
@@ -226,6 +227,18 @@ mod tests {
     }
 
     #[test]
+    fn zed_definition_selects_the_target_identifier_in_the_first_link() {
+        let result = json!([{
+            "originSelectionRange": {"start": {"line": 99}},
+            "targetUri": "file:///Helper.al",
+            "targetRange": {"start": {"line": 4}},
+            "targetSelectionRange": {"start": {"line": 6}}
+        }]);
+        assert_eq!(definition_uri(&result), Some("file:///Helper.al"));
+        assert_eq!(definition_start_line(&result), Some(6));
+    }
+
+    #[test]
     fn definition_uri_single_location() {
         let result = json!({ "uri": "file:///a.al", "range": {} });
         assert_eq!(definition_uri(&result), Some("file:///a.al"));
@@ -281,6 +294,21 @@ mod tests {
             ],
         });
         assert_eq!(sig_label(&result), Some("MyProc(a: Integer): Boolean"));
+    }
+
+    #[test]
+    fn sig_label_uses_the_active_overload_and_exposes_invalid_selections() {
+        let mut result = json!({
+            "activeSignature": 1,
+            "signatures": [{"label": "First()"}, {"label": "Second()"}]
+        });
+        assert_eq!(sig_label(&result), Some("Second()"));
+        result["activeSignature"] = json!(2);
+        assert_eq!(sig_label(&result), None);
+        result["activeSignature"] = json!(-1);
+        assert_eq!(sig_label(&result), None);
+        result["activeSignature"] = Value::Null;
+        assert_eq!(sig_label(&result), Some("First()"));
     }
 
     #[test]

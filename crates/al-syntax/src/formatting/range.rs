@@ -45,11 +45,8 @@ pub fn format_range(
         return None;
     }
 
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let formatted_region = extract_formatted_region(&orig_lines, &fmt_lines, start, end);
-    let original_region: Vec<&str> = orig_lines[start..=end].to_vec();
-
-    if formatted_region == original_region {
+    if formatted_region == orig_lines[start..=end] {
         return Some(Vec::new());
     }
 
@@ -58,30 +55,48 @@ pub fn format_range(
     // is added. On the document's last line with no trailing newline there is
     // no line break to replace, and the new text gets none. `.lines()` drops
     // that distinction, so `text` is consulted directly.
-    let end_is_last_line = end == orig_lines.len().saturating_sub(1);
-    if end_is_last_line && !text.ends_with('\n') {
-        let end_char = crate::byte_col_to_utf16_col(orig_lines[end], orig_lines[end].len());
-        return Some(vec![FormatTextEdit {
-            start_line,
-            start_character: 0,
-            end_line: end as u32,
-            end_character: end_char,
-            new_text: formatted_region.join(eol),
-        }]);
-    }
-
-    let mut new_text = formatted_region.join(eol);
-    if !formatted_region.is_empty() {
+    let unterminated = end == orig_lines.len() - 1 && !text.ends_with('\n');
+    // str::lines drops terminators. Match surviving lines to their source
+    // within the selection, skipping collapsed blanks. Inserted blanks inherit
+    // the preceding selected line's ending without consuming the next member.
+    let mut source = text
+        .split_inclusive('\n')
+        .skip(start)
+        .take(end - start + 1)
+        .peekable();
+    let mut new_text = String::new();
+    let mut eol = "\n";
+    for (i, line) in formatted_region.iter().enumerate() {
+        new_text.push_str(line);
+        if unterminated && i + 1 == formatted_region.len() {
+            break;
+        }
+        let original = if line.trim().is_empty() {
+            source.next_if(|s| s.trim().is_empty())
+        } else {
+            source.find(|s| !s.trim().is_empty())
+        };
+        if let Some(s) = original {
+            eol = if s.ends_with("\r\n") { "\r\n" } else { "\n" };
+        }
         new_text.push_str(eol);
     }
     // `end`, not `end_line`: the caller may have named a line past the end of
     // the document. LSP clients clamp `(end + 1, 0)` past the last line to
     // the document end, which is the trailing newline.
+    let (end_line, end_character) = if unterminated {
+        (
+            end as u32,
+            crate::byte_col_to_utf16_col(orig_lines[end], orig_lines[end].len()),
+        )
+    } else {
+        (end as u32 + 1, 0)
+    };
     Some(vec![FormatTextEdit {
         start_line,
         start_character: 0,
-        end_line: end as u32 + 1,
-        end_character: 0,
+        end_line,
+        end_character,
         new_text,
     }])
 }
@@ -624,6 +639,36 @@ mod tests {
 
         let gap_of_two = "codeunit 50100 Test\n{\n    procedure A()\n    begin\n    end;\n\n\n    procedure B()\n    begin\n    end;\n}\n";
         assert_eq!(format_range(gap_of_two, 4, 8, &opts), Some(vec![]));
+    }
+
+    #[test]
+    fn range_format_keeps_each_selected_ending_through_eof() {
+        let input = "codeunit 50100 Test\r\n{\nprocedure \"Run 😀\"()\nbegin\r\nend; // 😀\n    }";
+        let opts = FormatOptions::default();
+        let edits = format_range(input, 2, 5, &opts).unwrap();
+        let applied = apply_edits(input, &edits);
+        assert_eq!(
+            applied,
+            "codeunit 50100 Test\r\n{\n    procedure \"Run 😀\"()\n    begin\r\n    end; // 😀\n}"
+        );
+        assert_eq!(format_range(&applied, 2, 5, &opts), Some(vec![]));
+    }
+
+    #[test]
+    fn range_format_aligns_endings_after_resizing_a_blank_run() {
+        let opts = FormatOptions {
+            blank_lines_between_procedures: BlankLinesBetweenProcedures::One,
+            ..FormatOptions::default()
+        };
+        let prefix = "codeunit 50100 Test\r\n{\n    procedure A()\n    begin\n    end;\n";
+        let suffix = "    procedure B()\r\n    begin\n    end;\n}\n";
+        for gap in ["", "\n\r\n"] {
+            let input = format!("{prefix}{gap}{suffix}");
+            let edits = format_range(&input, 4, 5 + gap.lines().count() as u32, &opts).unwrap();
+            let applied = apply_edits(&input, &edits);
+            assert_eq!(applied, format!("{prefix}\n{suffix}"));
+            assert_eq!(format_range(&applied, 4, 6, &opts), Some(vec![]));
+        }
     }
 
     #[test]

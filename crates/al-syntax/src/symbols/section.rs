@@ -2,7 +2,10 @@
 //! data items, and the members nested inside each.
 
 use super::callable::{extract_procedure_symbol, extract_trigger_symbol};
-use super::controls::{try_extract_inline_trigger, try_extract_page_control};
+use super::controls::{
+    control_keyword_to_symbol_kind, control_name_token, try_extract_inline_trigger,
+    try_extract_page_control,
+};
 use crate::ts_range_to_syntax as ts_range_to_lsp;
 use crate::types::{SyntaxDocumentSymbol as DocumentSymbol, SyntaxSymbolKind as SymbolKind};
 use tree_sitter::Node;
@@ -33,32 +36,21 @@ pub(super) fn extract_section_symbol(
         return extract_dataitem_from_section(node, source, depth);
     }
 
-    // Table `field(ID; "Name"; Type) { }` — extract the field name from the
-    // parenthesized block.  The name is the first identifier/string that appears
-    // after a semicolon (i.e. position 2 in the triplet: ID ; Name ; Type).
-    if keyword.eq_ignore_ascii_case("field") {
-        if let Some(paren) = find_parenthesized_block(node) {
-            let name = extract_field_name_from_paren(paren, source);
-            let range = ts_range_to_lsp(&node.range(), source);
-            let selection_range = ts_range_to_lsp(&paren.range(), source);
-            let mut children = Vec::new();
-            if let Some(body) = node.child_by_field_name("body") {
-                extract_section_body_children(body, source, &mut children, depth + 1);
-            }
-            return Some(DocumentSymbol {
-                name,
-                detail: Some("field".to_string()),
-                kind: SymbolKind::Field,
-                range,
-                selection_range,
-                children: if children.is_empty() {
-                    None
-                } else {
-                    Some(children)
-                },
-            });
-        }
-    }
+    // The grammar also emits controls as object_section, without a named
+    // "name" field. Keep the whole section range and its body children.
+    let mut section_range = node.range();
+    let named_control = if keyword.eq_ignore_ascii_case("field") {
+        find_parenthesized_block(node).map(|paren| extract_field_name_from_paren(paren, source))
+    } else if keyword.eq_ignore_ascii_case("action") {
+        action_header(node, source).and_then(|(owner, paren)| {
+            let name = control_name_token(paren, source, &keyword)?;
+            section_range.start_byte = owner.start_byte();
+            section_range.start_point = owner.start_position();
+            Some(name)
+        })
+    } else {
+        None
+    };
 
     // AL object section-keyword → outline symbol-kind mapping.
     //
@@ -72,6 +64,12 @@ pub(super) fn extract_section_symbol(
     // correct generic outline kind — symbols are still extracted, just under
     // a generic label.
     let sym_kind = match keyword.to_lowercase().as_str() {
+        "field" if named_control.is_some() => SymbolKind::Field,
+        // Direct object children of kind Event are indexed as callable.
+        // An action outside its section must remain a non-callable namespace.
+        "action" if depth > 0 && named_control.is_some() => {
+            control_keyword_to_symbol_kind(&keyword)
+        }
         "fields" => SymbolKind::Struct,
         "keys" => SymbolKind::Key,
         "actions" => SymbolKind::Namespace,
@@ -84,8 +82,12 @@ pub(super) fn extract_section_symbol(
         _ => SymbolKind::Namespace,
     };
 
-    let range = ts_range_to_lsp(&node.range(), source);
-    let selection_range = ts_range_to_lsp(&keyword_node.range(), source);
+    let range = ts_range_to_lsp(&section_range, source);
+    let (name, detail, selection) = match named_control {
+        Some((name, selection)) => (name, Some(keyword.to_ascii_lowercase()), selection),
+        None => (keyword, None, keyword_node.range()),
+    };
+    let selection_range = ts_range_to_lsp(&selection, source);
 
     let mut children = Vec::new();
     if let Some(body) = node.child_by_field_name("body") {
@@ -93,8 +95,8 @@ pub(super) fn extract_section_symbol(
     }
 
     Some(DocumentSymbol {
-        name: keyword,
-        detail: None,
+        name,
+        detail,
         kind: sym_kind,
         range,
         selection_range,
@@ -104,6 +106,32 @@ pub(super) fn extract_section_symbol(
             Some(children)
         },
     })
+}
+
+/// After deleting a body, the grammar can fold `action(A) action(B)` into
+/// one section. Only a complete trailing action header owns the remaining body.
+fn action_header<'tree>(section: Node<'tree>, source: &[u8]) -> Option<(Node<'tree>, Node<'tree>)> {
+    fn previous(node: Node) -> Option<Node> {
+        let mut sibling = node.prev_named_sibling()?;
+        while sibling.is_extra() && !sibling.is_error() {
+            sibling = sibling.prev_named_sibling()?;
+        }
+        Some(sibling)
+    }
+
+    let body = section.child_by_field_name("body")?;
+    let paren = previous(body)?;
+    let owner = previous(paren)?;
+    if paren.kind() == "parenthesized_block"
+        && owner.utf8_text(source).ok()?.eq_ignore_ascii_case("action")
+    {
+        return Some((owner, paren));
+    }
+    // Preserve ordinary recovery when there is no second action header.
+    Some((
+        section.child_by_field_name("keyword")?,
+        find_parenthesized_block(section)?,
+    ))
 }
 
 /// Extract an enum value symbol from an `object_section` node whose keyword is "value".
@@ -399,46 +427,14 @@ pub(super) fn find_parenthesized_block(node: Node) -> Option<Node> {
     result
 }
 
-/// Extract a table field name from `(ID; "Name"; Type)`.
-///
-/// The name is the first identifier/quoted_identifier/string/name that appears
-/// after the first semicolon in the parenthesized block.  For a page field like
-/// `("Caption"; ...)` (no integer ID before the semicolon) the first identifier
-/// is used directly.
-pub(super) fn extract_field_name_from_paren(paren: Node, source: &[u8]) -> String {
-    let mut past_first_semicolon = false;
-    let mut cursor = paren.walk();
-    for child in paren.children(&mut cursor) {
-        match child.kind() {
-            "semicolon" if !past_first_semicolon => {
-                past_first_semicolon = true;
-            }
-            "identifier" | "quoted_identifier" | "string" | "name" | "name_or_keyword"
-                if past_first_semicolon =>
-            {
-                if let Some(trimmed) = crate::node_text_clean(child, source) {
-                    return trimmed;
-                }
-            }
-            "identifier" | "quoted_identifier" | "string" | "name" | "name_or_keyword"
-                if !past_first_semicolon =>
-            {
-                // Page field: `field("Caption"; ...)` — no integer before semicolon.
-                if let Some(trimmed) = crate::node_text_clean(child, source) {
-                    return trimmed;
-                }
-            }
-            _ => {}
-        }
-    }
-    paren
-        .utf8_text(source)
-        .map(|t| {
-            t.trim_matches(|c: char| c == '(' || c == ')')
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_else(|_| "field".to_string())
+fn extract_field_name_from_paren(paren: Node, source: &[u8]) -> (String, tree_sitter::Range) {
+    control_name_token(paren, source, "field").unwrap_or_else(|| {
+        let name = paren
+            .utf8_text(source)
+            .map(|t| t.trim_matches(|c| c == '(' || c == ')').trim().to_string())
+            .unwrap_or_else(|_| "field".to_string());
+        (name, paren.range())
+    })
 }
 
 #[cfg(test)]
@@ -448,6 +444,95 @@ mod tests {
     use crate::symbols::test_support::*;
     use crate::types::SyntaxSymbolKind as SymbolKind;
     use crate::AlParser;
+
+    #[test]
+    fn merged_action_header_keeps_the_body_owner() {
+        for prefix in [
+            "action(Draft) { } ",
+            "action(Draft) ",
+            "action(Draft) /* gap */ ",
+        ] {
+            let src = format!("page 50100 P {{ actions {{ area(Processing) {{ {prefix}action(Post) {{ trigger OnAction() begin end; }} }} }} }}");
+            let symbols = parse_symbols(&src);
+            let post = find_sym(&symbols, "Post").expect("body owner");
+            assert_eq!(post.kind, SymbolKind::Event);
+            let start = src.find("action(Post)").unwrap() as u32;
+            assert_eq!(post.range.start.character, start);
+            assert_eq!(post.range.end.character, start + 46);
+            assert_eq!(post.selection_range.start.character, start + 7);
+            assert_eq!(post.selection_range.end.character, start + 11);
+            assert_eq!(post.children.as_ref().unwrap()[0].name, "OnAction");
+            if prefix.contains('{') {
+                assert!(find_sym(&symbols, "Draft").unwrap().children.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn direct_action_is_not_a_callable_object_member() {
+        let symbols =
+            parse_symbols("page 50100 P { action(Post) { } procedure Post() begin end; }");
+        let children = symbols[0].children.as_ref().unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].name, "Post");
+        assert_eq!(children[0].kind, SymbolKind::Namespace);
+        assert_eq!(children[0].detail.as_deref(), Some("action"));
+        assert_eq!(children[1].name, "Post");
+        assert_eq!(children[1].kind, SymbolKind::Function);
+    }
+
+    #[test]
+    fn named_field_and_action_selections_follow_utf16_tokens() {
+        use crate::types::{SyntaxPosition, SyntaxRange};
+
+        let src = r#"page 50100 "Demo Page"
+{
+    layout { area(Content) { group("Détails") { field("Café Name"; Rec."Other Name") { } } } }
+    actions { area(Processing) { action("Exécuter 🚀") { trigger OnAction() begin end; } } }
+}
+table 50101 "Demo Table"
+{
+    fields { field(1; "Item No."; Code[20]) { } }
+}
+tableextension 50102 "Demo Extra" extends "Demo Table"
+{
+    fields { field(50102; "Extra No."; Integer) { } }
+}"#;
+        let symbols = parse_symbols(src);
+        let span = |line, start, end| SyntaxRange {
+            start: SyntaxPosition {
+                line,
+                character: start,
+            },
+            end: SyntaxPosition {
+                line,
+                character: end,
+            },
+        };
+        for (name, range, selection) in [
+            ("Café Name", span(2, 48, 88), span(2, 54, 65)),
+            ("Item No.", span(7, 13, 47), span(7, 22, 32)),
+            ("Extra No.", span(11, 13, 51), span(11, 26, 37)),
+        ] {
+            let field = find_sym(&symbols, name).expect("field");
+            assert_eq!(field.kind, SymbolKind::Field);
+            assert_eq!(field.range, range);
+            assert_eq!(field.selection_range, selection);
+        }
+        let actions = find_sym(&symbols, "actions").expect("actions section");
+        assert_eq!(actions.kind, SymbolKind::Namespace);
+        let area = &actions.children.as_ref().unwrap()[0];
+        let action = &area.children.as_ref().unwrap()[0];
+        assert_eq!(action.name, "Exécuter 🚀");
+        assert_eq!(action.kind, SymbolKind::Event);
+        assert_eq!(action.detail.as_deref(), Some("action"));
+        assert_eq!(action.range, span(3, 33, 88));
+        assert_eq!(action.selection_range, span(3, 40, 53));
+        let trigger = &action.children.as_ref().unwrap()[0];
+        assert_eq!(trigger.name, "OnAction");
+        assert_eq!(trigger.kind, SymbolKind::Event);
+        assert_eq!(trigger.selection_range, span(3, 65, 73));
+    }
 
     #[test]
     fn test_extract_symbols_enum() {
@@ -756,25 +841,20 @@ report 50102 "R2" { rendering { layout(L) { } } requestpage { layout { } } datas
 
     #[test]
     fn test_extract_field_name_from_paren_after_semicolon() {
-        // Table field `(1; "No."; Code[20])`: the ID before the first semicolon
-        // is an *integer* (1), which the "no-semicolon-yet" branch ignores. The
-        // field name is therefore the first identifier-like token AFTER the
-        // first semicolon, i.e. "No." — proving the semicolon-tracking logic.
+        // Skip the numeric ID and stop before the type.
         let (tree, src) =
             parse_tree("table 50100 \"T\"\n{\n    fields { field(1; \"No.\"; Code[20]) { } }\n}");
         let paren = find_node_kind_text(tree.root_node(), "metadata_keyword", "field", &src)
             .and_then(|kw| kw.parent())
             .and_then(find_parenthesized_block)
             .expect("field parenthesized_block");
-        let name = extract_field_name_from_paren(paren, src.as_bytes());
+        let (name, _) = extract_field_name_from_paren(paren, src.as_bytes());
         assert_eq!(name, "No.", "name is the token after the first semicolon");
     }
 
     #[test]
     fn test_extract_field_name_from_paren_page_field_before_semicolon() {
-        // Page field `("Caption"; Rec.Foo)`: the FIRST token before the first
-        // semicolon is a quoted identifier (no integer ID), so the
-        // "no-semicolon-yet" branch returns it directly ("Caption").
+        // Stop before the source expression.
         let (tree, src) = parse_tree(
             "page 50100 \"P\"\n{\n    layout { area(Content) { field(\"Caption\"; Rec.Foo) { } } }\n}",
         );
@@ -782,7 +862,7 @@ report 50102 "R2" { rendering { layout(L) { } } requestpage { layout { } } datas
             .and_then(|kw| kw.parent())
             .and_then(find_parenthesized_block)
             .expect("page field parenthesized_block");
-        let name = extract_field_name_from_paren(paren, src.as_bytes());
+        let (name, _) = extract_field_name_from_paren(paren, src.as_bytes());
         assert_eq!(
             name, "Caption",
             "page field caption (no integer id) is returned before the semicolon"

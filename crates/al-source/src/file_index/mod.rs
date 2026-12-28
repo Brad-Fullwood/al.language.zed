@@ -8,10 +8,16 @@ use al_syntax::IdentifierText;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use al_types::app_json::Target;
 use al_types::regular_file::MAX_APP_JSON_BYTES;
 use dashmap::DashMap;
 
+mod extensions;
+pub use extensions::ExtensionLocation;
 mod gaps;
+mod manifest;
+
+pub use manifest::StagedManifest;
 
 pub use gaps::{incomplete_index_warning, GapReason, IndexGap};
 
@@ -226,10 +232,13 @@ pub struct ObjectEntry {
     pub app_root: Option<PathBuf>,
 }
 
-/// The `app.json` facts the index needs to rank owners of one object name.
+/// Project settings used to resolve declarations in the owning app.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AppIdentity {
     id: String,
+    runtime: Option<(u32, u32)>,
+    target: Target,
+    no_implicit_with: bool,
     dependency_ids: Vec<String>,
     /// `preprocessorSymbols` from `app.json`.
     preprocessor_symbols: std::sync::Arc<[String]>,
@@ -248,12 +257,21 @@ impl AppIdentity {
         let Some(text) = read else {
             return Ok(Self::default());
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return Ok(Self::default());
-        };
+        Ok(Self::parse(&text).unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+        value.as_object()?;
         let (app, _) = al_types::app_json::AppJson::read(&value);
-        Ok(Self {
+        Some(Self {
             id: app.id.to_lowercase(),
+            runtime: app.runtime_version(),
+            target: app.target,
+            no_implicit_with: app
+                .features
+                .iter()
+                .any(|feature| feature.eq_ignore_ascii_case("NoImplicitWith")),
             dependency_ids: app
                 .dependencies
                 .iter()
@@ -305,6 +323,7 @@ pub struct FileIndex {
     /// File path → cached metadata for *every* object declared in the file,
     /// in document order. `object_info` holds the first entry of this list.
     pub object_infos: DashMap<PathBuf, Vec<CachedObjectInfo>>,
+    extensions: extensions::ExtensionIndex,
     /// Parsed files stored as coherent `(text, tree)` pairs. Mutate only via the
     /// implementation methods to keep this cache consistent with `files`.
     pub(crate) file_trees: DashMap<PathBuf, std::sync::Arc<(String, tree_sitter::Tree)>>,
@@ -359,6 +378,7 @@ impl FileIndex {
             racy: dashmap::DashSet::new(),
             object_info: DashMap::new(),
             object_infos: DashMap::new(),
+            extensions: extensions::ExtensionIndex::default(),
             file_trees: DashMap::new(),
             file_symbols: DashMap::new(),
             procedures: DashMap::new(),
@@ -401,6 +421,7 @@ impl FileIndex {
         self.racy.clear();
         self.object_info.clear();
         self.object_infos.clear();
+        self.extensions.replace_with(replacement.extensions);
         self.file_trees.clear();
         self.file_symbols.clear();
         self.procedures.clear();
@@ -549,7 +570,8 @@ impl FileIndex {
                     entry.key().as_os_str().len()
                         + entry.value().iter().map(String::capacity).sum::<usize>()
                 })
-                .sum::<usize>();
+                .sum::<usize>()
+            + self.extensions.tracked_bytes();
         FileIndexMemoryStats {
             source_text_bytes,
             index_bytes,
@@ -902,6 +924,13 @@ impl FileIndex {
         self.replace_file_entries(path, content, &tree);
     }
 
+    /// The caller re-read the indexed source and checked that the entry
+    /// still matches. A first save needs a metadata entry so the next scan
+    /// notices a deletion even if the editor already indexed the exact text.
+    pub fn confirm_disk_source(&self, path: &Path, meta: FileMetadata) {
+        self.record_metadata(path, Some(meta));
+    }
+
     fn record_metadata(&self, path: &Path, meta: Option<FileMetadata>) {
         let meta = meta.or_else(|| FileMetadata::read(path));
         if let Some(m) = meta {
@@ -921,7 +950,24 @@ impl FileIndex {
     ///
     /// Mappings the file no longer declares are removed.
     pub fn add_file_with_tree(&self, path: PathBuf, content: String, tree: tree_sitter::Tree) {
-        self.replace_file_entries(path, content, &tree);
+        // Snapshot the two entries under the same path lock used to publish
+        // them. Their Arcs keep the previous generation alive while we walk
+        // without blocking another writer.
+        let previous = {
+            let _writer = self.lock_path(&path);
+            self.cached_parse_entry(&path)
+                .zip(self.cached_symbol_entry(&path))
+        };
+        let Some((parse, symbols)) = previous else {
+            return self.replace_file_entries(path, content, &tree);
+        };
+        let declarations = FileDeclarations {
+            objects: collect_object_declarations(&tree, &content),
+            symbols: al_syntax::symbols::extract_document_symbols_after_edit(
+                &tree, &content, &parse.1, &parse.0, &symbols,
+            ),
+        };
+        self.publish_declarations(path, content, &tree, declarations);
     }
 
     /// Parse `source`, read from `path` with `metadata` taken before the
@@ -1095,6 +1141,7 @@ impl FileIndex {
             std::sync::Arc::new((content.clone(), tree.clone())),
         );
         let infos = declarations.objects;
+        self.extensions.index(&path, &infos, tree, &content);
         if infos.is_empty() {
             self.object_info.remove(&path);
             self.object_infos.remove(&path);
@@ -1216,6 +1263,7 @@ impl FileIndex {
         self.file_symbols.remove(path);
         self.object_info.remove(path);
         self.object_infos.remove(path);
+        self.extensions.remove_file(path);
         self.remove_procedures_for_file(path);
         if let Some((_, obj_names)) = self.path_to_object.remove(path) {
             for obj_name in obj_names {
@@ -1312,6 +1360,39 @@ impl FileIndex {
         self.app_root_for(file)
             .map(|root| self.app_identity(&root).preprocessor_symbols)
             .unwrap_or_default()
+    }
+
+    /// Runtime of the app owning this file. Use the watched manifest,
+    /// including for a nested app or an open tab with unsaved changes.
+    pub fn runtime_for(&self, file: &Path) -> Option<(u32, u32)> {
+        let root = self.app_root_for(file)?;
+        if let Some(app) = self.apps.get(&root) {
+            return app.runtime;
+        }
+        self.app_identity(&root).runtime
+    }
+
+    /// Compiler target of the nearest app. Without a manifest AL uses Cloud.
+    pub fn target_for(&self, file: &Path) -> Target {
+        let Some(root) = self.app_root_for(file) else {
+            return Target::default();
+        };
+        if let Some(app) = self.apps.get(&root) {
+            return app.target;
+        }
+        self.app_identity(&root).target
+    }
+
+    /// Project default for bare record members. A file can override this
+    /// for individual objects with `#pragma implicitwith`.
+    pub fn no_implicit_with_for(&self, file: &Path) -> bool {
+        let Some(root) = self.app_root_for(file) else {
+            return false;
+        };
+        if let Some(app) = self.apps.get(&root) {
+            return app.no_implicit_with;
+        }
+        self.app_identity(&root).no_implicit_with
     }
 
     fn app_identity(&self, app_root: &Path) -> AppIdentity {
@@ -1488,6 +1569,14 @@ pub fn read_source_file(path: &Path) -> Result<Option<String>, ScanError> {
 /// [`read_source_file`] for a caller that only reads, such as the index. It
 /// also decodes UTF-16 with a byte order mark.
 pub fn read_source(path: &Path) -> Result<Option<SourceText>, ScanError> {
+    Ok(read_source_with_metadata(path)?.map(|(source, _)| source))
+}
+
+/// Include the metadata verified against the bytes, even if a concurrent
+/// save meant reading the file again. A separate stat can see another save.
+pub fn read_source_with_metadata(
+    path: &Path,
+) -> Result<Option<(SourceText, FileMetadata)>, ScanError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1519,7 +1608,7 @@ pub fn read_source(path: &Path) -> Result<Option<SourceText>, ScanError> {
             limit: MAX_AL_FILE_BYTES,
         });
     }
-    read_settled(path, &expected, read_stable_file).map(|(source, _)| Some(source))
+    read_settled(path, &expected, read_stable_file).map(Some)
 }
 
 impl Default for FileIndex {
@@ -1555,15 +1644,20 @@ fn is_skipped_directory(name: &str) -> bool {
 /// index a file the scan leaves out. The file itself is checked when it is
 /// read: [`read_source_file`] refuses anything but a regular file.
 pub fn is_scanned_path(root: &Path, path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("al"))
+        && has_scanned_parent(root, path)
+}
+
+/// Only watch app settings inside the same directory tree as AL sources.
+pub fn is_scanned_manifest(root: &Path, path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "app.json") && has_scanned_parent(root, path)
+}
+
+fn has_scanned_parent(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    if !path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("al"))
-    {
-        return false;
-    }
     let mut directory = root.to_path_buf();
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {

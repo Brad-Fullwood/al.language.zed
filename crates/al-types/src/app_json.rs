@@ -148,13 +148,16 @@ impl AppJson {
         (app, reader.problems)
     }
 
+    /// The major and minor runtime targeted by this app.
+    pub fn runtime_version(&self) -> Option<(u32, u32)> {
+        let mut parts = self.runtime.split('.').map(str::parse::<u32>);
+        Some((parts.next()?.ok()?, parts.next()?.ok()?))
+    }
+
     /// Whether the app is compiled for runtime `major.minor` or a later one.
     pub fn runtime_is_at_least(&self, major: u32, minor: u32) -> bool {
-        let mut parts = self.runtime.split('.').map(str::parse::<u32>);
-        match (parts.next(), parts.next()) {
-            (Some(Ok(own_major)), Some(Ok(own_minor))) => (own_major, own_minor) >= (major, minor),
-            _ => false,
-        }
+        self.runtime_version()
+            .is_some_and(|own| own >= (major, minor))
     }
 
     /// Read `app.json` in `project_root`. `Err` says why no values can be

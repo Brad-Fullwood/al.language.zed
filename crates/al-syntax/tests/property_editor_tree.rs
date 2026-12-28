@@ -220,6 +220,134 @@ proptest! {
     }
 }
 
+/// Change the same argument one keystroke at a time. Shape includes every
+/// field, byte offset and row/column, including text after the edited leaf.
+fn typed_argument_sequence(steps: &[(&str, bool)]) {
+    let symbols = ["LIVE"];
+    let make = |argument: &str| {
+        format!(
+        "codeunit 50100 \"Sales 🧾\"\r\n{{\r\n#if LIVE\r\n    procedure Work()\r\n    begin\r\n        Update('Å', {argument}, Total);\r\n        Check(Total);\r\n    end;\r\n#endif\r\n}}\r\n"
+    )
+    };
+    let mut text = make("IsHandled");
+    let mut tree = AlParser::parse_editor_tree(&text, &symbols, None);
+    for &(argument, token_only) in steps {
+        let next = make(argument);
+        let updated = AlParser::parse_editor_tree(&next, &symbols, Some((&text, tree)));
+        let fresh = AlParser::parse_editor_tree(&next, &symbols, None);
+        assert_eq!(shape(&updated), shape(&fresh), "{next}");
+        // Tree::edit marks the path as changed. Parsing clears that flag.
+        assert_eq!(updated.root_node().has_changes(), token_only, "{next}");
+        (tree, text) = (updated, next);
+    }
+}
+
+#[test]
+fn typed_names_reuse_just_one_leaf_until_the_token_changes_kind() {
+    typed_argument_sequence(&[
+        ("IsHandle", true),
+        ("IsHandled", true),
+        ("XIsHandled", true),
+        ("Flag", true),
+        ("F", true),
+        ("", false),
+        ("I", false),
+        ("Is", false),
+        ("IsH", false),
+        ("IsHa", true),
+        ("IsHandled", true),
+        ("IsHandled or Done", false),
+        ("IsHandled or DoneNow", true),
+        ("IsHandled or ", false),
+        ("IsHandled or Done", false),
+        ("IsHandled", false),
+        ("begin", false),
+        ("Flag", false),
+        ("key", false),
+        ("FieldClass", false),
+        ("Flag2", false),
+        ("42", false),
+        ("42D", false),
+        ("42DT", false),
+        ("Flag", false),
+        ("Ångström", false),
+        ("Ångströms", false),
+    ]);
+}
+
+#[test]
+fn typed_quoted_names_and_strings_keep_unicode_offsets_and_reparse_escapes() {
+    typed_argument_sequence(&[
+        ("\"Sales\"", false),
+        ("\"Sales Header\"", true),
+        ("\"🎯 Header\"", true),
+        ("\"A\"\"B\"", false),
+        ("\"AB\"", false),
+        ("\"\"", true),
+        ("\"Sales Header\"", true),
+        ("\"Sales Header\".Amount", false),
+        ("'It'", false),
+        ("'It is 🎯'", true),
+        ("'It''s 🎯'", false),
+        ("'It is'", false),
+        ("''", true),
+        ("'Å'", true),
+        ("'Å\r\nB'", false),
+        ("'C'", false),
+        ("'Done'", true),
+        ("'Done", false),
+        ("'Done'", false),
+        ("IsHandled", false),
+    ]);
+}
+
+/// An unfinished call in a neighbouring procedure is common during a refactor.
+/// Compare error locations as well as the syntax Zed uses for each new edit.
+#[test]
+fn typing_in_a_clean_body_reuses_leaves_away_from_an_unfinished_call() {
+    let symbols = ["LIVE"];
+    let broken = "local procedure Pending() begin Message('🚧', ); end;";
+    let work = "procedure Work() begin Post(InvoiceReady, \"Ship Qty\", 'Å'); end;";
+    let trigger = "trigger OnRun() begin if Ready then begin Post(InvoiceReady, \"Ship Qty\", 'Å'); end; end;";
+    for (first, second) in [
+        (work, broken),
+        (broken, work),
+        (trigger, broken),
+        (broken, trigger),
+    ] {
+        let mut text = format!(
+            "codeunit 50100 Dispatch\r\n{{\r\n#if LIVE\r\n{first}\r\n{second}\r\n#endif\r\n}}\r\n"
+        );
+        let mut tree = AlParser::parse_editor_tree(&text, &symbols, None);
+        assert!(tree.root_node().has_error());
+        for (from, to, reused) in [
+            ("InvoiceReady", "D", true),
+            ("Post(D,", "Post(Del,", true),
+            ("Del,", "DeliveryAllowed,", true),
+            ("Ship Qty", "Qty 🚚", true),
+            ("'Å'", "'Ångström'", true),
+            ("DeliveryAllowed,", ",", false),
+            ("Post(,", "Post(InvoiceReady,", false),
+            ("'🚧'", "'Waiting'", false),
+            ("'Waiting', )", "'Waiting', true)", false),
+        ] {
+            assert!(text.contains(from));
+            let next = text.replacen(from, to, 1);
+            let edited = AlParser::parse_editor_tree(&next, &symbols, Some((&text, tree)));
+            let fresh = AlParser::parse_quick_with_symbols(&next, &symbols);
+            assert_eq!(shape(&edited), shape(&fresh.tree), "{next}");
+            let errors = AlParser::errors_from_tree(&edited, next.as_bytes());
+            assert!(errors
+                .iter()
+                .map(|e| (&e.message, e.range, e.code))
+                .eq(fresh.errors.iter().map(|e| (&e.message, e.range, e.code))));
+            assert_eq!(edited.root_node().has_changes(), reused, "{next}");
+            (text, tree) = (next, edited);
+        }
+        assert!(!tree.root_node().has_error(), "{text}");
+    }
+}
+
 /// A two-step edit that removes a `#if` line and then restores it, the case
 /// where the scanner state stored in the reused tree is easiest to get wrong.
 #[test]

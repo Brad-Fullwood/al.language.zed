@@ -2,7 +2,12 @@
 //!
 //! Returns all codeunits that implement a given AL interface name.
 
-use al_syntax::IdentifierText;
+use crate::resolution::{
+    type_text::split_last,
+    workspace_objects::{declared_namespace, visible_namespace},
+};
+use al_symbols::model::ObjectKind;
+use al_syntax::{IdentifierText, SyntaxDocumentSymbol};
 use url::Url;
 
 use super::{Location, Position, Range};
@@ -27,18 +32,34 @@ pub fn find_implementations(
     let node = al_syntax::find_node_at_position(&tree, &text, position.into())?;
     let interface_name = super::node_clean_name(node, text.as_bytes())?;
 
-    let interface_lower = interface_name.identifier_key();
+    let namespaces = interface_namespaces(workspace, &interface_name);
+    let caller = super::source_symbols(workspace, uri, &tree, &text);
+    let qualifier = interface_qualifier(node, text.as_bytes());
+    let owner = qualifier
+        .as_deref()
+        .or_else(|| resolve_namespace(&caller, &namespaces));
+    if owner.is_none() && namespaces.len() > 1 {
+        return Some(Vec::new());
+    }
     let mut locations: Vec<Location> = Vec::new();
 
-    let codeunits = workspace
-        .symbols
-        .get_by_kind(al_symbols::model::ObjectKind::Codeunit);
+    let codeunits = workspace.symbols.get_by_kind(ObjectKind::Codeunit);
     for entry in &codeunits {
-        if entry
-            .implements
-            .iter()
-            .any(|iface| iface.identifier_key() == interface_lower)
-        {
+        // Package symbols carry no imports. Only a local declaration can
+        // disambiguate a short name shared by multiple namespaces.
+        let implicit = match namespaces.as_slice() {
+            [] => None,
+            [only] => Some(only.as_str()),
+            _ => Some(entry.namespace.as_str()),
+        };
+        if entry.implements.iter().any(|iface| {
+            // Symbols may store literal dots in an already unquoted name.
+            if iface.is_identifier(&interface_name) {
+                owner.is_none_or(|want| implicit.is_some_and(|ns| ns.is_identifier(want)))
+            } else {
+                matches_interface(iface, &interface_name, owner, implicit)
+            }
+        }) {
             if let Some((file_uri, range)) =
                 super::get_or_create_virtual_file(workspace, entry, None)
             {
@@ -69,10 +90,19 @@ pub fn find_implementations(
         };
         let (file_text, file_tree) = (entry.0.as_str(), &entry.1);
         let skip_range = (current_path.as_ref() == Some(&file_path)).then_some(cursor_range);
-        for range in find_codeunits_implementing_interface(
+        let symbols = if namespaces.len() > 1 {
+            workspace.file_index.cached_symbol_entry(&file_path)
+        } else {
+            None
+        };
+        let implicit = resolve_namespace(
+            symbols.as_deref().map(Vec::as_slice).unwrap_or_default(),
+            &namespaces,
+        );
+        for range in implementing_ranges(
             file_tree,
             file_text,
-            &interface_lower,
+            |raw| matches_interface(raw, &interface_name, owner, implicit),
             skip_range,
         ) {
             if let Ok(file_uri) = Url::from_file_path(&file_path) {
@@ -101,16 +131,97 @@ pub fn find_implementations(
     Some(locations)
 }
 
+/// Walk the parsed name backwards. The raw receiver scanner stops at a
+/// comment, and the first segment can be inside the implements clause.
+fn interface_qualifier(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    use al_syntax::binding::{is_name_node, outermost_name};
+
+    fn previous(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+        std::iter::successors(node.prev_sibling(), |n| n.prev_sibling())
+            .find(|n| n.kind() != "comment")
+    }
+
+    let mut parts = Vec::new();
+    let mut current = outermost_name(node);
+    while let Some(dot) = previous(current).filter(|n| n.utf8_text(source) == Ok(".")) {
+        current = previous(dot)?;
+        if current.kind() == "implements_clause" {
+            current = al_syntax::binding::next_non_comment(current.child(0)?)?;
+        }
+        if !is_name_node(current) {
+            return None;
+        }
+        parts.push(current.utf8_text(source).ok()?);
+    }
+    parts.reverse();
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+/// Collect once per request. Calling object_namespace for every codeunit
+/// would repeat the same index lookups throughout the workspace scan.
+fn interface_namespaces(workspace: &Workspace, name: &str) -> Vec<String> {
+    let index = &workspace.file_index;
+    let mut namespaces: Vec<_> = index
+        .object_paths(name)
+        .into_iter()
+        .filter(|path| {
+            index
+                .object_info_named(path, name, Some("interface"))
+                .is_some()
+        })
+        .filter_map(|path| index.cached_symbol_entry(&path))
+        .map(|symbols| {
+            declared_namespace(&symbols)
+                .unwrap_or_default()
+                .identifier_key()
+        })
+        .collect();
+    namespaces.extend(
+        workspace
+            .symbols
+            .get_by_name(name)
+            .iter()
+            .filter(|entry| entry.kind == ObjectKind::Interface)
+            .map(|entry| entry.namespace.identifier_key()),
+    );
+    namespaces.sort_unstable();
+    namespaces.dedup();
+    namespaces
+}
+
+fn resolve_namespace<'a>(
+    symbols: &'a [SyntaxDocumentSymbol],
+    namespaces: &'a [String],
+) -> Option<&'a str> {
+    match namespaces {
+        [] => None,
+        [only] => Some(only),
+        [first, ..] if first.is_empty() && declared_namespace(symbols).is_none() => Some(""),
+        _ => visible_namespace(symbols, namespaces.iter().map(String::as_str)),
+    }
+}
+
+fn matches_interface(raw: &str, target: &str, owner: Option<&str>, implicit: Option<&str>) -> bool {
+    let (namespace, name) =
+        split_last(raw, ".").map_or((implicit, raw), |(ns, name)| (Some(ns), name));
+    name.unquote_identifier().is_identifier(target)
+        && match (owner, namespace) {
+            (Some(want), Some(ns)) => ns.is_identifier(want),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 /// Every object declaration in the tree whose `implements_clause` names the
 /// interface, in document order.
 ///
 /// A declaration containing `skip_range` is left out: that is the interface
 /// name the cursor sits on. Returning on the first match meant a file with two
 /// implementing codeunits contributed one.
-fn find_codeunits_implementing_interface(
+fn implementing_ranges(
     tree: &tree_sitter::Tree,
     text: &str,
-    interface_lower: &str,
+    matches: impl Fn(&str) -> bool,
     skip_range: Option<tree_sitter::Range>,
 ) -> Vec<Range> {
     let source = text.as_bytes();
@@ -137,7 +248,7 @@ fn find_codeunits_implementing_interface(
             continue;
         }
 
-        if find_implements_clause_match(obj_node, source, interface_lower) {
+        if find_implements_clause_match(obj_node, source, &matches) {
             let ts_range = obj_node.range();
             ranges.push(al_syntax::ts_range_to_syntax(&ts_range, source).into());
         }
@@ -146,32 +257,56 @@ fn find_codeunits_implementing_interface(
     ranges
 }
 
-/// Search direct children of an `object_declaration` node for an `implements_clause`
-/// that names the given interface.
-///
-/// `implements_clause` is always a direct child of `object_declaration`, so a
-/// single-level scan is sufficient — recursion is not needed.
+/// The grammar wraps only the first name in implements_clause. Qualified
+/// suffixes and subsequent comma-separated names are siblings of the clause.
+/// Follow separators only, so incomplete lists retain their complete entries.
 fn find_implements_clause_match(
-    obj_node: tree_sitter::Node<'_>,
+    object: tree_sitter::Node<'_>,
     source: &[u8],
-    interface_lower: &str,
+    matches: &impl Fn(&str) -> bool,
 ) -> bool {
-    for i in 0..obj_node.child_count() {
-        let Some(child) = obj_node.child(i) else {
+    use al_syntax::binding::{is_name_node, next_non_comment};
+
+    let mut cursor = object.walk();
+    for clause in object
+        .children(&mut cursor)
+        .filter(|n| n.kind() == "implements_clause")
+    {
+        let Some(keyword) = clause.child(0) else {
             continue;
         };
-        if child.kind() != "implements_clause" {
+        if !keyword
+            .utf8_text(source)
+            .is_ok_and(|kw| kw.eq_ignore_ascii_case("implements"))
+        {
             continue;
         }
-        for j in 0..child.child_count() {
-            let Some(token) = child.child(j) else {
-                continue;
-            };
-            if let Ok(t) = token.utf8_text(source) {
-                if al_syntax::clean_identifier(t).identifier_key() == interface_lower {
+        let Some(first) = next_non_comment(keyword) else {
+            continue;
+        };
+        let mut name = first.utf8_text(source).unwrap_or_default().to_owned();
+        let mut tail = clause;
+        while let Some(separator) = next_non_comment(tail) {
+            let dot = separator.kind() == "operator" && separator.utf8_text(source) == Ok(".");
+            if !dot && separator.kind() != "comma" {
+                break;
+            }
+            if !dot {
+                if matches(&name) {
                     return true;
                 }
+                name.clear();
+            } else {
+                name.push('.');
             }
+            let Some(part) = next_non_comment(separator).filter(|n| is_name_node(*n)) else {
+                break;
+            };
+            name.push_str(part.utf8_text(source).unwrap_or_default());
+            tail = part;
+        }
+        if matches(&name) {
+            return true;
         }
     }
     false
@@ -387,6 +522,140 @@ mod tests {
             result.is_empty(),
             "no source implements IUnknown, expected no locations"
         );
+    }
+
+    #[test]
+    fn comments_do_not_hide_a_qualified_interface_at_the_cursor() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///proj/Caller.al").unwrap();
+        let src = "namespace Demo.B;\ncodeunit 50100 Caller implements Demo.A. /* note */ IFoo {}";
+        ws.documents.open(uri.clone(), src.to_owned()).unwrap();
+        for ns in ["A", "B"] {
+            ws.file_index.add_file(PathBuf::from(format!("/proj/{ns}.al")),
+                format!("namespace Demo.{ns};\ninterface IFoo {{}}\ncodeunit 5010{} Impl{ns} implements IFoo {{}}", if ns == "A" {1} else {2}));
+        }
+        let found = find_implementations(
+            &ws,
+            &uri,
+            Position {
+                line: 1,
+                character: 52,
+            },
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].uri.as_str(), "file:///proj/A.al");
+    }
+
+    #[test]
+    fn unresolved_short_name_only_matches_unqualified_implementations() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///proj/Caller.al").unwrap();
+        ws.documents
+            .open(uri.clone(), impl_source("Caller", "IFoo"))
+            .unwrap();
+        for (name, iface) in [("First", "A.IFoo"), ("Second", "B.IFoo"), ("Plain", "IFoo")] {
+            ws.file_index.add_file(
+                PathBuf::from(format!("/proj/{name}.al")),
+                impl_source(name, iface),
+            );
+        }
+        let found = find_implementations(&ws, &uri, iface_position("Caller")).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].uri.as_str(), "file:///proj/Plain.al");
+    }
+
+    #[test]
+    fn compiler_package_implemented_interfaces_reach_navigation() {
+        let ws = Workspace::new();
+        let bytes = include_bytes!("../../../al-emit/tests/fixtures/package/alc.app");
+        ws.symbols.load_package_bytes(bytes).unwrap();
+        let uri = Url::parse("file:///proj/Caller.al").unwrap();
+        ws.documents
+            .open(uri.clone(), impl_source("Caller", "IDoc"))
+            .unwrap();
+        let found = find_implementations(&ws, &uri, iface_position("Caller")).unwrap();
+        assert_eq!(found.len(), 1);
+        let source = std::fs::read_to_string(found[0].uri.to_file_path().unwrap()).unwrap();
+        let line = source
+            .lines()
+            .nth(found[0].range.start.line as usize)
+            .unwrap();
+        assert!(line.starts_with("codeunit 50100 \"Doc Cu\""), "{line}");
+    }
+
+    #[test]
+    fn implementations_respect_local_imported_and_explicit_namespaces() {
+        let ws = Workspace::new();
+        let files = [
+            ("A", "namespace Demo.A;\ninterface \"Job Hook\" {}\ninterface IExtra {}"),
+            ("B", "namespace Demo.B;\ninterface \"Job Hook\" {}"),
+            ("Local", "namespace Demo.A;\ncodeunit 50100 \"A Local\" implements \"Job Hook\" {}\ncodeunit 50101 More implements IExtra, \"Job Hook\" {}"),
+            ("Other", "namespace Demo.B;\ncodeunit 50102 Other implements \"Job Hook\" {}"),
+            ("Qualified", "namespace Demo.C;\ncodeunit 50103 \"Explicit A\" implements Demo.A.\"Job Hook\" {}"),
+            ("Imported", "namespace Demo.D;\nusing Demo.A;\ncodeunit 50104 Imported implements \"Job Hook\" {}"),
+            ("Noise", "namespace Demo.A;\n// implements \"Job Hook\"\ncodeunit 50105 Noise { var T: Label 'implements \"Job Hook\"'; }"),
+            ("Ambiguous", "using Demo.A;\nusing Demo.B;\ncodeunit 50106 Both implements \"Job Hook\" {}"),
+        ];
+        let uri = |name: &str| Url::parse(&format!("file:///proj/{name}.al")).unwrap();
+        for (name, src) in files {
+            ws.documents.open(uri(name), src.to_owned()).unwrap();
+            ws.file_index
+                .add_file(uri(name).to_file_path().unwrap(), src.to_owned());
+        }
+        let locations = |file: &str, line, character| {
+            find_implementations(&ws, &uri(file), Position { line, character })
+                .unwrap()
+                .into_iter()
+                .map(|loc| {
+                    (
+                        loc.uri,
+                        loc.range.start.line,
+                        loc.range.start.character,
+                        loc.range.end.line,
+                        loc.range.end.character,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let a = vec![
+            (uri("Imported"), 2, 0, 2, 48),
+            (uri("Local"), 1, 0, 1, 49),
+            (uri("Local"), 2, 0, 2, 52),
+            (uri("Qualified"), 1, 0, 1, 59),
+        ];
+        assert_eq!(locations("A", 1, 12), a);
+        assert_eq!(locations("B", 1, 12), vec![(uri("Other"), 1, 0, 1, 45)]);
+        assert_eq!(locations("Qualified", 1, 47), a[..3]);
+        assert_eq!(locations("A", 2, 12), vec![(uri("Local"), 2, 0, 2, 52)]);
+        assert!(locations("Ambiguous", 2, 35).is_empty());
+    }
+
+    #[test]
+    fn incomplete_list_keeps_complete_names_and_skips_comments() {
+        let src = r#"codeunit 50100 First implements IOne, /* "Not Here" */ "A.B, C", {}"#;
+        let tree = parse(src);
+        for (name, expected) in [("IOne", 1), ("A.B, C", 1), ("Not Here", 0), ("C", 0)] {
+            assert_eq!(
+                find_codeunits_implementing_interface(&tree, src, name, None).len(),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    fn find_codeunits_implementing_interface(
+        tree: &tree_sitter::Tree,
+        text: &str,
+        name: &str,
+        skip: Option<tree_sitter::Range>,
+    ) -> Vec<Range> {
+        implementing_ranges(
+            tree,
+            text,
+            |raw| matches_interface(raw, name, None, None),
+            skip,
+        )
     }
 
     fn parse(src: &str) -> tree_sitter::Tree {

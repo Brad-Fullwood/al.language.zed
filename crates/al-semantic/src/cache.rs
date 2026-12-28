@@ -18,11 +18,17 @@ use super::{BuiltinType, ErrorCodeInfo};
 /// OS NAME_MAX (typically 255). A pathological caller passing a multi-KB
 /// "version" string could otherwise build a filename the OS rejects.
 const MAX_SANITIZED_VERSION_LEN: usize = 64;
-/// Version 3 distinguishes static and instance methods and includes
-/// compiler system options and generic collections.
-const CACHE_SCHEMA_VERSION: u32 = 3;
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn schema_version(kind: &str) -> u32 {
+    // Old built-ins erased collection element types and collapsed overloads
+    // such as Text.Split. Error codes can still use their existing cache.
+    match kind {
+        "builtins" => 6,
+        _ => 5,
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,9 +71,18 @@ fn cache_dir() -> PathBuf {
     root.join("semantic")
 }
 
+// Unidentified installations can contain entirely different compilers.
+// Their live catalogs are safe only for the current bridge instance.
+fn cache_filename(version: &str, name: &str) -> Option<String> {
+    if version.is_empty() || version == "unknown" {
+        return None;
+    }
+    Some(format!("{name}-{}.json", sanitize_version(version)))
+}
+
 fn read_cache<T: DeserializeOwned>(version: &str, name: &str) -> Option<T> {
-    let safe_version = sanitize_version(version);
-    let path = cache_dir().join(format!("{name}-{safe_version}.json"));
+    let filename = cache_filename(version, name)?;
+    let path = cache_dir().join(filename);
     let json = match std::fs::metadata(&path) {
         Ok(metadata) if metadata.len() > MAX_CACHE_BYTES => {
             warn!(path = %path.display(), bytes = metadata.len(), "Oversized {name} cache, will regenerate");
@@ -80,7 +95,7 @@ fn read_cache<T: DeserializeOwned>(version: &str, name: &str) -> Option<T> {
     match json {
         Ok(json) => match serde_json::from_str::<CacheEnvelope<T>>(&json) {
             Ok(envelope)
-                if envelope.schema_version == CACHE_SCHEMA_VERSION
+                if envelope.schema_version == schema_version(name)
                     && envelope.toolchain_version == version
                     && envelope.kind == name =>
             {
@@ -103,7 +118,9 @@ fn read_cache<T: DeserializeOwned>(version: &str, name: &str) -> Option<T> {
 }
 
 fn write_cache<T: Serialize + ?Sized>(version: &str, name: &str, data: &T, count: usize) {
-    let safe_version = sanitize_version(version);
+    let Some(filename) = cache_filename(version, name) else {
+        return;
+    };
     let dir = cache_dir();
     // On Unix, create with 0o700 (owner-only) to mirror the crate::symbols cache:
     // semantic results may include error messages with file paths from the
@@ -130,9 +147,9 @@ fn write_cache<T: Serialize + ?Sized>(version: &str, name: &str, data: &T, count
         return;
     }
 
-    let path = dir.join(format!("{name}-{safe_version}.json"));
+    let path = dir.join(filename);
     let envelope = CacheEnvelope {
-        schema_version: CACHE_SCHEMA_VERSION,
+        schema_version: schema_version(name),
         toolchain_version: version.to_string(),
         kind: name.to_string(),
         data,
@@ -181,31 +198,66 @@ pub fn read_builtins(version: &str) -> Option<Vec<BuiltinType>> {
     bundled_builtins(version)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Catalog {
+    toolchain_version: String,
+    types: Vec<BuiltinType>,
+}
+
+fn bundled_catalog() -> Option<Catalog> {
+    serde_json::from_slice(include_bytes!("../data/builtin_types.json")).ok()
+}
+
+/// Limit the editor's offline function documentation to names available
+/// without a receiver. Keep only names and scope, never apply signatures
+/// from the bundled version to another compiler.
+pub fn documented_global_available(name: &str, target: al_types::app_json::Target) -> bool {
+    use al_types::app_json::Target;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    static SCOPES: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
+        let mut restricted = HashMap::new();
+        if let Some(catalog) = bundled_catalog() {
+            for method in catalog.types.iter().flat_map(BuiltinType::global_methods) {
+                let flag = restricted
+                    .entry(method.name.to_ascii_lowercase())
+                    .or_insert(true);
+                *flag &= method.on_prem_only;
+            }
+        }
+        restricted
+    });
+    SCOPES
+        .get(&name.to_ascii_lowercase())
+        .is_some_and(|restricted| !restricted || target == Target::OnPrem)
+}
+
+/// Built-ins for an editor with no installed compiler. Use the validated
+/// shipped export directly: no installed version exists to key a disk cache.
+pub fn offline_builtins() -> Option<(String, Vec<BuiltinType>)> {
+    let catalog = bundled_catalog()?;
+    super::bridge::validate_builtins(&catalog.types).ok()?;
+    Some((catalog.toolchain_version, catalog.types))
+}
+
 /// The first hover must not queue behind a project compilation on a fresh
 /// install. The compiler used to generate the property catalog also exports
 /// its type signatures. Other toolchains keep using their own live metadata.
 fn bundled_builtins(version: &str) -> Option<Vec<BuiltinType>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Catalog {
-        toolchain_version: String,
-        types: Vec<BuiltinType>,
-    }
-    const CATALOG: &[u8] = include_bytes!("../data/builtin_types.json");
-    let catalog: Catalog = serde_json::from_slice(CATALOG).ok()?;
+    let (pinned, types) = offline_builtins()?;
     // The extension and .NET tool use different package version schemes.
     // Fresh exports of these two builds match byte for byte except for the
     // version label. Scope this exception to both exact builds so moving the
     // catalog pin cannot silently opt a new compiler into old signatures.
     let same_export = matches!(
-        (catalog.toolchain_version.as_str(), version),
+        (pinned.as_str(), version),
         ("18.1.2842859", "18.1.43.24897")
     );
-    if version != catalog.toolchain_version && !same_export {
+    if version != pinned && !same_export {
         return None;
     }
-    super::bridge::validate_builtins(&catalog.types).ok()?;
-    Some(catalog.types)
+    Some(types)
 }
 
 pub fn write_builtins(version: &str, types: &[BuiltinType]) {
@@ -258,7 +310,76 @@ mod tests {
         assert!(text
             .methods
             .iter()
-            .any(|method| method.name == "CopyStr" && method.is_static));
+            .any(|method| method.name == "CopyStr" && method.is_static && !method.on_prem_only));
+        let substring = text.methods.iter().find(|m| m.name == "Substring").unwrap();
+        assert!(!substring.parameters[0].is_optional);
+        assert!(substring.parameters[1].is_optional);
+        let mut split = text
+            .methods
+            .iter()
+            .filter(|m| m.name == "Split")
+            .map(|m| {
+                assert_eq!(m.return_type.as_deref(), Some("List of [Text]"));
+                assert_eq!(m.parameters.len(), 1);
+                (
+                    m.parameters[0].type_name.as_str(),
+                    m.parameters[0].is_params,
+                )
+            })
+            .collect::<Vec<_>>();
+        split.sort_unstable();
+        assert_eq!(
+            split,
+            [
+                ("List of [Char]", false),
+                ("List of [Text]", false),
+                ("Text", true)
+            ]
+        );
+        let headers = types
+            .iter()
+            .find(|ty| ty.name == "HttpHeadersClass")
+            .unwrap();
+        assert!(headers.methods.iter().any(|method| {
+            method.name == "GetValues" && method.parameters[1].type_name == "array[] of Text"
+        }));
+        let file = types.iter().find(|ty| ty.name == "FileClass").unwrap();
+        assert!(file
+            .methods
+            .iter()
+            .any(|method| { method.name == "Exists" && method.is_static && method.on_prem_only }));
+    }
+
+    #[test]
+    fn unidentified_compilers_cannot_share_disk_entries() {
+        // Simulate the shared file a previous install left behind. Use a
+        // unique test kind so this cannot overwrite a developer's catalog.
+        std::fs::create_dir_all(cache_dir()).unwrap();
+        let file = tempfile::Builder::new()
+            .prefix("test-")
+            .suffix("-unknown.json")
+            .tempfile_in(cache_dir())
+            .unwrap();
+        let name = file
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_suffix("-unknown.json")
+            .unwrap();
+        let old = CacheEnvelope {
+            schema_version: schema_version(name),
+            toolchain_version: "unknown".to_owned(),
+            kind: name.to_owned(),
+            data: [42u32],
+        };
+        let payload = serde_json::to_vec(&old).unwrap();
+        std::fs::write(file.path(), &payload).unwrap();
+        let from_another_install = read_cache::<Vec<u32>>("unknown", name);
+        assert_eq!(from_another_install, None);
+        write_cache("unknown", name, &[1u32], 1);
+        assert_eq!(std::fs::read(file.path()).unwrap(), payload);
     }
 
     #[test]
@@ -267,6 +388,7 @@ mod tests {
             name: "Text".to_string(),
             methods: vec![BuiltinMethod {
                 is_static: false,
+                on_prem_only: false,
                 name: "StrLen".to_string(),
                 parameters: vec![],
                 return_type: Some("Integer".to_string()),

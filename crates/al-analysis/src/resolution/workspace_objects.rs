@@ -7,7 +7,6 @@
 //! kind matches.
 
 use al_syntax::IdentifierText;
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use url::Url;
@@ -17,7 +16,7 @@ use al_workspace::Workspace;
 use crate::queries::{AlSymbolKind, Position, Range};
 
 use super::calls::{select_overload, Ambiguous, ProcedureLookup};
-use super::fields::find_workspace_field;
+use super::fields::find_field_under;
 use super::type_text::{extract_doc_comment, extract_return_type, parse_type_expr};
 use super::{ResolvedMember, ResolvedMemberKind, ResolvedType};
 
@@ -35,49 +34,100 @@ pub(crate) fn declared_namespace(symbols: &[al_syntax::SyntaxDocumentSymbol]) ->
         .map(|sym| sym.name.as_str())
 }
 
-/// A receiver's declared type and the name to look up in its source file.
-/// The ordinary index uses unqualified names, including names containing
-/// literal dots. A qualified type must match the declaring namespace too.
-pub(super) fn receiver_object<'a>(
-    workspace: &Workspace,
-    current_uri: Option<&Url>,
-    subtype: &'a str,
-    al_type: &str,
-) -> Option<(PathBuf, Cow<'a, str>)> {
-    if let Some(path) = resolve_object_path(workspace, current_uri, subtype, Some(al_type)) {
-        return Some((path, Cow::Borrowed(subtype)));
+/// A name from the declaring namespace wins over imported names. With
+/// no such declaration, two different matching imports are ambiguous.
+pub(crate) fn visible_namespace<'a, 'n>(
+    symbols: &'a [al_syntax::SyntaxDocumentSymbol],
+    available: impl IntoIterator<Item = &'n str>,
+) -> Option<&'a str> {
+    let current = declared_namespace(symbols);
+    let mut imported: Option<&str> = None;
+    let mut ambiguous = false;
+    for namespace in available {
+        if current.is_some_and(|ns| ns.is_identifier(namespace)) {
+            return current;
+        }
+        if let Some(using) = symbols.iter().find(|symbol| {
+            symbol.kind == al_syntax::SyntaxSymbolKind::Namespace
+                && symbol
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.eq_ignore_ascii_case("using"))
+                && symbol.name.is_identifier(namespace)
+        }) {
+            ambiguous |= imported.is_some_and(|other| !other.is_identifier(namespace));
+            imported = Some(&using.name);
+        }
     }
-    let (namespace, name) = super::type_text::split_last(subtype, ".")?;
-    let name = name.unquote_identifier();
-    let mut owners = workspace
-        .file_index
-        .object_paths(&name)
-        .into_iter()
-        .filter(|path| {
-            workspace
-                .file_index
-                .object_infos_in(path)
-                .iter()
-                .any(|info| {
-                    info.name.is_identifier(&name)
-                        && al_syntax::object_kind_to_al_type(&info.kind)
-                            .eq_ignore_ascii_case(al_type)
-                })
-                && workspace
-                    .file_index
-                    .cached_symbol_entry(path)
-                    .is_some_and(|symbols| {
-                        declared_namespace(&symbols)
-                            .is_some_and(|ns| ns.is_identifier(namespace.trim()))
-                    })
-        });
-    let path = owners.next()?;
-    owners.next().is_none().then_some((path, name))
+    imported.filter(|_| !ambiguous)
 }
 
-/// Every file of `path`'s app and namespace that declares an object `name`
-/// of `al_type`, sorted by path. Two files that declare one object are a
-/// compile error, and the order the index met them in must not pick a winner.
+/// Resolve a short type name against both the live source and dependencies.
+/// Importing a namespace alone does not prove it contains this type.
+pub(crate) fn object_namespace<'a>(
+    workspace: &Workspace,
+    symbols: &'a [al_syntax::SyntaxDocumentSymbol],
+    name: &str,
+    al_type: &str,
+) -> Option<&'a str> {
+    let targets = named_targets(workspace, None, name, al_type);
+    visible_namespace(symbols, targets.iter().map(ObjectTarget::namespace))
+}
+
+/// Both the live workspace and dependencies can export a type with the
+/// same name. Filter the combined set before choosing a source or package.
+/// Keep literal dots in quoted names intact before trying a qualified name.
+pub(super) fn receiver_targets(
+    workspace: &Workspace,
+    caller: Option<&Url>,
+    subtype: &str,
+    keyword: &str,
+) -> Vec<ObjectTarget> {
+    let mut targets = named_targets(workspace, caller, subtype, keyword);
+    if targets.is_empty() && subtype.contains('.') {
+        if let Some((namespace, name)) = super::type_text::split_last(subtype, ".") {
+            targets = named_targets(workspace, caller, &name.unquote_identifier(), keyword);
+            targets.retain(|target| target.namespace().is_identifier(namespace.trim()));
+            return targets;
+        }
+    }
+    // The loader represents package Option values as pseudo-enums. Only
+    // member lookup may use them, and a real type always takes precedence.
+    if targets.is_empty() && keyword.eq_ignore_ascii_case("Enum") {
+        targets.extend(
+            super::members::packages_named(workspace, subtype, keyword)
+                .into_iter()
+                .filter(|entry| entry.synthetic)
+                .map(ObjectTarget::Package),
+        );
+    }
+    if let Some(uri) = caller {
+        restrict_to_visible_namespace(workspace, uri, &mut targets);
+    }
+    targets
+}
+
+/// A page extension inherits Rec and xRec from the page it actually
+/// extends, including when the base is installed only as a symbol package.
+pub(super) fn page_source_table(workspace: &Workspace, uri: &Url, page: &str) -> Option<String> {
+    match receiver_targets(workspace, Some(uri), page, "Page")
+        .into_iter()
+        .next()?
+    {
+        ObjectTarget::Source { path, info, .. } => {
+            let entry = workspace.file_index.cached_parse_entry(&path)?;
+            let object = entry
+                .1
+                .root_node()
+                .named_descendant_for_byte_range(info.range.start_byte, info.range.end_byte)?;
+            al_syntax::binding::object_property(object, entry.0.as_bytes(), "SourceTable")
+        }
+        ObjectTarget::Package(entry) => workspace.symbols.table_property(&entry, "SourceTable"),
+    }
+}
+
+/// Every file in the same app and namespace that declares this object,
+/// sorted by path. Duplicate declarations must not depend on index order.
 pub(crate) fn duplicate_declarations(
     workspace: &Workspace,
     path: &Path,
@@ -132,47 +182,134 @@ pub(crate) fn duplicate_declarations(
     paths
 }
 
-/// Resolve a workspace object reference to its definition, kind-correctly.
-///
-/// The plain [`resolve_workspace_object_definition`] goes through
-/// `file_index.objects`, which is keyed by name only — so when a `table` and a
-/// `page` share a name, whichever was indexed last wins. When the
-/// reference carries an AL type keyword (e.g. `Record Customer` → `Record`,
-/// which denotes a table), scan `object_infos` (keyed by path, listing every
-/// object of every file, not only a file's first) for the entry whose name
-/// matches and whose kind maps to that AL type, and return that one. Falls
-/// back to the name-only resolver when no kind is supplied or no
-/// kind-matching object exists.
-pub(crate) fn resolve_workspace_object_definition_of_type(
+/// Read the caller's live imports only for a name shared across namespaces.
+fn restrict_to_visible_namespace(
     workspace: &Workspace,
-    name: &str,
-    al_type_keyword: Option<&str>,
-) -> Option<(Url, Range)> {
-    if let Some(al_type) = al_type_keyword {
-        let typed = al_insight::calls::indexed_objects(&workspace.file_index)
-            .into_iter()
-            .find(|(_, info)| {
-                info.name.is_identifier(name)
-                    && al_syntax::type_resolver::object_kind_to_al_type(&info.kind)
-                        .eq_ignore_ascii_case(al_type)
-            });
-        if let Some((path, info)) = typed {
-            // A kind match whose file is transiently uncached or whose path
-            // is non-absolute must not abort the whole resolution — fall
-            // through to the name-only resolver below instead of returning
-            // None (which would make go-to-definition yield nothing).
-            if let (Ok(uri), Some((file_source, _tree))) = (
-                Url::from_file_path(&path),
-                workspace.file_index.get_cached_parse(&path),
-            ) {
-                return Some((
-                    uri,
-                    al_syntax::ts_range_to_syntax(&info.range, file_source.as_bytes()).into(),
-                ));
-            }
+    uri: &Url,
+    entries: &mut Vec<ObjectTarget>,
+) {
+    let [first, rest @ ..] = entries.as_slice() else {
+        return;
+    };
+    if rest
+        .iter()
+        .all(|entry| entry.namespace().is_identifier(first.namespace()))
+    {
+        return;
+    }
+    let symbols = al_source::parsing::get_or_parse(&workspace.documents, uri)
+        .map(|(text, tree)| crate::queries::source_symbols(workspace, uri, &tree, &text))
+        .or_else(|| {
+            workspace
+                .file_index
+                .cached_symbol_entry(&uri.to_file_path().ok()?)
+        });
+    if let Some(symbols) = symbols {
+        let owner = visible_namespace(&symbols, entries.iter().map(ObjectTarget::namespace));
+        entries.retain(|entry| owner.is_some_and(|ns| ns.is_identifier(entry.namespace())));
+    }
+}
+
+pub(crate) enum ObjectTarget {
+    Source {
+        path: PathBuf,
+        info: al_source::file_index::CachedObjectInfo,
+        namespace: String,
+    },
+    Package(std::sync::Arc<al_symbols::SymbolEntry>),
+}
+
+impl ObjectTarget {
+    pub(super) fn source(&self) -> Option<(&Path, &al_source::file_index::CachedObjectInfo)> {
+        match self {
+            Self::Source { path, info, .. } => Some((path, info)),
+            Self::Package(_) => None,
         }
     }
-    resolve_workspace_object_definition(workspace, name)
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Source { info, .. } => &info.name,
+            Self::Package(entry) => &entry.name,
+        }
+    }
+
+    fn namespace(&self) -> &str {
+        match self {
+            Self::Source { namespace, .. } => namespace,
+            Self::Package(entry) => &entry.namespace,
+        }
+    }
+}
+
+/// Resolve a declared type once for navigation and hover. The name index
+/// includes all declarations in a multi-object file. Looking through every
+/// object on each click would also make the result depend on index order.
+pub(crate) fn declared_object(
+    workspace: &Workspace,
+    uri: &Url,
+    name: &str,
+    keyword: &str,
+    namespace: Option<&str>,
+) -> Option<ObjectTarget> {
+    let mut targets = named_targets(workspace, Some(uri), name, keyword);
+    if let Some(namespace) = namespace {
+        targets.retain(|target| target.namespace().is_identifier(namespace));
+    } else {
+        restrict_to_visible_namespace(workspace, uri, &mut targets);
+    }
+    targets.into_iter().next()
+}
+
+fn named_targets(
+    workspace: &Workspace,
+    caller: Option<&Url>,
+    name: &str,
+    keyword: &str,
+) -> Vec<ObjectTarget> {
+    let kind = match keyword.to_ascii_lowercase().as_str() {
+        "record" => "table",
+        "testpage" => "page",
+        "testrequestpage" => "report",
+        _ => keyword,
+    };
+    let index = &workspace.file_index;
+    let mut targets = Vec::new();
+    let mut paths = index.object_paths(name);
+    paths.sort_unstable();
+    paths.dedup();
+    for path in paths {
+        if let Some(info) = index.object_info_named(&path, name, Some(kind)) {
+            let namespace = index
+                .cached_symbol_entry(&path)
+                .and_then(|symbols| declared_namespace(&symbols).map(str::to_owned))
+                .unwrap_or_default();
+            targets.push(ObjectTarget::Source {
+                path,
+                info,
+                namespace,
+            });
+        }
+    }
+    targets.extend(
+        super::members::packages_named(workspace, name, keyword)
+            .into_iter()
+            .filter(|entry| !entry.synthetic && !entry.kind.is_extension())
+            .map(ObjectTarget::Package),
+    );
+    // The same code may be included in an app and its test app. Keep the
+    // index's existing preference for the file in the caller's app.
+    if targets.len() > 1 && matches!(targets.first(), Some(ObjectTarget::Source { .. })) {
+        let from = caller.and_then(|uri| uri.to_file_path().ok());
+        let preferred =
+            index.object_path_where(name, from.as_deref(), |k| k.eq_ignore_ascii_case(kind));
+        if let Some(at) = targets.iter().position(|target| {
+            matches!(target, ObjectTarget::Source { path, .. } if Some(path) == preferred.as_ref())
+        }) {
+            targets.swap(0, at);
+        }
+    }
+    targets
 }
 
 pub(crate) fn resolve_workspace_object_definition(
@@ -290,20 +427,16 @@ pub(super) fn workspace_extension_member(
     workspace: &Workspace,
     receiver_type: &str,
     base: &str,
+    targets: &[ObjectTarget],
     member_name: &str,
     lookup: ProcedureLookup,
     caller: Option<Caller<'_>>,
 ) -> Result<Option<ResolvedMember>, Ambiguous> {
-    for (path, object_range) in workspace_extensions_of(workspace, receiver_type, base) {
+    for (path, object_range) in workspace_extensions_of(workspace, receiver_type, base, targets) {
         if let Some(member) =
-            workspace_member(workspace, &path, member_name, lookup, caller, |object| {
-                object.range.start.line as usize == object_range.start_point.row
-            })?
+            workspace_member(workspace, &path, member_name, lookup, caller, object_range)?
         {
-            let lines = object_range.start_point.row..=object_range.end_point.row;
-            if member_line(&member).is_some_and(|line| lines.contains(&line)) {
-                return Ok(Some(member));
-            }
+            return Ok(Some(member));
         }
     }
     Ok(None)
@@ -343,6 +476,27 @@ impl ReceiverSource<'_> {
     }
 }
 
+/// Use the selection point because a file can contain several declarations
+/// on a line, and a symbol's full range can begin with an attribute.
+fn object_symbol<'a>(
+    symbols: &'a [al_syntax::SyntaxDocumentSymbol],
+    text: &str,
+    range: tree_sitter::Range,
+) -> Option<&'a al_syntax::SyntaxDocumentSymbol> {
+    symbols.iter().find(|object| {
+        let row = object.selection_range.start.line as usize;
+        if row < range.start_point.row || row > range.end_point.row {
+            return false;
+        }
+        let col = al_syntax::utf16_col_to_byte_offset(
+            text.lines().nth(row).unwrap_or_default(),
+            object.selection_range.start.character as usize,
+        );
+        let point = tree_sitter::Point { row, column: col };
+        point >= range.start_point && point < range.end_point
+    })
+}
+
 /// Resolve the same base object, extensions and local visibility for
 /// completion and signature help. Read the live index, including edits.
 pub(crate) fn visit_receiver_sources(
@@ -354,31 +508,22 @@ pub(crate) fn visit_receiver_sources(
     let Some(subtype) = receiver.type_subtype.as_deref() else {
         return;
     };
-    let base = receiver_object(
+    let targets = receiver_targets(
         workspace,
         caller.map(|(uri, _)| uri),
         subtype,
         &receiver.type_name,
     );
-    let short_name = base.as_ref().map_or(subtype, |(_, name)| name.as_ref());
-    let caller_path = caller.and_then(|(uri, pos)| Some((uri.to_file_path().ok()?, pos.line)));
-    let base_path = base.as_ref().and_then(|(path, _)| {
-        let owner = workspace
-            .file_index
-            .object_infos_in(path)
-            .into_iter()
-            .filter(|info| {
-                info.name.is_identifier(short_name)
-                    && al_syntax::object_kind_to_al_type(&info.kind)
-                        .eq_ignore_ascii_case(&receiver.type_name)
-            })
-            .min_by_key(|info| info.kind.ends_with("extension"))?;
-        Some((path.clone(), owner.range))
-    });
+    let caller_path = caller.and_then(|(uri, pos)| Some((uri.to_file_path().ok()?, pos)));
+    let base_path = targets
+        .iter()
+        .find_map(ObjectTarget::source)
+        .map(|(path, info)| (path.to_owned(), info.range));
     for (path, range) in base_path.into_iter().chain(workspace_extensions_of(
         workspace,
         &receiver.type_name,
-        short_name,
+        subtype,
+        &targets,
     )) {
         let Some(symbols) = workspace.file_index.cached_symbol_entry(&path) else {
             continue;
@@ -387,24 +532,13 @@ pub(crate) fn visit_receiver_sources(
             continue;
         };
         let (text, tree) = entry.as_ref();
-        let Some(object) = symbols.iter().find(|object| {
-            let row = object.selection_range.start.line as usize;
-            if row < range.start_point.row || row > range.end_point.row {
-                return false;
-            }
-            let col = al_syntax::utf16_col_to_byte_offset(
-                text.lines().nth(row).unwrap_or_default(),
-                object.selection_range.start.character as usize,
-            );
-            let point = tree_sitter::Point { row, column: col };
-            point >= range.start_point && point < range.end_point
-        }) else {
+        let Some(object) = object_symbol(&symbols, text, range) else {
             continue;
         };
-        let external = caller_path.as_ref().is_none_or(|(file, line)| {
+        let external = caller_path.as_ref().is_none_or(|(file, position)| {
             Caller {
                 path: file,
-                line: Some(*line),
+                position: Some(*position),
             }
             .outside(&path, object)
         });
@@ -418,52 +552,51 @@ pub(crate) fn visit_receiver_sources(
     }
 }
 
-/// The workspace extension objects of `base`, as their file and range, in
-/// file and source order. Read from the current file index, which an edit
-/// updates.
-pub(super) fn workspace_extensions_of(
+/// The selected object's decoded name can contain literal dots and quotes.
+/// An extension with a short target name binds it using its own imports.
+fn workspace_extensions_of(
     workspace: &Workspace,
     receiver_type: &str,
     base: &str,
+    targets: &[ObjectTarget],
 ) -> Vec<(PathBuf, tree_sitter::Range)> {
-    let Some(extension_kind) = extension_keyword_for(receiver_type) else {
+    let Some(kind) = extension_keyword_for(receiver_type) else {
         return Vec::new();
     };
-    let base = base.unquote_identifier();
-    let mut candidates: Vec<(PathBuf, tree_sitter::Range)> = workspace
-        .file_index
-        .object_infos
-        .iter()
-        .flat_map(|entry| {
-            let path = entry.key().clone();
-            entry
-                .value()
-                .iter()
-                .filter(|info| info.kind.eq_ignore_ascii_case(extension_kind))
-                .map(|info| (path.clone(), info.range))
-                .collect::<Vec<_>>()
+    let index = &workspace.file_index;
+    let name = targets.first().map_or(base, ObjectTarget::name);
+    let matches = index.extensions_of(name, kind);
+    if matches.is_empty() {
+        return Vec::new();
+    }
+
+    let selected = targets.first().map(ObjectTarget::namespace);
+    let all = named_targets(workspace, None, name, receiver_type);
+    // A workspace without its dependencies can still expose an extension
+    // of an exact short name. An ambiguous receiver cannot pick a winner.
+    let other_namespace =
+        |target: &ObjectTarget| selected.is_none_or(|ns| !target.namespace().is_identifier(ns));
+    let shared = all.iter().any(other_namespace);
+    if shared && (selected.is_none() || targets.iter().any(other_namespace)) {
+        return Vec::new();
+    }
+    matches
+        .into_iter()
+        .filter(|entry| {
+            if !entry.namespace.is_empty() {
+                return selected.is_some_and(|ns| entry.namespace.is_identifier(ns));
+            }
+            if !shared {
+                return true;
+            }
+            let Some(symbols) = index.cached_symbol_entry(&entry.path) else {
+                return false;
+            };
+            let ns = visible_namespace(&symbols, all.iter().map(ObjectTarget::namespace));
+            selected.zip(ns).is_some_and(|(a, b)| a.is_identifier(b))
         })
-        .collect();
-    candidates.sort_by(|(left, left_range), (right, right_range)| {
-        left.cmp(right)
-            .then(left_range.start_byte.cmp(&right_range.start_byte))
-    });
-    candidates.retain(|(path, object_range)| {
-        let Some((content, tree)) = workspace.file_index.get_cached_parse(path) else {
-            return false;
-        };
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-        let extends_base = root
-            .children(&mut cursor)
-            .filter(|object| object.start_byte() == object_range.start_byte)
-            .any(|object| {
-                al_syntax::object_extends_target(object, content.as_bytes())
-                    .is_some_and(|target| target.is_identifier(&base))
-            });
-        extends_base
-    });
-    candidates
+        .map(|entry| (entry.path, entry.range))
+        .collect()
 }
 
 /// The extension keyword for a receiver type: `Record` → `tableextension`.
@@ -477,34 +610,22 @@ fn extension_keyword_for(receiver_type: &str) -> Option<&'static str> {
     }
 }
 
-/// The line a resolved workspace member is declared on.
-fn member_line(member: &ResolvedMember) -> Option<usize> {
-    let range = match &member.kind {
-        ResolvedMemberKind::Variable { range, .. }
-        | ResolvedMemberKind::Procedure { range, .. }
-        | ResolvedMemberKind::Field { range }
-        | ResolvedMemberKind::EnumValue { range } => range.as_ref()?,
-        ResolvedMemberKind::BuiltinMethod { .. } => return None,
-    };
-    Some(range.start.line as usize)
-}
-
-/// Where a member access sits: its file and, when known, its line.
+/// The document and, when known, UTF-16 position of the member access.
 #[derive(Clone, Copy)]
 pub(super) struct Caller<'a> {
     pub(super) path: &'a Path,
-    pub(super) line: Option<u32>,
+    pub(super) position: Option<Position>,
 }
 
 impl Caller<'_> {
-    /// Whether the access sits outside `object`, which `path` declares. A
-    /// file can declare several objects, so with a line the object's range
-    /// decides. Without one, only another file counts as outside.
     fn outside(&self, path: &Path, object: &al_syntax::SyntaxDocumentSymbol) -> bool {
         self.path != path
-            || self
-                .line
-                .is_some_and(|line| line < object.range.start.line || line > object.range.end.line)
+            || self.position.is_some_and(|position| {
+                let start = object.range.start;
+                let end = object.range.end;
+                !((start.line, start.character)..(end.line, end.character))
+                    .contains(&(position.line, position.character))
+            })
     }
 }
 
@@ -514,7 +635,7 @@ pub(super) fn workspace_member(
     member_name: &str,
     lookup: ProcedureLookup,
     caller: Option<Caller<'_>>,
-    in_object: impl Fn(&al_syntax::SyntaxDocumentSymbol) -> bool,
+    range: tree_sitter::Range,
 ) -> Result<Option<ResolvedMember>, Ambiguous> {
     let Some(entry) = workspace.file_index.cached_parse_entry(path) else {
         return Ok(None);
@@ -524,61 +645,61 @@ pub(super) fn workspace_member(
         return Ok(None);
     };
 
-    for symbol in symbols.iter().filter(|object| in_object(object)) {
-        let children = symbol.children.as_deref().unwrap_or_default();
-        let mut named = children
-            .iter()
-            .filter(|child| child.name.is_identifier(member_name));
-        let procedures = named
-            .clone()
-            .filter(|child| crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)));
-        let from_another_object = caller.is_some_and(|caller| caller.outside(path, symbol));
-        if let Some(child) = select_overload(procedures, lookup, from_another_object, |child| {
-            let name =
-                al_syntax::find_node_at_position(tree, content, child.selection_range.start)?;
-            al_syntax::binding::outermost_name(name).parent()
-        })? {
-            return Ok(Some(ResolvedMember {
-                name: child.name.clone(),
-                type_info: child
-                    .detail
-                    .as_deref()
-                    .and_then(extract_return_type)
-                    .map(parse_type_expr),
-                uri: Url::from_file_path(path).ok(),
-                kind: ResolvedMemberKind::Procedure {
-                    range: Some(child.selection_range.into()),
-                    signature: format!(
-                        "{}{}",
-                        child.name,
-                        child.detail.as_deref().unwrap_or_default()
-                    ),
-                    documentation: extract_doc_comment(
-                        content,
-                        child.selection_range.start.line as usize,
-                    ),
-                },
-            }));
-        }
-        if let Some(child) =
-            named.find(|child| AlSymbolKind::from(child.kind) == AlSymbolKind::EnumMember)
-        {
-            return Ok(Some(ResolvedMember {
-                name: child.name.clone(),
-                type_info: Some(ResolvedType {
-                    type_name: "Enum".to_string(),
-                    type_subtype: Some(symbol.name.clone()),
-                }),
-                uri: Url::from_file_path(path).ok(),
-                kind: ResolvedMemberKind::EnumValue {
-                    range: Some(child.selection_range.into()),
-                },
-            }));
-        }
+    let Some(symbol) = object_symbol(&symbols, content, range) else {
+        return Ok(None);
+    };
+    let children = symbol.children.as_deref().unwrap_or_default();
+    let mut named = children
+        .iter()
+        .filter(|child| child.name.is_identifier(member_name));
+    let procedures = named
+        .clone()
+        .filter(|child| crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)));
+    let from_another_object = caller.is_some_and(|caller| caller.outside(path, symbol));
+    if let Some(child) = select_overload(procedures, lookup, from_another_object, |child| {
+        let name = al_syntax::find_node_at_position(tree, content, child.selection_range.start)?;
+        al_syntax::binding::outermost_name(name).parent()
+    })? {
+        return Ok(Some(ResolvedMember {
+            name: child.name.clone(),
+            type_info: child
+                .detail
+                .as_deref()
+                .and_then(extract_return_type)
+                .map(parse_type_expr),
+            uri: Url::from_file_path(path).ok(),
+            kind: ResolvedMemberKind::Procedure {
+                range: Some(child.selection_range.into()),
+                signature: format!(
+                    "{}{}",
+                    child.name,
+                    child.detail.as_deref().unwrap_or_default()
+                ),
+                documentation: extract_doc_comment(
+                    content,
+                    child.selection_range.start.line as usize,
+                ),
+            },
+        }));
+    }
+    if let Some(child) =
+        named.find(|child| AlSymbolKind::from(child.kind) == AlSymbolKind::EnumMember)
+    {
+        return Ok(Some(ResolvedMember {
+            name: child.name.clone(),
+            type_info: Some(ResolvedType {
+                type_name: "Enum".to_string(),
+                type_subtype: Some(symbol.name.clone()),
+            }),
+            uri: Url::from_file_path(path).ok(),
+            kind: ResolvedMemberKind::EnumValue {
+                range: Some(child.selection_range.into()),
+            },
+        }));
     }
 
     let resolver = al_syntax::TypeResolver::new(tree, content);
-    for var in resolver.variables_at(Position::default().into()) {
+    for var in resolver.variables_at(symbol.selection_range.start) {
         if var.scope == al_syntax::VariableScope::Global && var.name.is_identifier(member_name) {
             tracing::debug!(
                 member = %member_name,
@@ -606,16 +727,18 @@ pub(super) fn workspace_member(
         }
     }
 
-    let result =
-        find_workspace_field(content, tree, member_name).map(|(field_type, field_range)| {
-            ResolvedMember {
-                name: member_name.to_string(),
-                type_info: Some(field_type),
-                uri: Url::from_file_path(path).ok(),
-                kind: ResolvedMemberKind::Field {
-                    range: Some(field_range),
-                },
-            }
+    let result = tree
+        .root_node()
+        .named_descendant_for_byte_range(range.start_byte, range.end_byte)
+        .filter(|node| node.range() == range)
+        .and_then(|object| find_field_under(content, object, member_name))
+        .map(|(field_type, field_range)| ResolvedMember {
+            name: member_name.to_string(),
+            type_info: Some(field_type),
+            uri: Url::from_file_path(path).ok(),
+            kind: ResolvedMemberKind::Field {
+                range: Some(field_range),
+            },
         });
 
     match &result {
@@ -637,6 +760,57 @@ pub(super) fn workspace_member(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_extension_and_its_caller_resolve_shared_package_names_in_their_own_scopes() {
+        use crate::resolution::test_support::{resolve_member, table_entry, workspace_with};
+        let mut first = table_entry(50111, "Ledger", vec![]);
+        let mut second = table_entry(50112, "Ledger", vec![]);
+        first.namespace = "Sales.Core".into();
+        second.namespace = "Purchases.Core".into();
+        let ws = workspace_with(vec![first, second]);
+        let caller = Url::parse("file:///proj/Client.al").unwrap();
+        let add = |name: &str, text: &str| {
+            ws.file_index
+                .add_file(PathBuf::from("/proj").join(name), text.to_string());
+        };
+        add(
+            "Client.al",
+            "namespace Jobs; using Sales.Core; codeunit 50110 Client {}",
+        );
+        add("Sales.al", "namespace Addons; using Sales.Core; tableextension 50113 SalesMore extends Ledger { procedure PrintEntry() begin end; }");
+        add("Purchases.al", "namespace Addons; using Sales.Core; tableextension 50114 PurchaseMore extends Purchases.Core.Ledger { procedure ReturnEntry() begin end; }");
+        add("Missing.al", "namespace Addons; tableextension 50115 MissingMore extends Missing.Core.Ledger { procedure BadEntry() begin end; }");
+        let check = |ty: &str, expected: &[&str]| {
+            let receiver = parse_type_expr(ty);
+            let mut names = Vec::new();
+            visit_receiver_sources(
+                &ws,
+                &receiver,
+                Some((&caller, Position::default())),
+                |source| {
+                    names.extend(source.procedures(None).map(|p| p.name.clone()));
+                },
+            );
+            assert_eq!(names, expected, "{ty}");
+            for name in ["PrintEntry", "ReturnEntry", "BadEntry"] {
+                assert_eq!(
+                    resolve_member(&ws, &caller, &receiver, name).is_some(),
+                    expected.contains(&name),
+                    "{ty}.{name}"
+                );
+            }
+        };
+        check("Record Ledger", &["PrintEntry"]);
+        check("Record Purchases.Core.Ledger", &["ReturnEntry"]);
+        check("Record Missing.Core.Ledger", &[]);
+        add(
+            "Client.al",
+            "namespace Jobs; using Sales.Core; using Purchases.Core; codeunit 50110 Client {}",
+        );
+        check("Record Ledger", &[]);
+        check("Record Sales.Core.Ledger", &["PrintEntry"]);
+    }
 
     /// A page extension of page "Customer" and a table extension of table
     /// "Customer" both add a `Refresh`; which one answers depends on the
@@ -677,6 +851,7 @@ codeunit 50103 Helper
             &ws,
             "Page",
             "Customer",
+            &[],
             "Refresh",
             ProcedureLookup::ByName,
             None,
@@ -689,6 +864,7 @@ codeunit 50103 Helper
                 &ws,
                 "Record",
                 "Customer",
+                &[],
                 "Refresh",
                 ProcedureLookup::ByName,
                 None
@@ -702,6 +878,7 @@ codeunit 50103 Helper
                 &ws,
                 "Record",
                 "Customer",
+                &[],
                 "Recalculate",
                 ProcedureLookup::ByName,
                 None
@@ -714,6 +891,7 @@ codeunit 50103 Helper
             &ws,
             "Codeunit",
             "Customer",
+            &[],
             "Refresh",
             ProcedureLookup::ByName,
             None

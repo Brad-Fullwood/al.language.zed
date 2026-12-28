@@ -11,6 +11,7 @@ pub(crate) mod access_path;
 pub(crate) mod calls;
 pub(crate) mod completion;
 pub(crate) mod fields;
+pub(crate) mod globals;
 pub(crate) mod members;
 pub(crate) mod type_text;
 pub(crate) mod workspace_objects;
@@ -31,11 +32,22 @@ pub(crate) use completion::completion_items_for_receiver;
 pub(crate) use completion::{enum_completion_items, CompletionCandidate, CompletionCandidateKind};
 pub(crate) use fields::{field_header_at, find_field_under};
 pub(crate) use members::{
-    resolve_builtin_overloads, resolve_expression_type, resolve_member, resolve_member_at,
+    access_target, resolve_builtin_overloads, resolve_expression_type, resolve_member, AccessTarget,
 };
 pub(crate) use type_text::{extract_doc_comment, format_builtin_signature, format_type_detail};
-pub(crate) use workspace_objects::resolve_workspace_object_definition_of_type;
+pub(crate) use workspace_objects::{resolve_workspace_object_definition, ObjectTarget};
 pub(crate) use xml_doc::format_xml_doc;
+
+/// Resolve scope at the caller, even when the receiver comes from a package.
+pub(crate) fn target_for(
+    workspace: &al_workspace::Workspace,
+    uri: &Url,
+) -> al_types::app_json::Target {
+    uri.to_file_path()
+        .ok()
+        .map(|path| workspace.file_index.target_for(&path))
+        .unwrap_or_default()
+}
 
 /// Re-export from crate::syntax to avoid duplication.
 pub(crate) use al_syntax::utf16_col_to_byte_offset;

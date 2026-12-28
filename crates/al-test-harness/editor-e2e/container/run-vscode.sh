@@ -56,16 +56,10 @@ JSON
 # surface into the same Wayland output, so grim still captures it.
 echo "=== launch VS Code under cage (XWayland, headless) ==="
 export AL_PROBE_FILE="/tmp/proj/$OPEN_FILE" AL_PROBE_STATE=/tmp/vscode-probe.state
-# Positional parameters are intentionally expanded by the isolated child shell.
-# shellcheck disable=SC2016
-cage -- bash -c '
-  /opt/vscode/code --no-sandbox --disable-gpu --disable-workspace-trust --skip-welcome \
-    --ozone-platform=x11 --user-data-dir=/tmp/vsuser --extensions-dir="$1" \
-    --disable-extension github.copilot --disable-extension github.copilot-chat \
-    "$2" "$3"
-  sleep 600
-' _ "$EXTDIR" /tmp/proj "/tmp/proj/$OPEN_FILE" > /tmp/code.log 2>&1 &
-CAGE_PID=$!
+start_cage /opt/vscode/code --no-sandbox --disable-gpu --disable-workspace-trust --skip-welcome \
+  --ozone-platform=x11 --user-data-dir=/tmp/vsuser --extensions-dir="$EXTDIR" \
+  --disable-extension github.copilot --disable-extension github.copilot-chat \
+  /tmp/proj "/tmp/proj/$OPEN_FILE" > /tmp/code.log 2>&1 || { cat /tmp/code.log; exit 1; }
 sock=""
 for _ in {1..25}; do
   for candidate in "$XDG_RUNTIME_DIR"/wayland-*; do
@@ -95,5 +89,5 @@ active=$(probe active_file)
 write_state "$OUT" "${active#/tmp/proj/}" "$(probe symbols)"
 echo "AL_EXT_PRESENT: $(code --extensions-dir="$EXTDIR" --list-extensions 2>/dev/null | grep -c ms-dynamics-smb.al)"
 echo "=== code.log tail ==="; grep -iE "extensionHost|ms-dynamics|error|al " /tmp/code.log | tail -8
-stop_cage "$CAGE_PID"
+stop_cage || { echo "VS Code compositor failed to shut down cleanly"; exit 1; }
 exit "$shot_rc"

@@ -2,6 +2,7 @@
 
 use url::Url;
 
+use super::argument_completions::Scope;
 use super::Position;
 use crate::resolution;
 use al_workspace::Workspace;
@@ -90,7 +91,7 @@ pub fn completions_native(
     let Some(text) = workspace.documents.get_text_arc(uri) else {
         return Ok(Vec::new());
     };
-    if let Some(items) = declaration_items(Some((workspace, uri)), &text, position)? {
+    if let Some(items) = declaration_items(workspace, uri, &text, position, Scope::Workspace)? {
         return Ok(items);
     }
     Ok(expression_items(workspace, uri, &text, position)?.unwrap_or_default())
@@ -100,20 +101,61 @@ pub fn completions_native(
 /// startup. `None` means the caller must wait for the index. An empty list
 /// means the cursor is in a context where suggestions would be incorrect.
 pub fn completions_before_index(
+    workspace: &Workspace,
+    uri: &Url,
     text: &str,
     position: Position,
 ) -> Result<Option<Vec<CompletionEntry>>, al_workspace::WorkspaceStateError> {
-    declaration_items(None, text, position)
+    if let Some(items) = declaration_items(workspace, uri, text, position, Scope::Document)? {
+        return Ok(Some(items));
+    }
+    if !matches!(
+        detect_context(text, position.into()),
+        CompletionContext::Default
+    ) {
+        return Ok(None);
+    }
+    let mut items = super::argument_completions::argument_items(
+        workspace,
+        uri,
+        text,
+        position,
+        Scope::Document,
+    )?;
+    if let Some(items) = &mut items {
+        finalize_completion_items(items);
+    }
+    Ok(items)
+}
+
+/// An editor parse is a hint for where scanning may safely start. Never
+/// parse a document just to provide that hint, or use a tree captured for
+/// a different edit (even if it has the same client version).
+pub(super) fn cached_parse(
+    workspace: &Workspace,
+    uri: &Url,
+    text: &str,
+) -> Option<(std::sync::Arc<String>, tree_sitter::Tree)> {
+    if text.len() < al_syntax::context::MIN_BLOCK_SCAN_BYTES {
+        return None;
+    }
+    let (source, tree) = workspace.documents.get_cached_parse(uri)?;
+    std::ptr::eq(source.as_str(), text).then_some((source, tree))
 }
 
 /// The same dispatch is used with or without the compiler. An empty list
 /// from a declaration or a literal is a complete answer, even after a dot.
 fn declaration_items(
-    index: Option<(&Workspace, &Url)>,
+    workspace: &Workspace,
+    uri: &Url,
     text: &str,
     position: Position,
+    scope: Scope,
 ) -> Result<Option<Vec<CompletionEntry>>, al_workspace::WorkspaceStateError> {
-    let mut items = super::property_completions::property_completions(index, text, position)?;
+    let index = (scope == Scope::Workspace).then_some((workspace, uri));
+    let parsed = cached_parse(workspace, uri, text);
+    let tree = parsed.as_ref().map(|(_, tree)| tree);
+    let mut items = super::property_completions::property_completions(index, text, position, tree)?;
     if let Some(items) = &mut items {
         finalize_completion_items(items);
     }
@@ -141,38 +183,39 @@ fn expression_items(
             if let Some((file_text, tree)) =
                 al_source::parsing::get_or_parse(&workspace.documents, uri)
             {
-                if let Some((receiver_expr, _)) = resolution::receiver_chain_before(text, position)
-                {
-                    if let Some(receiver) = resolution::resolve_expression_type(
+                let site = super::call_context::CallContext::new(
+                    workspace, uri, &file_text, &tree, position,
+                );
+                if let Some(receiver) = site.completion_receiver()? {
+                    let mut lsp_items = resolution::completion::completion_items_at(
                         workspace,
-                        uri,
-                        &file_text,
-                        &tree,
-                        &receiver_expr,
-                        position,
-                    )? {
-                        let mut lsp_items = resolution::completion::completion_items_at(
-                            workspace,
-                            &receiver,
-                            Some((uri, position)),
-                        )?;
-                        // Code[20] has no instance members in the AL catalogue.
-                        // A semantic lookup returns the same empty set, but
-                        // has to compile the project on the first keystroke.
-                        if lsp_items.is_empty()
-                            && resolution::type_text::strip_length(&receiver.type_name)
-                                .eq_ignore_ascii_case("Code")
+                        &receiver,
+                        Some((uri, position)),
+                    )?;
+                    // Code[20] has no instance members in the AL catalogue.
+                    // A semantic lookup returns the same empty set, but
+                    // has to compile the project on the first keystroke.
+                    if lsp_items.is_empty()
+                        && resolution::type_text::strip_length(&receiver.type_name)
+                            .eq_ignore_ascii_case("Code")
+                    {
+                        return Ok(Some(Vec::new()));
+                    }
+                    // `Cust."Lo`: the user already opened the quote, so
+                    // the member goes in bare.
+                    if typed_open_quote(text, position) {
+                        for item in &mut lsp_items {
+                            item.insert_text = None;
+                        }
+                    }
+                    items.extend(lsp_items.into_iter().map(from_lsp_completion));
+                    if !items.is_empty() {
+                        if let Some(mut filtered) =
+                            super::argument_completions::member_value_items(&site, &items)?
                         {
-                            return Ok(Some(Vec::new()));
+                            finalize_completion_items(&mut filtered);
+                            return Ok(Some(filtered));
                         }
-                        // `Cust."Lo`: the user already opened the quote, so
-                        // the member goes in bare.
-                        if typed_open_quote(text, position) {
-                            for item in &mut lsp_items {
-                                item.insert_text = None;
-                            }
-                        }
-                        items.extend(lsp_items.into_iter().map(from_lsp_completion));
                     }
                 }
             }
@@ -198,7 +241,11 @@ fn expression_items(
                         type_name: receiver_expr.clone(),
                         type_subtype: Some(receiver_expr.clone()),
                     });
-                    let mut lsp_items = resolution::enum_completion_items(workspace, &enum_type)?;
+                    let mut lsp_items = resolution::enum_completion_items(
+                        workspace,
+                        &enum_type,
+                        Some((uri, position)),
+                    )?;
                     if typed_open_quote(text, position) {
                         for item in &mut lsp_items {
                             item.insert_text = None;
@@ -212,9 +259,13 @@ fn expression_items(
             items = super::property_completions::type_items(false);
         }
         CompletionContext::Default => {
-            if let Some(mut arguments) =
-                super::argument_completions::argument_items(workspace, uri, text, position)?
-            {
+            if let Some(mut arguments) = super::argument_completions::argument_items(
+                workspace,
+                uri,
+                text,
+                position,
+                Scope::Workspace,
+            )? {
                 finalize_completion_items(&mut arguments);
                 return Ok(Some(arguments));
             }
@@ -264,7 +315,7 @@ pub async fn completions_full(
     let Some(text) = workspace.documents.get_text_arc(uri) else {
         return Ok(Vec::new());
     };
-    if let Some(items) = declaration_items(Some((workspace, uri)), &text, position)? {
+    if let Some(items) = declaration_items(workspace, uri, &text, position, Scope::Workspace)? {
         return Ok(items);
     }
     // A cold compiler can be busy with project diagnostics. Only expression
@@ -420,14 +471,15 @@ pub(super) fn procedure_item(child: &al_syntax::SyntaxDocumentSymbol) -> Complet
     }
 }
 
-pub(super) fn builtin_item(
-    function: &al_syntax::language_data::BuiltinFunction,
-) -> CompletionEntry {
+pub(super) fn builtin_item(function: resolution::globals::Function<'_>) -> CompletionEntry {
     CompletionEntry {
-        label: function.name.clone(),
+        label: function.name().to_owned(),
         kind: CompletionKind::Function,
-        detail: Some(function.signature.clone()),
-        documentation: Some(function.description.clone()).filter(|d| !d.is_empty()),
+        detail: Some(function.signature()),
+        documentation: function
+            .docs()
+            .filter(|d| !d.description.is_empty())
+            .map(|d| d.description.clone()),
         insert_text: None,
         sort_text: None,
     }
@@ -459,16 +511,12 @@ fn add_default_completions(
         let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &file_text);
         let vars = resolver.variables_at(position.into());
         for var in &vars {
-            let subtype = var
-                .type_subtype
-                .as_ref()
-                .map(|s| format!(" \"{}\"", s))
-                .unwrap_or_default();
+            let ty = resolution::type_text::variable_type_detail(var);
             let label = super::scope_label(&var.scope);
             items.push(CompletionEntry {
                 label: var.name.clone(),
                 kind: CompletionKind::Variable,
-                detail: Some(format!("{}{} ({})", var.type_name, subtype, label)),
+                detail: Some(format!("{ty} ({label})")),
                 documentation: None,
                 insert_text: None,
                 sort_text: Some(format!("0_{}", var.name)),
@@ -481,24 +529,15 @@ fn add_default_completions(
     // are already listed above. Type positions offer them through
     // `matching_object_symbols`. Standard route checked: the symbol index search
     // used there; it needs a typed prefix, which a statement start lacks.
-    items.extend(
-        al_syntax::language_data::builtin_functions()
-            .iter()
-            .map(builtin_item),
-    );
+    let builtins = super::signature::builtin_types(workspace)?;
+    let target = resolution::target_for(workspace, uri);
+    items.extend(resolution::globals::functions(&builtins, target).map(builtin_item));
 
     // Static system objects (`Database`, `Session`, `System`, `TaskScheduler`)
     // can start an expression. The bridge lists each as `<Name>Class`, the same
     // convention `resolve_expression_type` uses. Names that are also a type of
     // their own (`Integer`/`IntegerClass`) and instance classes are skipped,
     // so builtin type names that cannot start a statement stay out.
-    let builtins =
-        workspace
-            .builtins
-            .read()
-            .map_err(|_| al_workspace::WorkspaceStateError::Poisoned {
-                component: "builtins",
-            })?;
     for bt in builtins.iter() {
         let Some(stem) = bt.name.strip_suffix("Class") else {
             continue;
@@ -520,7 +559,6 @@ fn add_default_completions(
             sort_text: None,
         });
     }
-    drop(builtins); // release read lock promptly
     Ok(())
 }
 
@@ -529,8 +567,8 @@ fn typed_open_quote(text: &str, position: Position) -> bool {
     let Some(line) = text.lines().nth(position.line as usize) else {
         return false;
     };
-    let before = &line[..al_syntax::utf16_col_to_byte_offset(line, position.character as usize)];
-    al_syntax::context::open_identifier_start(before).is_some()
+    let cursor = al_syntax::utf16_col_to_byte_offset(line, position.character as usize);
+    al_syntax::context::completion_identifier(line, cursor).is_some_and(|name| name.inside_quotes)
 }
 
 /// True when AL requires the name to be written in quotes.
@@ -654,6 +692,34 @@ pub(super) fn from_lsp_completion(item: resolution::CompletionCandidate) -> Comp
 mod tests {
     use super::*;
     use al_workspace::Workspace;
+
+    #[test]
+    fn completion_scans_use_only_the_cached_parse_of_the_captured_buffer() {
+        let ws = Workspace::new();
+        let uri = test_uri();
+        let src = "codeunit 1 A { procedure P() begin Foo(1, 2); end; }";
+        ws.documents.open(uri.clone(), src.to_owned()).unwrap();
+        let (small, _) = al_source::parsing::get_or_parse(&ws.documents, &uri).unwrap();
+        assert!(cached_parse(&ws, &uri, &small).is_none());
+
+        let src = format!(
+            "//{}\n{src}",
+            "x".repeat(al_syntax::context::MIN_BLOCK_SCAN_BYTES)
+        );
+        ws.documents.open(uri.clone(), src.clone()).unwrap();
+        let original = ws.documents.get_text_arc(&uri).unwrap();
+        assert!(cached_parse(&ws, &uri, &original).is_none());
+        al_source::parsing::get_or_parse(&ws.documents, &uri).unwrap();
+        assert!(cached_parse(&ws, &uri, &original).is_some());
+
+        ws.documents.close(&uri);
+        ws.documents
+            .open(uri.clone(), src.replace("Foo", "Other"))
+            .unwrap();
+        let (current, _) = al_source::parsing::get_or_parse(&ws.documents, &uri).unwrap();
+        assert!(cached_parse(&ws, &uri, &original).is_none());
+        assert!(cached_parse(&ws, &uri, &current).is_some());
+    }
 
     fn completions(workspace: &Workspace, uri: &Url, position: Position) -> Vec<CompletionEntry> {
         super::completions_native(workspace, uri, position).unwrap()

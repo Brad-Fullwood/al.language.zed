@@ -6,6 +6,7 @@
 //! apart, for the symbol reference, the method ids and the verifier.
 
 use al_syntax::language_data::nav_type_kind_name;
+use al_syntax::IdentifierText;
 
 /// How deep type arguments nest. Deeper ones are dropped, because each level is
 /// a native call and the source decides the depth.
@@ -26,6 +27,27 @@ impl TypeSubject {
         match self {
             Self::Name(parts) => parts.last().map(String::as_str),
             Self::Id(_) => None,
+        }
+    }
+
+    /// Compare two references to the same kind of object without a symbol
+    /// index. A short name can refer to a qualified name. An id cannot
+    /// disprove a name, and vice versa.
+    pub fn same_object(&self, other: &Self) -> Option<bool> {
+        match (self, other) {
+            (Self::Id(left), Self::Id(right)) => Some(left == right),
+            (Self::Name(left), Self::Name(right)) => {
+                if left
+                    .iter()
+                    .rev()
+                    .zip(right.iter().rev())
+                    .any(|(a, b)| !a.is_identifier(b))
+                {
+                    return Some(false);
+                }
+                (left.len() == right.len()).then_some(true)
+            }
+            _ => None,
         }
     }
 }
@@ -364,7 +386,36 @@ mod tests {
                 VarArgument,
                 Some(true),
             ),
-            ("Record Customer", "Record Vendor", Argument, None),
+            ("Record Customer", "Record Vendor", Assignment, None),
+            ("Record Customer", "Record Vendor", Argument, Some(false)),
+            ("Record Customer", "Record Vendor", VarArgument, Some(false)),
+            ("Record Customer", "Record 18", Argument, None),
+            ("Record Customer", "Record Sales.Customer", Argument, None),
+            ("Record 18", "Record 27", Argument, Some(false)),
+            ("Record Customer", "RecordRef", Argument, Some(true)),
+            ("RecordRef", "Record Customer", Argument, Some(true)),
+            ("Record Customer", "RecordRef", VarArgument, Some(false)),
+            ("RecordRef", "Record Customer", VarArgument, Some(false)),
+            ("ErrorInfo", "ErrorInfo", Argument, Some(true)),
+            ("ErrorInfo", "Text", Argument, Some(false)),
+            ("ErrorInfo", "Date", Argument, Some(false)),
+            ("JsonToken", "JsonObject", Argument, Some(false)),
+            ("JsonObject", "JsonToken", VarArgument, Some(false)),
+            ("Boolean", "JsonObject", VarArgument, Some(false)),
+            ("List of [Integer]", "List of [Date]", Argument, Some(false)),
+            ("List of [Text]", "List of [Text[8]]", Argument, Some(false)),
+            (
+                "List of [Text]",
+                "List of [Text[8]]",
+                VarArgument,
+                Some(false),
+            ),
+            (
+                "List of [Text[8]]",
+                "List of [Text[8]]",
+                Argument,
+                Some(true),
+            ),
             ("Joker", "Text", Argument, None),
             ("Date", "array[2] of Date", Argument, None),
         ] {

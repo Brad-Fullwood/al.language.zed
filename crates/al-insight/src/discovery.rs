@@ -74,6 +74,8 @@ pub struct MatchedSubscriber {
     pub object_kind: String,
     pub object_name: String,
     pub method_name: String,
+    #[serde(skip)]
+    pub target_kind: Option<al_symbols::ObjectKind>,
     pub target_object: String,
     pub target_event: String,
     /// Whether the graph holds a publisher for the named event.
@@ -103,6 +105,7 @@ pub fn subscribers_of(graph: &InsightGraph, query: &str) -> Vec<MatchedSubscribe
                 object_kind,
                 object_name,
                 name,
+                target_kind,
                 target_object,
                 target_event,
                 ..
@@ -121,12 +124,10 @@ pub fn subscribers_of(graph: &InsightGraph, query: &str) -> Vec<MatchedSubscribe
                 object_kind: object_kind.to_string(),
                 object_name: object_name.clone(),
                 method_name: name.clone(),
+                target_kind: *target_kind,
                 target_object: target_object.clone(),
                 target_event: target_event.clone(),
-                resolved: graph
-                    .graph
-                    .edges_directed(idx, Direction::Outgoing)
-                    .any(|edge| *edge.weight() == InsightEdge::SubscribesTo),
+                resolved: graph.subscribed_event(idx).is_some(),
             });
         }
     }

@@ -12,11 +12,9 @@ use url::Url;
 
 use super::call_site;
 use crate::queries::binding::{BindKey, DeclLocCache};
-use crate::queries::definition::DefinitionSource;
+use crate::queries::definition::{visit_procedure_headers, DefinitionSource};
+use crate::queries::events::{event_key, publisher_name, EventKey as MemberKey};
 use crate::queries::pass_rows::Same;
-
-/// `(object kind, object name, member name)`, all folded to lowercase.
-type MemberKey = (String, String, String);
 
 /// The file prefilter only provides a conservative set of possible callers.
 /// Bind exact procedure names even for quoted names and when a generated
@@ -45,11 +43,6 @@ pub(super) fn build_reference_counts(
     // declaration map before reference collection begins.
     let mut member_bindings: HashMap<MemberKey, BindKey> = HashMap::new();
 
-    // One binder for the whole request. `references` and `rename` memoize the
-    // same lookups for the same reason: without it every call site in every
-    // workspace file runs a full go-to-definition query.
-    let mut binder = DeclLocCache::new();
-
     // Two passes, because a subscriber can precede the event it names.
     for_each_source(workspace, current_uri, |uri, text, tree| {
         crate::queries::pass_rows::note(
@@ -68,7 +61,7 @@ pub(super) fn build_reference_counts(
     };
     for_each_source(workspace, current_uri, |uri, text, tree| {
         crate::queries::pass_rows::note(workspace, crate::queries::pass_rows::Work::LensSites, 1);
-        record_file(workspace, uri, text, tree, &mut binder, &members, &mut seen)
+        record_file(workspace, uri, text, tree, &members, &mut seen)
     })?;
 
     Ok(seen.into_iter().map(|(k, v)| (k, v.len())).collect())
@@ -227,20 +220,15 @@ pub(super) fn reference_counts_per_file(
         crate::queries::pass_rows::note(workspace, crate::queries::pass_rows::Work::LensSites, 1);
         let uri = Url::from_file_path(&file.path)
             .map_err(|()| format!("{} is not a file URI", file.path.display()))?;
-        let mut binder = DeclLocCache::new();
         let (text, tree) = &*file.entry;
-        let mut source = DefinitionSource::batch(tree, text);
-        let mut sites = sites_of(text, tree, &members, |range| {
-            let key = binder
-                .bind_in(workspace, &uri, &mut source, range)
-                .map_err(|error| error.to_string())?;
+        let mut sites = sites_of(workspace, &uri, text, tree, &members, |key| {
             // Omit non-declaration positions in a candidate file so
             // their line numbers cannot go stale after a body edit.
-            Ok(match targets.get(&key) {
+            match targets.get(&key) {
                 Some(target) => Some(target.clone()),
                 None if workspace_uris.contains(&key.0) => None,
                 None => Some(Target::Other(key)),
-            })
+            }
         })?;
         let mut distinct = HashSet::new();
         sites.retain(|site| distinct.insert(site.clone()));
@@ -332,25 +320,11 @@ fn declarations_of(file_uri: &Url, text: &str, tree: &tree_sitter::Tree) -> File
         return found;
     }
     let source = text.as_bytes();
-    let mut declarations = Vec::new();
-    al_syntax::walk_tree(tree.root_node(), &mut |node| {
-        if !matches!(
-            node.kind(),
-            "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
-        ) {
+    visit_procedure_headers(tree.root_node(), |node, name_node| {
+        let Ok(name) = name_node.utf8_text(source) else {
             return;
-        }
-        if let Some(name_node) = node.child_by_field_name("name") {
-            if let Ok(name) = name_node.utf8_text(source) {
-                declarations.push((
-                    name_node.range(),
-                    name,
-                    crate::resolution::calls::parameter_counts(node),
-                ));
-            }
-        }
-    });
-    for (name_range, name, arities) in declarations {
+        };
+        let name_range = name_node.range();
         // Attribute the member to the object whose range contains it: a
         // file declaring a table then its card page has members in both.
         let start = name_range.start_byte;
@@ -358,20 +332,22 @@ fn declarations_of(file_uri: &Url, text: &str, tree: &tree_sitter::Tree) -> File
             .iter()
             .find(|object| start >= object.range.start_byte && start < object.range.end_byte)
         else {
-            continue;
+            return;
         };
         // The binder treats a declaration's own name as its canonical
         // location. We already have that exact range from the parse.
         let pos = al_syntax::ts_range_to_syntax(&name_range, source).start;
         let declaration = (file_uri.to_string(), pos.line, pos.character);
-        found.members.push((
-            object.kind.to_lowercase(),
-            object.name.identifier_key(),
-            al_syntax::clean_identifier(name).identifier_key(),
+        found.members.push(event_key(
+            &object.kind,
+            &object.name,
+            &al_syntax::clean_identifier(name),
         ));
         found.keys.push(declaration);
-        found.arities.push(arities);
-    }
+        found
+            .arities
+            .push(crate::resolution::calls::parameter_counts(node));
+    });
     found
 }
 
@@ -397,18 +373,11 @@ fn record_file(
     file_uri: &Url,
     text: &str,
     tree: &tree_sitter::Tree,
-    binder: &mut DeclLocCache,
     member_bindings: &Members<'_, BindKey>,
     seen: &mut Occurrences,
 ) -> Result<(), String> {
     let uri_str = file_uri.to_string();
-    let mut source = DefinitionSource::batch(tree, text);
-    let sites = sites_of(text, tree, member_bindings, |range| {
-        binder
-            .bind_in(workspace, file_uri, &mut source, range)
-            .map(Some)
-            .map_err(|error| error.to_string())
-    })?;
+    let sites = sites_of(workspace, file_uri, text, tree, member_bindings, Some)?;
     for (declaration, line, character) in sites {
         seen.entry(declaration)
             .or_default()
@@ -418,21 +387,26 @@ fn record_file(
 }
 
 /// The call sites and `[EventSubscriber]` arguments of one file, each with
-/// what it binds to, as `(target, line, character)`. `member` maps a
-/// subscriber's `(kind, object, event)` and `bind` a call's name range to the
-/// target. Sites they map to `None` are left out.
+/// what it binds to, as (target, line, character). Both the indexed
+/// and the full walk bind the same declarations, then map the keys to
+/// their respective target representations.
 fn sites_of<T: Clone>(
+    workspace: &Workspace,
+    uri: &Url,
     text: &str,
     tree: &tree_sitter::Tree,
     members: &Members<'_, T>,
-    mut bind: impl FnMut(&tree_sitter::Range) -> Result<Option<T>, String>,
+    map: impl Fn(BindKey) -> Option<T>,
 ) -> Result<Vec<(T, u32, u32)>, String> {
+    let mut source = DefinitionSource::batch(tree, text);
     let source_bytes = text.as_bytes();
     let mut sites = Vec::new();
     let mut call_sites = Vec::new();
     al_syntax::traversal::walk_with_ancestors(tree.root_node(), |node, ancestors| {
         if node.kind() == "attribute" {
-            if let Some((key, line, character)) = event_subscriber_reference(node, source_bytes) {
+            if let Some((key, line, character)) =
+                event_subscriber_reference(workspace, node, source_bytes)
+            {
                 if let Some(target) = members.by_key.get(&key) {
                     sites.push((target.clone(), line, character));
                 }
@@ -447,16 +421,25 @@ fn sites_of<T: Clone>(
                 })
                 && (explicit || crate::resolution::calls::argument_count(node) == Some(0))
             {
-                call_sites.push(node.range());
+                call_sites.push((node.range(), source.direct_call(node, ancestors)));
             }
         }
         true
     });
-    for ts_range in call_sites {
+    let mut binder = DeclLocCache::new();
+    for (ts_range, direct) in call_sites {
         if al_project::cancel::cancelled() {
             return Err(CANCELLED.to_string());
         }
-        if let Some(target) = bind(&ts_range)? {
+        let key = if let Some(declaration) = direct {
+            let pos = al_syntax::ts_range_to_syntax(&declaration, source_bytes).start;
+            (uri.to_string(), pos.line, pos.character)
+        } else {
+            binder
+                .bind_in(workspace, uri, &mut source, &ts_range)
+                .map_err(|error| error.to_string())?
+        };
+        if let Some(target) = map(key) {
             let lsp_range = al_syntax::ts_range_to_syntax(&ts_range, source_bytes);
             sites.push((target, lsp_range.start.line, lsp_range.start.character));
         }
@@ -467,39 +450,15 @@ fn sites_of<T: Clone>(
 /// The `(kind, object, event)` an `[EventSubscriber]` attribute names, and
 /// the range of its event argument.
 fn event_subscriber_reference(
+    workspace: &Workspace,
     node: tree_sitter::Node<'_>,
     source: &[u8],
 ) -> Option<(MemberKey, u32, u32)> {
-    let attr_name = node
-        .child_by_field_name("name")
-        .or_else(|| node.child(0))
-        .and_then(|n| n.utf8_text(source).ok())
-        .unwrap_or("");
-    if !attr_name.trim().eq_ignore_ascii_case("EventSubscriber") {
-        return None;
-    }
-    let mut cursor = node.walk();
-    let arg_list = node
-        .children(&mut cursor)
-        .find(|child| child.kind() == "attribute_argument_list")?;
-    let mut arg_cursor = arg_list.walk();
-    let args: Vec<_> = arg_list
-        .children(&mut arg_cursor)
-        .filter(|child| child.kind() == "attribute_argument")
-        .collect();
-    let (Some(kind_arg), Some(object_arg), Some(event_arg)) =
-        (args.first(), args.get(1), args.get(2))
-    else {
-        return None;
-    };
-    let clean = |arg: &tree_sitter::Node<'_>| {
-        arg.utf8_text(source)
-            .ok()
-            .map(al_syntax::clean_attr_arg)
-            .unwrap_or_default()
-            .identifier_key()
-    };
-    let member_key = (clean(kind_arg), clean(object_arg), clean(event_arg));
-    let range = al_syntax::ts_range_to_syntax(&event_arg.range(), source);
+    let sub = al_syntax::event_subscriber_attribute(node, source)?;
+    let selector = sub.object?.into();
+    let object = publisher_name(workspace, &sub.object_type, &selector)?;
+    let event = sub.event?;
+    let member_key = event_key(&sub.object_type, &object, &event.name);
+    let range = al_syntax::ts_range_to_syntax(&event.range, source);
     Some((member_key, range.start.line, range.start.character))
 }

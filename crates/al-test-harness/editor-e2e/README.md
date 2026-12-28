@@ -22,11 +22,12 @@ stray `pkill` can take down the developer's real editor windows.
 ## Prerequisites
 
 - **podman** (rootless is fine).
-- The `tree-sitter` CLI and Rust's `wasm32-wasip2` target. `drive.sh` rebuilds
-  the gitignored `extension.wasm` component and `grammars/al.wasm` from the
-  current checkout before each Zed run unless you select `--prebuilt`, so stale dev-extension artifacts
-  cannot produce a false pass.
-- `target/debug/al-lsp` (built automatically by `drive.sh` if missing). The
+- The `tree-sitter` CLI and Rust's `wasm32-wasip2` target. Unless you select
+  `--prebuilt`, `drive.sh` builds the extension and grammar under
+  `CARGO_TARGET_DIR` (default `target`). A dev extension linked to the
+  checkout keeps its existing WASM files.
+- `target/debug/al-lsp`. Cargo checks freshness on each Zed run unless
+  `--prebuilt` or `--bin-dir DIR` selects an existing server. The
   host-built Linux binary runs as-is inside the Ubuntu container. `container/run-zed.sh`
   copies it, with `al-explorer`, the bridge and a `BUILD` stamp, into the container Zed's
   extension work dir (`dev/`), the place `make install` writes on a host. The extension does not
@@ -48,14 +49,15 @@ Foundation, Base Application and Application.
    version is 18.0.43.1464, under `tools/net10.0/any`.
 3. Set `AL_PACKAGE_CACHE_PATH` to the symbol folder. The fixture targets BC 28
    or later. The verified run used BC 29.1 packages.
-4. Prepare the semantic build of `al-lsp`, its bridge, and `al-explorer`.
-   For a release check, place the matching binaries and `gen-zed-index` in
-   `target/debug`, the release bridge in
-   `target/debug/build/al-semantic-installed/out/bridge` and the release WASM
-   files in `extension.wasm` and `grammars/al.wasm`. Use a disposable checkout.
+4. For `--prebuilt`, prepare `gen-zed-index` under `target/debug` and a
+   semantic build of `al-lsp` with `bridge/` and `al-explorer` beside it.
+   Use `--bin-dir DIR` to select a staged release instead of `target/debug`.
+   Use `--extension-wasm PATH` to select a separately built component.
+   The default prebuilt files are `extension.wasm` and `grammars/al.wasm`.
 
 From the repository root, run the following with those variables exported.
-Omit `--prebuilt` for the normal rebuild of the two WASM files.
+Omit `--prebuilt` for the normal rebuild. The driver checks the hashes of
+the server, component and grammar copied into Zed against the host inputs.
 
 ```sh
 d=crates/al-test-harness/editor-e2e
@@ -67,7 +69,28 @@ podman build --target zed -t "$AL_ZED_IMAGE" -f "$d/container/Containerfile" "$d
   --out target/toolchain/zed.png
 ```
 
-The source deliberately calls a missing method. The check requires the
+To exercise actual typing, completion acceptance and saving, use the same
+environment with the argument fixture.
+
+```sh
+"$d/drive.sh" --prebuilt --toolchain --symbols "$AL_PACKAGE_CACHE_PATH" \
+  --proj-dir "$d/arguments" --file src/Delivery.Codeunit.al \
+  --keys-file "$d/argument-keys.sh" --no-settings-prompt \
+  --out target/arguments/zed.png
+```
+
+Zed selects an existing value or method, types a prefix, accepts the first
+suggestion and saves. Each of 18 edits must match the entire expected file.
+The same `Del` prefix tests repeated Text, Boolean and Integer arguments.
+Typing `Hea` tests array and dictionary arguments, including replacements
+before a comma. The test also completes a method after `Split(Parts).Get(1)`.
+The last four edits accept calls on `this`, checking the return type, quotes
+and whether an argument list already follows the name, even across a comment.
+The original and final projects must both compile. When the toolchain includes
+CodeCop, the saved project must also be free of AA0008. The output contains the menu
+screenshots, saved source, compiler output and `artifact-accept.log`.
+
+The toolchain fixture deliberately calls a missing method. Its check requires the
 compiler to report AL0132 at line 8, column 24, the semantic bridge to finish,
 and Zed to display both the analyzer error and the Base Application hover for
 table 18. It fails if a package did not load. Inspect `shot-customer.png`,

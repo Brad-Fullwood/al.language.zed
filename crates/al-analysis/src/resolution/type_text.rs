@@ -5,14 +5,27 @@ use super::ResolvedType;
 pub(super) use al_syntax::type_resolver::collection_arguments;
 use al_syntax::IdentifierText;
 
+/// Keep namespace separators distinct from dots in a single AL identifier.
+/// The same text is used by hover, completion and overload matching.
+pub(crate) fn variable_type_detail(variable: &al_syntax::VariableDecl) -> String {
+    if let (true, Some(qualified)) = (variable.subtype_is_qualified, &variable.type_subtype) {
+        return format!("{} {qualified}", variable.type_name);
+    }
+    format_type_detail(&variable.type_name, variable.type_subtype.as_deref())
+}
+
 pub(crate) fn format_type_detail(type_name: &str, subtype: Option<&str>) -> String {
     match subtype {
+        Some(subtype) if subtype.contains('"') => format!(
+            "{type_name} \"{}\"",
+            al_project::scaffold::al_escape_name(subtype)
+        ),
         Some(subtype) if !subtype.is_empty() => format!("{type_name} \"{subtype}\""),
         _ => type_name.to_string(),
     }
 }
 
-pub(super) fn split_last<'a>(value: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+pub(crate) fn split_last<'a>(value: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
     // Split on the last occurrence of `needle` that is NOT inside a quoted
     // identifier, so a `.`/`::` within `"a.b"` is not mistaken for a member
     // separator (which would leave `"a` / `b"` and fail to resolve the
@@ -52,11 +65,18 @@ pub(crate) fn parse_type_expr(value: &str) -> ResolvedType {
         };
     }
     if let Some((name, subtype)) = trimmed.split_once(' ') {
-        let clean_subtype = subtype.trim().trim_matches('"').trim_matches('\'');
+        let subtype = subtype.trim().trim_matches('\'');
+        // Decode an individual quoted identifier once. A qualified name
+        // must keep the quotes around its final component until lookup.
+        let clean_subtype = if subtype.contains('.') && split_last(subtype, ".").is_some() {
+            std::borrow::Cow::Borrowed(subtype)
+        } else {
+            subtype.unquote_identifier()
+        };
         if !clean_subtype.is_empty() {
             return ResolvedType {
                 type_name: name.trim().to_string(),
-                type_subtype: Some(clean_subtype.to_string()),
+                type_subtype: Some(clean_subtype.into_owned()),
             };
         }
     }
@@ -67,19 +87,19 @@ pub(crate) fn parse_type_expr(value: &str) -> ResolvedType {
 }
 
 /// `array[10] of Text` split into its dimensions and its element type.
-pub(super) fn split_array_element(value: &str) -> Option<(&str, &str)> {
-    let lower = value.to_ascii_lowercase();
-    if !lower.starts_with("array[") {
+pub(crate) fn split_array_element(value: &str) -> Option<(&str, &str)> {
+    let (keyword, rest) = value.split_at_checked(5)?;
+    if !keyword.eq_ignore_ascii_case("array") || !rest.trim_start().starts_with('[') {
         return None;
     }
     let close = value.find(']')?;
-    let after = value.get(close + 1..)?.trim_start();
-    let element = after.strip_prefix("of ").or_else(|| {
-        after
-            .get(..3)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("of "))
-            .and_then(|_| after.get(3..))
-    })?;
+    let (of, element) = value.get(close + 1..)?.trim_start().split_at_checked(2)?;
+    if !of.eq_ignore_ascii_case("of")
+        || !element.starts_with(char::is_whitespace)
+        || element.trim().is_empty()
+    {
+        return None;
+    }
     Some((&value[..close + 1], element.trim()))
 }
 
@@ -183,6 +203,22 @@ mod tests {
         let ty = parse_type_expr("Record \"Sales Header\"");
         assert_eq!(ty.type_name, "Record");
         assert_eq!(ty.type_subtype.as_deref(), Some("Sales Header"));
+    }
+
+    #[test]
+    fn qualified_package_name_and_embedded_quote_survive_type_parsing() {
+        for (input, expected) in [
+            (r#"Record "Order ""Line""""#, r#"Order "Line""#),
+            (
+                r#"Record Sales.Core."Order ""Line""""#,
+                r#"Sales.Core."Order ""Line""""#,
+            ),
+        ] {
+            assert_eq!(
+                parse_type_expr(input).type_subtype.as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
@@ -354,17 +390,20 @@ mod tests {
     fn format_builtin_signature_renders_var_prefix_and_return() {
         let method = al_semantic::BuiltinMethod {
             is_static: false,
+            on_prem_only: false,
             name: "Get".into(),
             parameters: vec![
                 al_semantic::MethodParameter {
                     name: "Key".into(),
                     type_name: "Code[20]".into(),
                     is_var: false,
+                    ..Default::default()
                 },
                 al_semantic::MethodParameter {
                     name: "Rec".into(),
                     type_name: "Record".into(),
                     is_var: true,
+                    ..Default::default()
                 },
             ],
             return_type: Some("Boolean".into()),
@@ -378,6 +417,7 @@ mod tests {
     fn format_builtin_signature_no_return() {
         let method = al_semantic::BuiltinMethod {
             is_static: false,
+            on_prem_only: false,
             name: "Init".into(),
             parameters: Vec::new(),
             return_type: None,

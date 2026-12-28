@@ -9,6 +9,7 @@ pub mod audit;
 pub(crate) mod binding;
 pub mod breaking_changes;
 pub mod bulk_fix;
+pub(crate) mod call_context;
 pub mod code_actions;
 pub mod code_lens;
 pub mod completions;
@@ -42,6 +43,7 @@ mod property_completions;
 mod property_completions_tests;
 #[cfg(test)]
 mod property_sweep_tests;
+mod receivers;
 pub mod references;
 pub mod rename;
 pub mod search;
@@ -94,7 +96,7 @@ pub fn node_clean_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Str
 
 /// Signature help and completions must read the same declarations. An
 /// unsaved editor snapshot can be ahead of the last file index publication.
-fn source_symbols(
+pub(crate) fn source_symbols(
     workspace: &al_workspace::Workspace,
     uri: &url::Url,
     tree: &tree_sitter::Tree,
@@ -159,10 +161,7 @@ fn identifier_prefilter(
 /// truncating them to prefixes admits most of a project for `OnBefore`
 /// and `OnAfter`. Aho-Corasick searches for the complete literals together.
 /// Leave Unicode, escaped names and unusually large sets to the binder.
-fn identifier_set_prefilter(
-    workspace: &al_workspace::Workspace,
-    names: &[&str],
-) -> Option<std::sync::Arc<IdentifierFilter>> {
+fn identifier_matcher(names: &[&str]) -> Option<aho_corasick::AhoCorasick> {
     const MAX_NAME_BYTES: usize = 128 * 1024;
     let mut remaining = MAX_NAME_BYTES;
     if names.is_empty() {
@@ -174,6 +173,16 @@ fn identifier_set_prefilter(
         }
         remaining = remaining.checked_sub(name.len())?;
     }
+    aho_corasick::AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build(names)
+        .ok()
+}
+
+fn identifier_set_prefilter(
+    workspace: &al_workspace::Workspace,
+    names: &[&str],
+) -> Option<std::sync::Arc<IdentifierFilter>> {
     // Keep just one matcher per workspace, with no file hits or misses
     // to invalidate. Construct it outside the lock on a cache miss.
     let cache = diagnostics::native_pass_cache(workspace);
@@ -186,10 +195,7 @@ fn identifier_set_prefilter(
     if let Some(previous) = last().as_ref().filter(|filter| filter.matches_names(names)) {
         return Some(std::sync::Arc::clone(previous));
     }
-    let matcher = aho_corasick::AhoCorasick::builder()
-        .ascii_case_insensitive(true)
-        .build(names)
-        .ok()?;
+    let matcher = identifier_matcher(names)?;
     let filter = std::sync::Arc::new(IdentifierFilter {
         names: names.iter().map(|s| (*s).to_owned()).collect(),
         matcher,

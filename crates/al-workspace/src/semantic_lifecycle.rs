@@ -182,7 +182,8 @@ pub const MAX_RESTARTS: u32 = 3;
 /// [`get_or_init_bridge`], so this does not wait for a running analysis.
 pub async fn set_toolchain(workspace: &Workspace, toolchain: al_project::toolchain::AlToolchain) {
     let mut current = workspace.toolchain.write().await;
-    let changed = current.as_ref().is_some_and(|old| {
+    // The first installed compiler also replaces an offline editor catalog.
+    let changed = current.as_ref().is_none_or(|old| {
         old.code_analysis != toolchain.code_analysis || old.version != toolchain.version
     });
     if changed {
@@ -488,6 +489,7 @@ mod tests {
                 methods: vec![
                     BuiltinMethod {
                         is_static: false,
+                        on_prem_only: false,
                         name: "StrLen".to_string(),
                         parameters: vec![],
                         return_type: Some("Integer".to_string()),
@@ -495,17 +497,20 @@ mod tests {
                     },
                     BuiltinMethod {
                         is_static: false,
+                        on_prem_only: false,
                         name: "CopyStr".to_string(),
                         parameters: vec![
                             MethodParameter {
                                 name: "Position".to_string(),
                                 type_name: "Integer".to_string(),
                                 is_var: false,
+                                ..Default::default()
                             },
                             MethodParameter {
                                 name: "Length".to_string(),
                                 type_name: "Integer".to_string(),
                                 is_var: false,
+                                ..Default::default()
                             },
                         ],
                         return_type: Some("Text".to_string()),
@@ -518,6 +523,7 @@ mod tests {
                 name: "Record".to_string(),
                 methods: vec![BuiltinMethod {
                     is_static: false,
+                    on_prem_only: false,
                     name: "FindFirst".to_string(),
                     parameters: vec![],
                     return_type: Some("Boolean".to_string()),
@@ -754,6 +760,7 @@ mod tests {
                 name: "Alpha".to_string(),
                 methods: vec![BuiltinMethod {
                     is_static: false,
+                    on_prem_only: false,
                     name: "Compute".to_string(),
                     parameters: vec![],
                     return_type: Some("Integer".to_string()),
@@ -765,6 +772,7 @@ mod tests {
                 name: "Beta".to_string(),
                 methods: vec![BuiltinMethod {
                     is_static: false,
+                    on_prem_only: false,
                     name: "Compute".to_string(),
                     parameters: vec![],
                     return_type: Some("Decimal".to_string()),

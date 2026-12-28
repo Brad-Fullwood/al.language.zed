@@ -24,8 +24,11 @@ use super::model::SymbolPackage;
 /// fabricated Option-enums that would deserialize as `synthetic: false`
 /// and reappear in search results. Version 2 added `extends_app_id`, which
 /// older caches would load as `None`. Version 3 added `data_item_tables`,
-/// which older caches would load as empty.
-const CACHE_SCHEMA_VERSION: u32 = 3;
+/// which older caches would load as empty. Version 4 reads the compiler's
+/// ImplementedInterfaces list, absent from previously cached codeunits.
+/// Version 5 retains array dimensions and collection type arguments on
+/// variables, parameters and results, previously reduced to bare names.
+const CACHE_SCHEMA_VERSION: u32 = 5;
 /// A cache serializes the already-capped (200 MB) SymbolReference payload plus
 /// a small header. Refuse pathological/corrupt files before allocating them.
 const MAX_CACHE_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -436,13 +439,11 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
 
-    fn make_test_app(dir: &Path, name: &str) -> (PathBuf, SymbolPackage) {
+    fn write_test_app(dir: &Path, name: &str, symbols: &str) -> PathBuf {
         let manifest = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><Package><App Id="test-id" Name="{}" Publisher="Test" Version="1.0.0.0" /></Package>"#,
             name
         );
-        let symbols = r#"{"Tables":[{"Id":1,"Name":"TestTable","Fields":[{"Id":1,"Name":"No.","TypeDefinition":{"Name":"Code"}}]}]}"#;
-
         let mut data = Vec::new();
         data.extend_from_slice(b"NAVX");
         data.extend_from_slice(&1u32.to_le_bytes());
@@ -463,7 +464,12 @@ mod tests {
 
         let app_path = dir.join(format!("{}.app", name));
         fs::write(&app_path, &data).unwrap();
+        app_path
+    }
 
+    fn make_test_app(dir: &Path, name: &str) -> (PathBuf, SymbolPackage) {
+        let symbols = r#"{"Tables":[{"Id":1,"Name":"TestTable","Fields":[{"Id":1,"Name":"No.","TypeDefinition":{"Name":"Code"}}]}]}"#;
+        let app_path = write_test_app(dir, name, symbols);
         let pkg = SymbolPackage {
             app_id: "test-id".to_string(),
             name: name.to_string(),
@@ -528,6 +534,39 @@ mod tests {
         assert_eq!(loaded.objects.len(), 1);
         assert_eq!(loaded.objects[0].name, "TestTable");
         assert_eq!(loaded.objects[0].fields.len(), 1);
+    }
+
+    #[test]
+    fn cache_with_erased_array_shapes_is_rebuilt() {
+        let dir = TempDir::new().unwrap();
+        let cache = SymbolCache::at(dir.path().join("cache"));
+        let symbols = r#"{"Tables":[{"Id":50111,"Name":"Requests","Methods":[
+            {"Name":"Codes","ReturnTypeDefinition":{"Name":"Code[20]","ArrayDimensions":[5]}}
+        ]}]}"#;
+        let path = write_test_app(dir.path(), "Dispatch", symbols);
+        let mut legacy = crate::read_app_file(&path).unwrap();
+        legacy.objects[0].methods[0].return_type = Some("Code[20]".into());
+        cache.save(&path, &legacy).unwrap();
+
+        // Same package fingerprint, but the old reader retained only the element.
+        let cache_path = cache.cache_path_for(&path);
+        let data = fs::read(&cache_path).unwrap();
+        let (mut header, objects) = decode_cache(&data).unwrap();
+        header.schema_version = 4;
+        let json = serde_json::to_vec(&header).unwrap();
+        let mut old = (json.len() as u32).to_le_bytes().to_vec();
+        old.extend(json);
+        old.extend_from_slice(objects);
+        fs::write(cache_path, old).unwrap();
+        assert!(cache.load(&path).is_none());
+
+        let package = crate::read_app_file(&path).unwrap();
+        cache.save(&path, &package).unwrap();
+        let loaded = cache.load(&path).unwrap();
+        assert_eq!(
+            loaded.objects[0].methods[0].return_type.as_deref(),
+            Some("array[5] of Code[20]")
+        );
     }
 
     #[test]

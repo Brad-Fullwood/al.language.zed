@@ -139,7 +139,7 @@ pub struct DocumentStore {
 
 /// The preprocessor symbols of one document and the generation they were set
 /// in. A document with no entry parses with no symbols at generation 0.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct DocumentSymbols {
     symbols: std::sync::Arc<[String]>,
     generation: u64,
@@ -242,32 +242,10 @@ impl DocumentStore {
     /// running now caches its tree through [`Self::cache_tree_parsed_with`],
     /// which refuses a tree of an older generation.
     pub fn set_preprocessor_symbols(&self, uri: &Url, symbols: std::sync::Arc<[String]>) {
-        let changed = match self.preprocessor_symbols.entry(uri.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
-                let changed = entry.get().symbols != symbols;
-                if changed {
-                    *entry.get_mut() = DocumentSymbols {
-                        symbols,
-                        generation: self.next_symbol_generation(),
-                    };
-                }
-                changed
-            }
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                let changed = !symbols.is_empty();
-                let generation = if changed {
-                    self.next_symbol_generation()
-                } else {
-                    0
-                };
-                entry.insert(DocumentSymbols {
-                    symbols,
-                    generation,
-                });
-                changed
-            }
-        };
-        if changed {
+        let mut entry = self.preprocessor_symbols.entry(uri.clone()).or_default();
+        if entry.symbols != symbols {
+            entry.symbols = symbols;
+            entry.generation = self.next_symbol_generation();
             self.trees.remove(uri);
         }
     }
@@ -474,6 +452,13 @@ impl DocumentStore {
             .clone()
     }
 
+    /// A close cannot leave an orphaned lock between checking for the
+    /// document and inserting the lock. Drop the map guard before waiting.
+    pub(crate) fn parse_lock_if_open(&self, uri: &Url) -> Option<Arc<std::sync::Mutex<()>>> {
+        let _document = self.docs.get(uri)?;
+        Some(self.parse_lock(uri))
+    }
+
     pub fn open(&self, uri: Url, text: String) -> Result<(), DocumentMutationError> {
         self.open_with_client_version(uri, text, 0)
     }
@@ -486,20 +471,19 @@ impl DocumentStore {
         client_version: i32,
     ) -> Result<(), DocumentMutationError> {
         self.validate_size(&uri, text.len())?;
-        self.docs.insert(
-            uri.clone(),
-            Document {
-                text: DocumentText::Editable {
-                    rope: Rope::from_str(&text),
-                    normalized: Arc::new(al_syntax::lone_cr_to_lf(text)),
-                },
-                version: 0,
-                client_version,
+        let document = Document {
+            text: DocumentText::Editable {
+                rope: Rope::from_str(&text),
+                normalized: Arc::new(al_syntax::lone_cr_to_lf(text)),
             },
-        );
-        // A reopen keeps version 0, so a tree cached for the previous text
-        // would still pass the version check.
+            version: 0,
+            client_version,
+        };
+        // didOpen restarts the version at zero, so make the replacement
+        // and invalidation indivisible to a reader of the document entry.
+        let entry = self.docs.entry(uri.clone());
         self.trees.remove(&uri);
+        entry.insert(document);
         Ok(())
     }
 
@@ -544,7 +528,9 @@ impl DocumentStore {
     }
 
     fn publish_document(&self, uri: Url, text: DocumentText) -> i32 {
-        let version = match self.docs.entry(uri.clone()) {
+        let entry = self.docs.entry(uri.clone());
+        self.trees.remove(&uri);
+        match entry {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 let document = entry.get_mut();
                 document.text = text;
@@ -559,16 +545,14 @@ impl DocumentStore {
                 });
                 0
             }
-        };
-        self.trees.remove(&uri);
-        version
+        }
     }
 
     /// Close a document and its derived caches.
     ///
     /// Returns `true` only when an open document was actually removed.
     pub fn close(&self, uri: &Url) -> bool {
-        let removed = self.docs.remove(uri).is_some();
+        let entry = self.docs.entry(uri.clone());
         self.trees.remove(uri);
         self.preprocessor_symbols.remove(uri);
         // Evict the parse-coordination lock too. A long-running daemon can open
@@ -576,7 +560,12 @@ impl DocumentStore {
         // locks around forever is a slow memory leak with no benefit, since the
         // lock only matters while the document is open and being parsed.
         self.parse_locks.remove(uri);
-        removed
+        if let dashmap::mapref::entry::Entry::Occupied(document) = entry {
+            document.remove();
+            true
+        } else {
+            false
+        }
     }
 
     /// Move an open document and its derived state to a new URI without
@@ -584,8 +573,9 @@ impl DocumentStore {
     /// last client-supplied LSP version across daemon-side file renames.
     ///
     /// Returns an explicit error when the source is not open or the destination
-    /// is already open. In either case the store is left unchanged.
+    /// is already open. A concurrent open at either path always wins.
     pub fn rename(&self, old_uri: &Url, new_uri: Url) -> Result<(), DocumentMutationError> {
+        use dashmap::mapref::entry::Entry;
         if old_uri == &new_uri {
             return if self.docs.contains_key(old_uri) {
                 Ok(())
@@ -595,44 +585,53 @@ impl DocumentStore {
                 })
             };
         }
+        let conflict = || DocumentMutationError::RenameDestinationOpen {
+            source_uri: Box::new(old_uri.clone()),
+            destination_uri: Box::new(new_uri.clone()),
+        };
         if self.docs.contains_key(&new_uri) {
-            return Err(DocumentMutationError::RenameDestinationOpen {
-                source_uri: Box::new(old_uri.clone()),
-                destination_uri: Box::new(new_uri),
-            });
+            return Err(conflict());
         }
 
-        let Some((_, document)) = self.docs.remove(old_uri) else {
+        // Detach the old caches before letting a fresh didOpen reuse this
+        // URI and version zero. Never lock two entries in the same map:
+        // distinct paths can share a DashMap shard.
+        let Entry::Occupied(source) = self.docs.entry(old_uri.clone()) else {
             return Err(DocumentMutationError::RenameSourceNotOpen {
                 source_uri: old_uri.clone(),
             });
         };
-        match self.docs.entry(new_uri.clone()) {
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(document);
-            }
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                // A concurrent didOpen won the destination between the check
-                // and entry acquisition. Restore the original document rather
-                // than overwriting either editor state.
-                self.docs.insert(old_uri.clone(), document);
-                return Err(DocumentMutationError::RenameDestinationOpen {
-                    source_uri: Box::new(old_uri.clone()),
-                    destination_uri: Box::new(new_uri),
-                });
-            }
-        }
+        let symbols = self.preprocessor_symbols.remove(old_uri);
+        let tree = self.trees.remove(old_uri);
+        let lock = self.parse_locks.remove(old_uri);
+        let document = source.remove();
 
-        if let Some((_, tree)) = self.trees.remove(old_uri) {
-            self.trees.insert(new_uri.clone(), tree);
+        let (target, result) = match self.docs.entry(new_uri.clone()) {
+            Entry::Vacant(entry) => (entry, Ok(())),
+            Entry::Occupied(open) => {
+                drop(open);
+                // The destination was opened during the move. Restore the
+                // source unless it too has been reopened in the meantime.
+                let Entry::Vacant(entry) = self.docs.entry(old_uri.clone()) else {
+                    return Err(conflict());
+                };
+                (entry, Err(conflict()))
+            }
+        };
+        let uri = target.key();
+        // An absent symbol set means the tree was parsed with no symbols.
+        // Replace any pre-existing settings at the target, so assigning
+        // those settings again invalidates the moved tree when necessary.
+        let mut settings = self.preprocessor_symbols.entry(uri.clone()).or_default();
+        *settings = symbols.map(|(_, value)| value).unwrap_or_default();
+        if let Some((_, tree)) = tree {
+            self.trees.insert(uri.clone(), tree);
         }
-        if let Some((_, symbols)) = self.preprocessor_symbols.remove(old_uri) {
-            self.preprocessor_symbols.insert(new_uri.clone(), symbols);
+        if let Some((_, lock)) = lock {
+            self.parse_locks.insert(uri.clone(), lock);
         }
-        if let Some((_, lock)) = self.parse_locks.remove(old_uri) {
-            self.parse_locks.insert(new_uri, lock);
-        }
-        Ok(())
+        target.insert(document);
+        result
     }
 
     /// Prefer `get_text_arc` on hot paths to avoid deep-copying large file content.
@@ -824,74 +823,75 @@ impl DocumentStore {
         Ok((text, doc.version))
     }
 
-    /// Return the cached parse tree if the version matches the current document version.
-    pub fn get_cached_tree(&self, uri: &Url) -> Option<tree_sitter::Tree> {
-        let stamp = self.next_tree_stamp();
-        let doc_version = self.docs.get(uri)?.version;
-        let mut cached = self.trees.get_mut(uri)?;
-        if cached.version == doc_version {
-            cached.last_access = stamp;
-            Some(cached.tree.clone())
-        } else {
-            None
-        }
+    /// Read both halves under the document guard. Two lifetimes of the
+    /// same URI can have identical internal and client version numbers.
+    pub fn get_cached_parse(&self, uri: &Url) -> Option<(Arc<String>, tree_sitter::Tree)> {
+        let document = self.docs.get(uri)?;
+        let tree = self.tree_for_version(uri, document.version)?;
+        Some((document.text.shared(), tree))
     }
 
-    /// Return the cached parse tree only if it matches **both** the live
-    /// document version and the caller's `expected_version`.
-    ///
-    /// `get_cached_tree` validates against the live version alone, which lets a
-    /// caller pair a tree for a newer version with text it captured at an older
-    /// version (a TOCTOU race against `apply_changes`). Callers that hold an
-    /// `Arc<String>` captured at a known version use this to ensure the returned
-    /// tree was parsed against *that same* text.
+    pub fn get_cached_tree(&self, uri: &Url) -> Option<tree_sitter::Tree> {
+        let document = self.docs.get(uri)?;
+        self.tree_for_version(uri, document.version)
+    }
+
+    /// Check a version within one open document. Readers that also need
+    /// the text should use [Self::get_cached_parse] to cover close and reopen.
     pub fn get_cached_tree_at_version(
         &self,
         uri: &Url,
         expected_version: i32,
     ) -> Option<tree_sitter::Tree> {
-        let stamp = self.next_tree_stamp();
-        let doc_version = self.docs.get(uri)?.version;
-        let mut cached = self.trees.get_mut(uri)?;
-        if cached.version == doc_version && cached.version == expected_version {
-            cached.last_access = stamp;
-            Some(cached.tree.clone())
-        } else {
-            None
+        let document = self.docs.get(uri)?;
+        if document.version != expected_version {
+            return None;
         }
+        self.tree_for_version(uri, expected_version)
     }
 
-    /// Bounded by [`set_max_cached_trees`](Self::set_max_cached_trees): after
-    /// inserting, the least-recently-used trees are evicted
-    /// if the cache exceeds its cap, so a long-running daemon that opens many
-    /// files cannot accumulate parse trees without limit.
+    // Hold the document guard until the cached tree has been cloned.
+    fn tree_for_version(&self, uri: &Url, version: i32) -> Option<tree_sitter::Tree> {
+        let mut cached = self.trees.get_mut(uri)?;
+        if cached.version != version {
+            return None;
+        }
+        cached.last_access = self.next_tree_stamp();
+        Some(cached.tree.clone())
+    }
+
+    /// Publish a synchronous parse under the workspace generation write
+    /// guard. Asynchronous parses must use [Self::cache_tree_parsed_with].
     pub fn cache_tree(&self, uri: &Url, version: i32, tree: tree_sitter::Tree) {
-        let stamp = self.next_tree_stamp();
-        self.trees.insert(
-            uri.clone(),
-            CachedTree {
-                version,
-                tree,
-                last_access: stamp,
-            },
-        );
+        let Some(document) = self.docs.get(uri) else {
+            return;
+        };
+        if document.version != version {
+            return;
+        }
+        self.insert_tree(uri, version, tree);
+        drop(document);
         self.evict_trees_over_cap();
     }
 
-    /// [`Self::cache_tree`] for a tree parsed with the symbols of
-    /// `symbol_generation`. The tree is dropped when the document's symbols
-    /// changed since they were read. The check and the insert run under the
-    /// document's symbol entry lock, so a concurrent
-    /// [`Self::set_preprocessor_symbols`] either sees the tree and removes it or
-    /// runs after the check has refused it.
+    /// A background parse can finish well after an edit, close,
+    /// reopen or preprocessor change. Verify the exact buffer and symbols
+    /// while publishing. The lock order is document, symbols, then tree.
     pub fn cache_tree_parsed_with(
         &self,
         uri: &Url,
+        text: &Arc<String>,
         version: i32,
         symbol_generation: u64,
         tree: tree_sitter::Tree,
     ) {
         {
+            let Some(document) = self.docs.get(uri) else {
+                return;
+            };
+            if document.version != version || !Arc::ptr_eq(&document.text.shared(), text) {
+                return;
+            }
             let entry = self.preprocessor_symbols.entry(uri.clone());
             let current = match &entry {
                 dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().generation,
@@ -900,21 +900,22 @@ impl DocumentStore {
             if current != symbol_generation {
                 return;
             }
-            let stamp = self.next_tree_stamp();
-            self.trees.insert(
-                uri.clone(),
-                CachedTree {
-                    version,
-                    tree,
-                    last_access: stamp,
-                },
-            );
+            self.insert_tree(uri, version, tree);
         }
         self.evict_trees_over_cap();
     }
 
-    /// Number of cached parse trees. Test-only accessor used to assert the
-    /// LRU cap bounds cache growth.
+    fn insert_tree(&self, uri: &Url, version: i32, tree: tree_sitter::Tree) {
+        self.trees.insert(
+            uri.clone(),
+            CachedTree {
+                version,
+                tree,
+                last_access: self.next_tree_stamp(),
+            },
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn cached_trees_len(&self) -> usize {
         self.trees.len()
@@ -1096,14 +1097,15 @@ mod tests {
         let version = store.get_version(&uri).unwrap();
         let (symbols, generation) = store.preprocessor_symbols_with_generation(&uri);
         assert!(symbols.is_empty());
-        let tree = parse_al(&store.get_text(&uri).unwrap());
+        let text = store.get_text_arc(&uri).unwrap();
+        let tree = parse_al(&text);
 
         store.set_preprocessor_symbols(&uri, vec!["CLEAN24".to_string()].into());
-        store.cache_tree_parsed_with(&uri, version, generation, tree.clone());
+        store.cache_tree_parsed_with(&uri, &text, version, generation, tree.clone());
         assert!(store.get_cached_tree_at_version(&uri, version).is_none());
 
         let (_, current) = store.preprocessor_symbols_with_generation(&uri);
-        store.cache_tree_parsed_with(&uri, version, current, tree);
+        store.cache_tree_parsed_with(&uri, &text, version, current, tree);
         assert!(store.get_cached_tree_at_version(&uri, version).is_some());
     }
 
@@ -1123,6 +1125,30 @@ mod tests {
         store.set_preprocessor_symbols(&uri, vec!["A".to_string()].into());
         assert_eq!(store.preprocessor_symbols_with_generation(&uri).1, first);
         assert_ne!(first, 0);
+    }
+
+    #[test]
+    fn rename_does_not_pair_an_unconditional_parse_with_destination_symbols() {
+        let store = DocumentStore::new();
+        let old = test_uri("standalone");
+        let new = test_uri("project");
+        let project_symbols: Arc<[String]> = vec!["PROJECT".to_string()].into();
+        let code = "codeunit 50100 Moved\n{\n#if PROJECT\n    procedure InProject() begin end;\n#endif\n}\n";
+        store.open(old.clone(), code.into()).unwrap();
+        let has_method = |uri: &Url| {
+            let (_, tree) = crate::parsing::get_or_parse(&store, uri).unwrap();
+            tree.root_node().to_sexp().contains("procedure_declaration")
+        };
+        assert!(!has_method(&old));
+
+        // A URI can have project settings before it has an open document.
+        store.set_preprocessor_symbols(&new, project_symbols.clone());
+        store.rename(&old, new.clone()).unwrap();
+        store.set_preprocessor_symbols(&new, project_symbols);
+        assert!(
+            has_method(&new),
+            "the new project's branch should be active"
+        );
     }
 
     #[test]
@@ -1170,6 +1196,97 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&al_syntax::parser::language()).unwrap();
         parser.parse(src, None).unwrap()
+    }
+
+    /// Two editor lifetimes can both be version zero. Finish the original
+    /// parse explicitly after didClose and didOpen, without relying on timing.
+    #[test]
+    fn late_parse_after_reopen_cannot_pair_old_syntax_with_new_text() {
+        let store = DocumentStore::new();
+        let uri = test_uri("reopened");
+        store
+            .open(
+                uri.clone(),
+                "codeunit 50100 Old { procedure Gone() begin end; }".into(),
+            )
+            .unwrap();
+        let (text, version) = store.get_text_and_version(&uri).unwrap();
+        let (_, generation) = store.preprocessor_symbols_with_generation(&uri);
+        let old = parse_al(&text);
+
+        assert!(store.close(&uri));
+        let replacement = "codeunit 50101 NewBuffer { }";
+        store.open(uri.clone(), replacement.into()).unwrap();
+        assert_eq!(store.get_version(&uri), Some(version));
+        store.cache_tree_parsed_with(&uri, &text, version, generation, old);
+
+        let (live, tree) = crate::parsing::get_or_parse(&store, &uri).unwrap();
+        assert_eq!(live.as_str(), replacement);
+        assert_eq!(tree.root_node().end_byte(), live.len());
+        assert_eq!(
+            tree.root_node().to_sexp(),
+            parse_al(replacement).root_node().to_sexp()
+        );
+    }
+
+    #[test]
+    fn late_parse_cannot_replace_a_tree_for_an_edited_or_reopened_buffer() {
+        for reopen in [false, true] {
+            let store = DocumentStore::new();
+            let uri = test_uri("edited");
+            store
+                .open(uri.clone(), "codeunit 50100 Old { }".into())
+                .unwrap();
+            let (text, version) = store.get_text_and_version(&uri).unwrap();
+            let (_, generation) = store.preprocessor_symbols_with_generation(&uri);
+            let old = parse_al(&text);
+            let replacement = "codeunit 50100 Current { procedure Keep() begin end; }";
+            if reopen {
+                store.open(uri.clone(), replacement.into()).unwrap();
+            } else {
+                store
+                    .apply_changes(
+                        &uri,
+                        &[TextChange {
+                            range: None,
+                            text: replacement.into(),
+                        }],
+                    )
+                    .unwrap();
+            }
+            let (_, current) = crate::parsing::get_or_parse(&store, &uri).unwrap();
+            store.cache_tree_parsed_with(&uri, &text, version, generation, old);
+            let retained = store
+                .get_cached_tree(&uri)
+                .expect("newer tree remains cached");
+            assert_eq!(
+                retained.root_node().to_sexp(),
+                current.root_node().to_sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn late_parse_of_a_closed_buffer_cannot_evict_a_live_file() {
+        let store = DocumentStore::new();
+        store.set_max_cached_trees(Some(1));
+        let uri = test_uri("closed");
+        store
+            .open(uri.clone(), "codeunit 50100 Old { }".into())
+            .unwrap();
+        let (text, version) = store.get_text_and_version(&uri).unwrap();
+        let (_, generation) = store.preprocessor_symbols_with_generation(&uri);
+        let old = parse_al(&text);
+        assert!(store.close(&uri));
+
+        let live = test_uri("live");
+        store
+            .open(live.clone(), "codeunit 50101 Live { }".into())
+            .unwrap();
+        crate::parsing::get_or_parse(&store, &live).unwrap();
+        store.cache_tree_parsed_with(&uri, &text, version, generation, old);
+        assert!(store.get_cached_tree(&live).is_some());
+        assert_eq!(store.cached_trees_len(), 1);
     }
 
     #[test]

@@ -1843,10 +1843,7 @@ pub struct PreviousParse {
 
 impl PreviousParse {
     pub fn capture(workspace: &Workspace, uri: &url::Url) -> Option<Self> {
-        let (text, version) = workspace.documents.get_text_and_version(uri)?;
-        let tree = workspace
-            .documents
-            .get_cached_tree_at_version(uri, version)?;
+        let (text, tree) = workspace.documents.get_cached_parse(uri)?;
         let symbols = workspace.documents.preprocessor_symbols(uri);
         Some(Self {
             text,
@@ -1854,6 +1851,30 @@ impl PreviousParse {
             symbols,
         })
     }
+}
+
+/// Under the generation write guard, give the editor both parts of the
+/// indexed parse. Call only after matching the open text or indexing its
+/// overlay. The tree alone cannot tell a reparse which symbols were active.
+pub fn reuse_indexed_parse(
+    workspace: &Workspace,
+    index: &FileIndex,
+    uri: &url::Url,
+    path: &Path,
+) -> bool {
+    let (Some(entry), Some(version)) = (
+        index.cached_parse_entry(path),
+        workspace.documents.get_version(uri),
+    ) else {
+        return false;
+    };
+    workspace
+        .documents
+        .set_preprocessor_symbols(uri, index.preprocessor_symbols_for(path));
+    workspace
+        .documents
+        .cache_tree(uri, version, entry.1.clone());
+    true
 }
 
 /// Update workspace index and document cache when a file is opened or changed.
@@ -2290,6 +2311,8 @@ pub struct StagedDiskChange {
 
 enum StagedRead {
     Unchanged,
+    Confirmed(al_source::file_index::FileMetadata),
+    Manifest(al_source::file_index::StagedManifest),
     Source(al_source::file_index::StagedSource),
     Removed,
     Unread(al_source::file_index::ScanError),
@@ -2303,30 +2326,117 @@ pub fn stage_disk_changes(
 ) -> Vec<StagedDiskChange> {
     changes
         .into_iter()
-        .map(|(path, deleted)| StagedDiskChange {
-            indexed: workspace.file_index.cached_parse_entry(&path),
-            read: stage_read(workspace, &path, deleted),
-            path,
-        })
+        .map(|(path, deleted)| StagedDiskChange::read(workspace, path, deleted))
         .collect()
 }
 
 fn stage_read(workspace: &Workspace, path: &Path, deleted: bool) -> StagedRead {
+    if path.file_name().is_some_and(|name| name == "app.json") {
+        return workspace
+            .file_index
+            .stage_manifest(path)
+            .map_or(StagedRead::Unchanged, StagedRead::Manifest);
+    }
     if deleted {
         return StagedRead::Removed;
     }
-    let metadata = al_source::file_index::FileMetadata::read(path);
-    match al_source::file_index::read_source(path) {
-        Ok(Some(source)) if workspace.file_index.holds_source(path, &source) => {
-            StagedRead::Unchanged
+    match al_source::file_index::read_source_with_metadata(path) {
+        Ok(Some((source, metadata))) if workspace.file_index.holds_source(path, &source) => {
+            StagedRead::Confirmed(metadata)
         }
-        Ok(Some(source)) => StagedRead::Source(workspace.file_index.stage_source(
+        Ok(Some((source, metadata))) => StagedRead::Source(workspace.file_index.stage_source(
             path.to_path_buf(),
             source,
-            metadata,
+            Some(metadata),
         )),
         Ok(None) => StagedRead::Removed,
         Err(error) => StagedRead::Unread(error),
+    }
+}
+
+impl StagedDiskChange {
+    /// Read and, only if necessary, parse one file outside the generation lock.
+    pub fn read(workspace: &Workspace, path: PathBuf, deleted: bool) -> Self {
+        Self {
+            indexed: workspace.file_index.cached_parse_entry(&path),
+            read: stage_read(workspace, &path, deleted),
+            path,
+        }
+    }
+
+    /// Check under the publication lock. A watcher and a close can each
+    /// supersede the other's read of this file.
+    pub fn is_current(&self, workspace: &Workspace) -> bool {
+        match (
+            workspace.file_index.cached_parse_entry(&self.path),
+            &self.indexed,
+        ) {
+            (Some(now), Some(then)) => Arc::ptr_eq(&now, then),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// A close discards the editor overlay even if a racing save made
+    /// the disk read fail. Never keep a discarded buffer as a last good
+    /// version. The caller has checked is_current under the write lock.
+    pub fn restore_closed(
+        self,
+        workspace: &Workspace,
+        uri: &url::Url,
+    ) -> Result<(), al_source::file_index::ScanError> {
+        let index = &workspace.file_index;
+        if let StagedRead::Confirmed(metadata) = self.read {
+            index.confirm_disk_source(&self.path, metadata);
+            return Ok(());
+        }
+        // The discarded and restored objects can have different identities.
+        on_document_close(workspace, uri);
+        let result = match self.read {
+            StagedRead::Unread(error) => {
+                index.remove_file(&self.path);
+                index.record_unread_file(&self.path, &error);
+                Err(error)
+            }
+            read => {
+                read.publish(index, &self.path);
+                Ok(())
+            }
+        };
+        on_document_close(workspace, uri);
+        result
+    }
+}
+
+enum Published {
+    Unchanged,
+    Source,
+    Manifest,
+}
+
+impl StagedRead {
+    fn publish(self, index: &FileIndex, path: &Path) -> Published {
+        match self {
+            Self::Unchanged => return Published::Unchanged,
+            Self::Confirmed(metadata) => {
+                index.confirm_disk_source(path, metadata);
+                return Published::Unchanged;
+            }
+            Self::Manifest(change) => {
+                return if index.apply_manifest(change) {
+                    Published::Manifest
+                } else {
+                    Published::Unchanged
+                };
+            }
+            Self::Source(staged) => index.add_staged(staged),
+            Self::Removed => index.remove_file(path),
+            Self::Unread(error) => {
+                tracing::warn!(path = %path.display(), %error, "workspace: changed AL file not read");
+                index.record_unread_file(path, &error);
+            }
+        }
+        Published::Source
     }
 }
 
@@ -2337,30 +2447,44 @@ fn stage_read(workspace: &Workspace, path: &Path, deleted: bool) -> StagedRead {
 /// read is read again here.
 pub fn apply_staged_disk_changes(workspace: &Workspace, changes: Vec<StagedDiskChange>) -> usize {
     let mut applied = 0;
+    let mut settings_changed = false;
     for change in changes {
-        let current = workspace.file_index.cached_parse_entry(&change.path);
-        let unchanged_since = match (&current, &change.indexed) {
-            (Some(now), Some(then)) => Arc::ptr_eq(now, then),
-            (None, None) => true,
-            _ => false,
-        };
-        let read = if unchanged_since {
+        let read = if change.is_current(workspace) {
             change.read
         } else {
             stage_read(workspace, &change.path, false)
         };
-        match read {
-            StagedRead::Unchanged => continue,
-            StagedRead::Source(staged) => workspace.file_index.add_staged(staged),
-            StagedRead::Removed => workspace.file_index.remove_file(&change.path),
-            StagedRead::Unread(error) => {
-                tracing::warn!(path = %change.path.display(), %error, "workspace: changed AL file not read");
-                workspace
-                    .file_index
-                    .record_unread_file(&change.path, &error);
-            }
+        match read.publish(&workspace.file_index, &change.path) {
+            Published::Unchanged => continue,
+            Published::Manifest => settings_changed = true,
+            Published::Source => {}
         }
         applied += 1;
+    }
+    if settings_changed {
+        let index = &workspace.file_index;
+        for uri in workspace.documents.open_uris() {
+            let Ok(path) = uri.to_file_path() else {
+                continue;
+            };
+            if is_virtual_package_file(&path) {
+                continue;
+            }
+            let symbols = index.preprocessor_symbols_for(&path);
+            if workspace.documents.preprocessor_symbols(&uri) == symbols {
+                continue;
+            }
+            // Include tabs with no directives yet. Their next edit may add one.
+            if workspace
+                .documents
+                .get_text_arc(&uri)
+                .is_some_and(|text| index.holds_text(&path, &text))
+            {
+                reuse_indexed_parse(workspace, index, &uri, &path);
+            } else {
+                workspace.documents.set_preprocessor_symbols(&uri, symbols);
+            }
+        }
     }
     if applied > 0 {
         forget_vanished_workspace_objects(workspace);

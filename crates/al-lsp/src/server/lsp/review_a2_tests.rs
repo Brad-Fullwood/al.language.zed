@@ -429,8 +429,12 @@ async fn a_did_change_is_accepted_while_a_code_action_runs() {
             .unwrap();
         accepted
     };
-    let (_, accepted) = tokio::join!(action, change);
+    let (actions, accepted) = tokio::join!(action, change);
     assert!(accepted, "the didChange waited for the code action");
+    assert!(
+        actions.unwrap().is_none(),
+        "the previous version's actions were returned"
+    );
 }
 
 fn held_code_action_server() -> (LspService<AlLsp>, Url, Arc<std::sync::Barrier>) {
@@ -527,4 +531,179 @@ async fn did_close_removes_the_code_action_entry() {
     let (_, (removed, set)) = tokio::join!(action, close);
     assert!(removed, "did_close kept the code action entry");
     assert!(set, "did_close did not cancel the running code action");
+}
+
+// Stop after reading both buffers but before picking versions for the edit.
+// A target edit must not acquire the newer version with the old coordinates.
+#[derive(Clone, Copy, PartialEq)]
+enum DuringMove {
+    TypeInTable,
+    ChangeOnDisk,
+    PublishUnrelatedFile,
+}
+
+async fn check_pending_tooltip(versioned: bool, during: DuringMove) {
+    let (service, page, hold) = held_code_action_server();
+    let server = service.inner();
+    server
+        .versioned_edits
+        .store(versioned, std::sync::atomic::Ordering::Relaxed);
+    let table = page.join("Entry.Table.al").unwrap();
+    let original = "table 50111 Entry { fields { field(1; Name; Text[30]) { } } }";
+    let source = "page 50110 Preview {\n SourceTable = Entry;\n layout { area(Content) { field(Shown; Rec.Name) { ApplicationArea = All;\n ToolTip = 'Specifies name.';\n } } }\n}";
+    for (uri, text) in [(&page, source), (&table, original)] {
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), text.into(), 1)
+            .unwrap();
+        server
+            .workspace
+            .file_index
+            .add_file(uri.to_file_path().unwrap(), text.into());
+    }
+    if during == DuringMove::ChangeOnDisk {
+        server.workspace.documents.close(&table);
+    }
+    let mut params = code_action_params(&page);
+    let at = Position::new(3, 3);
+    params.range = Range::new(at, at);
+    params.context.only = Some(vec![CodeActionKind::REFACTOR]);
+    let change = async {
+        barrier_wait(&hold).await;
+        if during == DuringMove::PublishUnrelatedFile {
+            let _publication = server.workspace.generation_lock.write().await;
+            server.workspace.mark_generation_changed();
+            barrier_wait(&hold).await;
+            return;
+        }
+        if during == DuringMove::ChangeOnDisk {
+            server.workspace.file_index.add_file(
+                table.to_file_path().unwrap(),
+                format!("// saved\n\n{original}"),
+            );
+            server.workspace.mark_generation_changed();
+            barrier_wait(&hold).await;
+            return;
+        }
+        let accepted = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            server.did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: table.clone(),
+                    version: 2,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: format!("// unsaved\n\n{original}"),
+                }],
+            }),
+        )
+        .await;
+        barrier_wait(&hold).await;
+        accepted.expect("editing the table waited for the page's actions");
+    };
+    let (result, ()) = tokio::join!(server.code_action(params.clone()), change);
+    *server.code_action_hold.lock().unwrap() = None;
+    let pending = serde_json::to_value(result.unwrap().unwrap()).unwrap();
+    let fresh = serde_json::to_value(server.code_action(params).await.unwrap().unwrap()).unwrap();
+    let moves = |action: &&serde_json::Value| {
+        action["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Move ToolTip")
+    };
+    let proposal = fresh
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(moves)
+        .expect("the next request should offer the move");
+    let edits = if versioned {
+        let target = proposal["edit"]["documentChanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["textDocument"]["uri"] == table.as_str())
+            .unwrap();
+        let version = match during {
+            DuringMove::ChangeOnDisk => serde_json::Value::Null,
+            DuringMove::TypeInTable => 2.into(),
+            DuringMove::PublishUnrelatedFile => 1.into(),
+        };
+        assert_eq!(target["textDocument"]["version"], version);
+        &target["edits"]
+    } else {
+        &proposal["edit"]["changes"][table.as_str()]
+    };
+    let shifted = during != DuringMove::PublishUnrelatedFile;
+    assert_eq!(
+        edits[0]["range"]["start"]["line"],
+        if shifted { 2 } else { 0 },
+        "{proposal}"
+    );
+    assert!(
+        pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("Set ApplicationArea")),
+        "page-only edits should remain available: {pending}"
+    );
+    let offered = pending.as_array().unwrap().iter().find(moves);
+    if shifted {
+        assert!(offered.is_none(), "stale table edit: {pending}");
+    } else {
+        assert_eq!(
+            offered,
+            Some(proposal),
+            "unrelated file suppressed a valid move"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_versioned_action_never_stamps_old_ranges_with_a_new_table_version() {
+    check_pending_tooltip(true, DuringMove::TypeInTable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unversioned_action_omits_the_move_when_the_table_changes() {
+    check_pending_tooltip(false, DuringMove::TypeInTable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_actions_from_a_previous_open_of_the_same_tab_are_discarded() {
+    let (service, uri, hold) = held_code_action_server();
+    let server = service.inner();
+    let reopen = async {
+        barrier_wait(&hold).await;
+        // Even the client version and text can be identical in a new session.
+        server.workspace.documents.close(&uri);
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), "codeunit 50100 Held { }".into(), 1)
+            .unwrap();
+        barrier_wait(&hold).await;
+    };
+    let (result, ()) = tokio::join!(server.code_action(code_action_params(&uri)), reopen);
+    assert!(
+        result.unwrap().is_none(),
+        "actions survived the tab that requested them"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn action_ignores_an_unrelated_publication() {
+    check_pending_tooltip(true, DuringMove::PublishUnrelatedFile).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn action_discards_an_old_range_in_a_closed_file() {
+    check_pending_tooltip(true, DuringMove::ChangeOnDisk).await;
 }

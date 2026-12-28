@@ -60,6 +60,17 @@ impl SourceFileSummary {
         tree: &tree_sitter::Tree,
         source: &str,
     ) -> Self {
+        Self::from_tree_with_symbols(archive_path, tree, source, &[])
+    }
+
+    /// Evaluate conditional implicit-with directives with the same package
+    /// symbols used to parse this source.
+    pub fn from_tree_with_symbols(
+        archive_path: impl Into<String>,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        symbols: &[String],
+    ) -> Self {
         let bytes = source.as_bytes();
         let objects = al_source::file_index::collect_object_declarations(tree, source)
             .into_iter()
@@ -69,7 +80,8 @@ impl SourceFileSummary {
                 count_call_suffixes(node, &mut call_suffixes);
                 let procedures = procedure_decls_in_node(node, bytes);
                 let mut calls = Vec::new();
-                let scope = ObjectScope::new(node, source);
+                let scope =
+                    ObjectScope::with_settings(node, tree, source, || Arc::from(symbols), || true);
                 let mut declarations = procedures_by_name(node, bytes);
                 for decl in &procedures {
                     let key = decl.name.as_str().identifier_key();
@@ -165,6 +177,7 @@ impl SourceFileSummary {
                     .iter()
                     .map(|(_, members)| vec(members) + members.iter().map(name).sum::<usize>())
                     .sum::<usize>()
+                + vec(&calls.implicit_calls)
                 + vec(&calls.bare_uses)
                 + calls.bare_uses.iter().map(bare).sum::<usize>()
         }
@@ -189,7 +202,17 @@ impl SourceFileSummary {
                     + object
                         .procedures
                         .iter()
-                        .map(|decl| name(&decl.name) + pairs(&decl.attributes))
+                        .map(|decl| {
+                            name(&decl.name)
+                                + match &decl.role {
+                                    ProcedureRole::Subscriber(target) => {
+                                        std::mem::size_of_val(&**target)
+                                            + target.object.capacity()
+                                            + target.event.capacity()
+                                    }
+                                    _ => 0,
+                                }
+                        })
                         .sum::<usize>()
                     + names(&object.calls)
                     + object

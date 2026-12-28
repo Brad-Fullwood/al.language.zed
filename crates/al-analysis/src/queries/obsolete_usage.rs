@@ -187,6 +187,56 @@ pub(crate) type ObsoleteNames = (
     std::collections::HashSet<String>,
 );
 
+// The name-only rule needs the active package declarations too. A local
+// [Obsolete] procedure may share its name with one of them after an edit.
+// One active declaration is enough to suppress the fallback. Keep full
+// summaries only for the much smaller set of obsolete declarations.
+#[derive(Default)]
+struct PackageMethods {
+    active: std::collections::HashSet<String>,
+    obsolete: HashMap<String, DefinitionSummary>,
+}
+
+fn package_methods(workspace: &Workspace) -> std::sync::Arc<PackageMethods> {
+    super::native_facts::memo(
+        workspace,
+        "package methods",
+        workspace.symbols.package_generation(),
+        true,
+        || {
+            let mut methods = PackageMethods::default();
+            for object in workspace.symbols.all_entries() {
+                if al_symbols::source_availability::is_workspace_package(&object.package) {
+                    continue;
+                }
+                for method in &object.methods {
+                    let name = method.name.identifier_key();
+                    let Some(attribute) = method
+                        .attributes
+                        .iter()
+                        .find(|attr| attr.name.eq_ignore_ascii_case("Obsolete"))
+                    else {
+                        methods.active.insert(name);
+                        continue;
+                    };
+                    let summary = methods.obsolete.entry(name).or_default();
+                    summary.total += 1;
+                    summary.obsolete += 1;
+                    let argument = |index: usize| {
+                        attribute
+                            .arguments
+                            .get(index)
+                            .map(|value| value.trim_matches(['\'', '"']).to_string())
+                    };
+                    summary.reason = summary.reason.take().or_else(|| argument(0));
+                    summary.tag = summary.tag.take().or_else(|| argument(1));
+                }
+            }
+            methods
+        },
+    )
+}
+
 fn obsolete_names(workspace: &Workspace, facts: &super::native_facts::Facts) -> ObsoleteNames {
     let mut definitions: HashMap<String, DefinitionSummary> = HashMap::new();
     for file in facts.files.values() {
@@ -203,48 +253,27 @@ fn obsolete_names(workspace: &Workspace, facts: &super::native_facts::Facts) -> 
         }
     }
 
-    for object in workspace.symbols.all_entries() {
-        if al_symbols::source_availability::is_workspace_package(&object.package) {
-            continue;
-        }
-        for method in &object.methods {
-            let summary = definitions.entry(method.name.identifier_key()).or_default();
-            summary.total += 1;
-            if let Some(attribute) = method
-                .attributes
-                .iter()
-                .find(|attribute| attribute.name.eq_ignore_ascii_case("Obsolete"))
-            {
-                summary.obsolete += 1;
-                summary.reason = summary.reason.take().or_else(|| {
-                    attribute
-                        .arguments
-                        .first()
-                        .map(|value| value.trim_matches(['\'', '"']).to_string())
-                });
-                summary.tag = summary.tag.take().or_else(|| {
-                    attribute
-                        .arguments
-                        .get(1)
-                        .map(|value| value.trim_matches(['\'', '"']).to_string())
-                });
-            }
-        }
+    let packages = package_methods(workspace);
+    for (name, package) in &packages.obsolete {
+        let summary = definitions.entry(name.clone()).or_default();
+        summary.total += package.total;
+        summary.obsolete += package.obsolete;
+        summary.reason = summary.reason.take().or_else(|| package.reason.clone());
+        summary.tag = summary.tag.take().or_else(|| package.tag.clone());
     }
 
-    // Names whose definitions include an obsolete one: only calls to these
-    // can produce a finding, by either rule.
-    let unambiguously_obsolete: HashMap<_, _> = definitions
-        .iter()
-        .filter(|(_, summary)| summary.total > 0 && summary.obsolete == summary.total)
-        .map(|(name, summary)| (name.clone(), summary.clone()))
-        .collect();
-    let partly_obsolete = definitions
-        .into_iter()
-        .filter(|(_, summary)| summary.obsolete > 0)
-        .map(|(name, _)| name)
-        .collect();
-    (unambiguously_obsolete, partly_obsolete)
+    // Bound calls can still select an obsolete overload of an active name.
+    let mut unambiguous = HashMap::new();
+    let mut candidates = std::collections::HashSet::new();
+    for (name, summary) in definitions {
+        if summary.obsolete > 0 {
+            if summary.total == summary.obsolete && !packages.active.contains(&name) {
+                unambiguous.insert(name.clone(), summary);
+            }
+            candidates.insert(name);
+        }
+    }
+    (unambiguous, candidates)
 }
 
 /// The lowercase names of the procedures and events one file declares.
@@ -671,6 +700,66 @@ mod tests {
 
         assert_eq!(findings.len(), 1, "{findings:#?}");
         assert_eq!(findings[0].range.start.line, 8, "{findings:#?}");
+    }
+
+    #[test]
+    fn editing_a_procedure_reuses_package_counts_but_a_package_change_replaces_them() {
+        let workspace = Workspace::new();
+        let package = |name: &str, obsolete: bool| SymbolEntry {
+            kind: ObjectKind::Codeunit,
+            id: if obsolete { 1 } else { 2 },
+            name: name.to_owned(),
+            package: "Base".to_owned(),
+            methods: vec![method("Legacy", &[], obsolete)],
+            ..SymbolEntry::default()
+        };
+        workspace
+            .symbols
+            .add_entries_owned(vec![package("First", true)]);
+        let initial = package_methods(&workspace);
+        let edit = |declaration: &str| {
+            workspace.file_index.add_file(
+                PathBuf::from("/proj/Caller.al"),
+                format!("codeunit 50100 Caller {{ trigger OnRun() begin Legacy(); end; {declaration} }}"),
+            );
+            obsolete_usages(&workspace).unwrap()
+        };
+        assert_eq!(edit("").len(), 1);
+        assert!(edit("procedure Legacy() begin end;").is_empty());
+        let obsolete = "[Obsolete('Use New', '26.0')] procedure Legacy() begin end;";
+        let both = edit(obsolete);
+        assert_eq!(both.len(), 1);
+        assert!(both[0].message.contains("Use New"), "{both:?}");
+        assert!(std::sync::Arc::ptr_eq(
+            &initial,
+            &package_methods(&workspace)
+        ));
+        workspace
+            .symbols
+            .add_entries_owned(vec![package("Another", false)]);
+        assert!(obsolete_usages(&workspace).unwrap().is_empty());
+        assert!(!std::sync::Arc::ptr_eq(
+            &initial,
+            &package_methods(&workspace)
+        ));
+    }
+
+    #[test]
+    fn an_active_package_definition_suppresses_a_workspace_only_obsolete_name() {
+        let workspace = Workspace::new();
+        workspace.symbols.add_entries_owned(vec![SymbolEntry {
+            kind: ObjectKind::Codeunit,
+            id: 1,
+            name: "Active API".to_owned(),
+            package: "Base".to_owned(),
+            methods: vec![method("OldMethod", &[], false)],
+            ..SymbolEntry::default()
+        }]);
+        workspace.file_index.add_file(
+            PathBuf::from("/proj/Caller.al"),
+            "codeunit 50100 Caller { trigger OnRun() begin OldMethod(); end; [Obsolete('Use New', '26.0')] procedure OldMethod() begin end; }".into(),
+        );
+        assert!(obsolete_usages(&workspace).unwrap().is_empty());
     }
 
     #[test]

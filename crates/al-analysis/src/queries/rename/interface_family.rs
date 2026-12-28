@@ -516,7 +516,7 @@ fn clause_names(object: tree_sitter::Node, source: &[u8], keywords: &[&str]) -> 
                     names.push(name);
                 }
             }
-            "," => {}
+            "comma" | "," | "comment" => {}
             _ => in_list = false,
         }
     }

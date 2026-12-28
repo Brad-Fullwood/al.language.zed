@@ -302,7 +302,7 @@ fn dispatch_object_resolves_the_kind_of_a_second_object_by_name() {
 /// read each file's first object, so a codeunit declared second in its
 /// file was credited to the package.
 #[test]
-fn package_of_object_sees_the_second_object_of_a_workspace_file() {
+fn subscriber_package_resolver_sees_the_second_object_of_a_workspace_file() {
     let ws = al_workspace::Workspace::new();
     ws.symbols.add_entries(&[al_symbols::SymbolEntry {
         kind: al_symbols::ObjectKind::Codeunit,
@@ -319,7 +319,10 @@ fn package_of_object_sees_the_second_object_of_a_workspace_file() {
             cached_object("codeunit", 50_100, "Posting Mgt"),
         ],
     );
-    assert_eq!(package_of_object(&ws, "Posting Mgt"), WORKSPACE_PACKAGE);
+    assert_eq!(
+        subscriber_package_resolver(&ws)("Posting Mgt"),
+        WORKSPACE_PACKAGE
+    );
 }
 
 #[test]
@@ -776,6 +779,56 @@ fn action_titles(response: &Response) -> Vec<String> {
 
 const TABLE_WITHOUT_CLASSIFICATION: &str = "table 50140 \"Review Table\"\n{\n    fields\n    {\n        field(1; Code; Code[20])\n        {\n        }\n    }\n}\n";
 
+#[tokio::test]
+async fn dispatch_code_actions_add_using_keeps_distinct_imports_for_the_live_buffer() {
+    let ws = Workspace::new();
+    let path = "/tmp/review_a2_actions/Import.al";
+    let uri = url::Url::from_file_path(path).unwrap();
+    let entries = ["Two.Stock", "One.Stock", "Two.Stock"].map(|ns| al_symbols::SymbolEntry {
+        kind: al_symbols::ObjectKind::Table,
+        id: if ns == "One.Stock" { 50151 } else { 50152 },
+        name: "Blue Box".into(),
+        package: "Boxes".into(),
+        namespace: ns.into(),
+        ..Default::default()
+    });
+    ws.symbols.add_entries(&entries);
+    let prefix = "codeunit 50100 App { var \"📦\": Record ";
+    let col = prefix.encode_utf16().count();
+    for (header, expected) in [
+        ("// using One.Stock;", &["One.Stock", "Two.Stock"][..]),
+        ("using One. /* current */ Stock;", &["Two.Stock"][..]),
+        ("using One.Stock; using Two.Stock;", &[][..]),
+    ] {
+        let response = dispatch_code_actions(
+            &ws,
+            11,
+            &serde_json::json!({
+                "file": path,
+                "text": format!("namespace Sales;\r\n{header}\r\n{prefix}\"Blue Box\"; }}\r\n"),
+                "line": 2, "character": col, "endCharacter": col + 10,
+            }),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        let imports: Vec<_> = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["title"].as_str().unwrap().starts_with("Add using "))
+            .collect();
+        assert_eq!(imports.len(), expected.len(), "{header}: {result}");
+        for (action, namespace) in imports.into_iter().zip(expected) {
+            assert_eq!(action["title"], format!("Add using {namespace}"));
+            assert_eq!(action["kind"], "quickfix");
+            let edits = action["edit"]["changes"][uri.as_str()].as_array().unwrap();
+            assert_eq!(edits.len(), 1);
+            assert_eq!(edits[0]["newText"], format!("using {namespace};\r\n"));
+        }
+    }
+}
+
 /// The daemon returns the quick fix for a native diagnostic at
 /// the position, as the editor does.
 #[tokio::test]
@@ -1139,6 +1192,55 @@ end;
             || package.eq_ignore_ascii_case(WORKSPACE_PACKAGE),
         "a workspace handler must be labelled as such, got '{package}'"
     );
+}
+
+#[test]
+fn dispatch_subscribers_keeps_target_names_and_resolution_from_the_graph() {
+    let ws = al_workspace::Workspace::new();
+    ws.file_index.add_file(
+        "/proj/Hub.al".into(),
+        r#"namespace Harvest.Test;
+codeunit 50113 "Delivery, Hub" {
+    [IntegrationEvent(false, false)]
+    local procedure "On Year's End"() begin end;
+}"#
+        .into(),
+    );
+    ws.file_index.add_file(
+        "/proj/Handlers.al".into(),
+        r#"namespace Harvest.Test;
+codeunit 50114 Listeners {
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::Harvest.Test."Delivery, Hub", 'On Year''s End', '', false, false)]
+    local procedure Qualified() begin end;
+    [EventSubscriber(ObjectType::Codeunit, Codeunit:: /* old, new */ "Delivery, Hub", 'On Year''s End', '', false, false)]
+    local procedure Commented() begin end;
+    [EventSubscriber(ObjectType::Codeunit, 50113, 'On Year''s End', '', false, false)]
+    local procedure ById() begin end;
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::Missing, 'On Year''s End', '', false, false)]
+    local procedure Unresolved() begin end;
+}"#.into(),
+    );
+    let subscribers = dispatch_subscribers(&ws, 25, &serde_json::json!({"event": ""}))
+        .result
+        .unwrap();
+    let rows = subscribers.as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{rows:#?}");
+    for method in ["Qualified", "Commented", "ById", "Unresolved"] {
+        let row = rows.iter().find(|r| r["methodName"] == method).unwrap();
+        assert_eq!(
+            row["targetObjectName"],
+            if method == "Unresolved" {
+                "Missing"
+            } else {
+                "Delivery, Hub"
+            },
+            "{row}"
+        );
+        assert_eq!(row["targetEventName"], "On Year's End", "{row}");
+        assert_eq!(row["resolved"], method != "Unresolved", "{row}");
+        assert_eq!(row["targetObjectType"], "ObjectType::Codeunit", "{row}");
+        assert!(row.get("source_availability").is_some(), "{row}");
+    }
 }
 
 #[test]

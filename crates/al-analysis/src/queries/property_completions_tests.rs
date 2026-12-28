@@ -166,6 +166,133 @@ fn a_page_field_editable_expression_offers_booleans_and_no_built_in_functions() 
 }
 
 #[test]
+fn boolean_expressions_use_only_the_current_pages_source_table() {
+    let workspace = Workspace::new();
+    let table = |id, name: &str, flag: &str| al_symbols::SymbolEntry {
+        kind: al_symbols::ObjectKind::Table,
+        id,
+        name: name.into(),
+        fields: vec![al_symbols::FieldSymbol {
+            id: 1,
+            name: flag.into(),
+            type_name: "Boolean".into(),
+            properties: vec![],
+        }],
+        ..Default::default()
+    };
+    workspace.symbols.add_entries_owned(vec![
+        table(50100, "Old Log", "OldFlag"),
+        table(50101, "New Log", "NewFlag"),
+        al_symbols::SymbolEntry {
+            namespace: "Demo".into(),
+            ..table(50102, "NewLog", "NewFlag")
+        },
+        al_symbols::SymbolEntry {
+            namespace: "Demo.Sub".into(),
+            ..table(50103, "New.Log", "NewFlag")
+        },
+    ]);
+    let old = "page 50104 OldPage {\nSourceTable = \"Old Log\";\n}\n";
+    let field = "layout { area(Content) { field(Title; Rec.Title) { Editable = Ne<|>; } } }";
+    let action = "actions { area(Processing) { action(Go) { Enabled = Ne<|>; } } }";
+    let unfinished = format!("{old}page 50105 P {{\nSourceTable = \"New Log\";\nlayout {{ area(Content) {{ field(Title; Rec.Title) {{ Editable = Ne<|>");
+    for fixture in [
+        format!("{old}page 50105 P {{\nSourceTable = \"New Log\";\n{field} }}"),
+        format!("page 50105 P {{ SourceTable = \"New Log\"; {action} }}"),
+        format!("page 50105 P {{ /*\nSourceTable = \"Old Log\";\n*/ Caption = 'SourceTable = Old;';\nSourceTable = \"New Log\"; {field} }}"),
+        unfinished.replace("= \"New Log\"", "= /* note */ \"New Log\""),
+        unfinished.replace("= \"New Log\"", "= \"New Log\" /* note */"),
+        unfinished.replace("\"New Log\"", "NewLog"),
+        unfinished.clone(),
+    ] {
+        let items = complete_in(&workspace, &fixture);
+        assert_eq!(labels(&items), ["NewFlag", "false", "true"], "{fixture}");
+    }
+    // A short-name lookup alone cannot distinguish the two NewLog tables.
+    workspace
+        .symbols
+        .add_entries_owned(vec![al_symbols::SymbolEntry {
+            namespace: "Other".into(),
+            ..table(50106, "NewLog", "OtherFlag")
+        }]);
+    for name in [
+        "Demo.NewLog",
+        "/* before */ Demo.NewLog /* after */",
+        "Demo.Sub.\"New.Log\"",
+        "/* before */ Demo.Sub.\"New.Log\" /* after */",
+    ] {
+        let fixture = unfinished.replace("\"New Log\"", name);
+        assert_eq!(
+            labels(&complete_in(&workspace, &fixture)),
+            ["NewFlag", "false", "true"],
+            "{name}"
+        );
+    }
+    let other = unfinished.replace("\"New Log\"", "Other.NewLog");
+    assert_eq!(
+        labels(&complete_in(&workspace, &other)),
+        ["OtherFlag", "false", "true"]
+    );
+    for name in [
+        "Missing.NewLog",
+        "Demo..NewLog",
+        "Demo.",
+        "Demo.Sub.New.Log",
+    ] {
+        let fixture = unfinished.replace("\"New Log\"", name);
+        assert_eq!(
+            labels(&complete_in(&workspace, &fixture)),
+            ["false", "true"],
+            "{name}"
+        );
+    }
+    let no_source = format!("{old}page 50105 P {{ {action} }}");
+    assert_eq!(
+        labels(&complete_in(&workspace, &no_source)),
+        ["false", "true"]
+    );
+}
+
+#[test]
+fn added_fields_and_actions_use_their_own_property_tables() {
+    let table = "tableextension 50101 Ext extends \"Base Log\" { fields { field(50100; \"New Field\"; Boolean) { Da<|> } } }";
+    let layout = "pageextension 50101 Ext extends \"Log Card\" { layout { addlast(Content) { field(Flag; Rec.Flag) { Ed<|> } } } }";
+    let action = "pageextension 50101 Ext extends \"Log Card\" { layout { modify(Flag) { Editable = false; } } actions { addlast(Processing) { action(Go) { Ru<|> } } } }";
+    for (fixture, expected, excluded) in [
+        (table, "DataClassification", "RunObject"),
+        (layout, "Editable", "RunObject"),
+        (action, "RunObject", "Editable"),
+    ] {
+        let items = complete(fixture);
+        assert!(
+            has(&items, expected) && !has(&items, excluded),
+            "{fixture}: {:?}",
+            labels(&items)
+        );
+        assert_no_globals(&items, fixture);
+    }
+    assert_eq!(
+        labels(&complete(
+            &table.replace("Da<|>", "DataClassification = Cus<|>;")
+        )),
+        data_classification_values()
+    );
+    assert_eq!(
+        labels(&complete(&layout.replace("Ed<|>", "Editable = tr<|>;"))),
+        ["false", "true"]
+    );
+    let quoted = complete_in(
+        &workspace_with_objects(),
+        &action.replace("Ru<|>", "RunObject = Page \"Cust<|>\";"),
+    );
+    assert_eq!(labels(&quoted), ["Customer List"]);
+    assert_eq!(quoted[0].insert_text, None, "already quoted");
+    for silent in ["Caption = 'RunObject = Pa<|>';", "/* Enabled = tr<|> */"] {
+        assert!(complete(&action.replace("Ru<|>", silent)).is_empty());
+    }
+}
+
+#[test]
 fn an_enum_property_on_a_page_offers_its_values() {
     let items = complete("page 50101 \"Log Card\"\n{\n    PageType = <|>\n}\n");
     assert!(has(&items, "Card") && has(&items, "List") && has(&items, "RoleCenter"));

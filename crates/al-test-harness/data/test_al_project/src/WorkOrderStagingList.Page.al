@@ -1,14 +1,13 @@
+namespace ALTest.WorkOrders;
+
+/// <summary>Shows staged work orders and starts processing.</summary>
 page 50130 "Work Order Staging List"
 {
     PageType = List;
+    UsageCategory = Lists;
+    ApplicationArea = All;
     SourceTable = "Work Order Staging";
     Caption = 'Work Order Staging List';
-
-    var
-        ErrorMessageText: Text;
-        RowStyle: Text;
-        ProcessReport: Report "Work Order Process Staging";
-        ActionType: Enum "Work Order Action";
 
     layout
     {
@@ -18,15 +17,19 @@ page 50130 "Work Order Staging List"
             {
                 field("No."; Rec."No.")
                 {
-                    ApplicationArea = All;
+                    Caption = 'No.';
                 }
                 field(Description; Rec.Description)
                 {
-                    ApplicationArea = All;
+                    Caption = 'Description';
+                }
+                field(Amount; Rec.Amount)
+                {
+                    Caption = 'Amount';
                 }
                 field(Status; Rec.Status)
                 {
-                    ApplicationArea = All;
+                    Caption = 'Status';
                 }
             }
         }
@@ -39,7 +42,8 @@ page 50130 "Work Order Staging List"
             action(Process)
             {
                 Caption = 'Process';
-                ApplicationArea = All;
+                Image = Process;
+                ToolTip = 'Runs the precheck for staged work orders.';
 
                 trigger OnAction()
                 begin
@@ -49,13 +53,19 @@ page 50130 "Work Order Staging List"
         }
     }
 
+    var
+        ProcessReport: Report "Work Order Process Staging";
+        ErrorMessageText: Text;
+        RowStyle: Text;
+        ActionType: Enum "Work Order Action";
+
     trigger OnAfterGetRecord()
     begin
         this.ErrorMessageText := CopyStr(Rec.Description, 1, MaxStrLen(this.ErrorMessageText));
         this.RowStyle := Format(Rec.SystemId);
         if Rec.Status = Rec.Status::Posted then
-            this.RowStyle := 'Favorable';
-        if Rec."Journal Data".HasValue then
+            this.RowStyle := Format(PageStyle::Favorable);
+        if Rec."Journal Data".HasValue() then
             this.RowStyle := 'HasData';
     end;
 }

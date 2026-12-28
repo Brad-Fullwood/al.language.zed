@@ -14,7 +14,7 @@ use crate::resolution;
 use al_symbols::ObjectKind;
 use al_syntax::property_catalog::{property_catalog, Modification, PropertyInfo};
 use al_syntax::property_position::{
-    completion_site, CompletionSite, Frame, PropertyPosition, TokenKind,
+    completion_site_with_tree, CompletionSite, Frame, PropertyPosition, TokenKind,
 };
 use al_workspace::{Workspace, WorkspaceStateError};
 
@@ -24,8 +24,9 @@ pub(crate) fn property_completions(
     index: Option<(&Workspace, &Url)>,
     text: &str,
     position: Position,
+    tree: Option<&tree_sitter::Tree>,
 ) -> Result<Option<Vec<CompletionEntry>>, WorkspaceStateError> {
-    let at = match completion_site(text, position.line, position.character) {
+    let at = match completion_site_with_tree(text, position.line, position.character, tree) {
         CompletionSite::Silent => return Ok(Some(Vec::new())),
         CompletionSite::Expression => return Ok(None),
         CompletionSite::Property(at) => at,
@@ -790,7 +791,11 @@ impl ValueRequest<'_> {
             type_name: "Record".to_string(),
             type_subtype: Some(table.to_string()),
         };
-        let items = resolution::completion::field_items(self.workspace, &receiver)?;
+        let items = resolution::completion::field_items(
+            self.workspace,
+            &receiver,
+            (self.uri, self.position),
+        )?;
         Ok(items
             .into_iter()
             .filter(|item| item.kind == resolution::CompletionCandidateKind::Field)
@@ -833,7 +838,7 @@ impl ValueRequest<'_> {
         match object.keyword.as_str() {
             "table" => object.words.get(2).cloned(),
             "tableextension" => extended(),
-            "page" => source_table_in(self.text),
+            "page" => self.page_source_table(object),
             "pageextension" => {
                 let page = extended()?;
                 self.workspace
@@ -852,18 +857,87 @@ impl ValueRequest<'_> {
             _ => None,
         }
     }
-}
 
-/// The value of the first `SourceTable = X;` in the text.
-fn source_table_in(text: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let line = line.trim_start();
-        let rest = line
-            .get(..11)
-            .filter(|name| name.eq_ignore_ascii_case("SourceTable"))
-            .map(|_| line[11..].trim_start())?;
-        let value = rest.strip_prefix('=')?.trim();
-        let value = value.split(';').next()?.trim().trim_matches('"');
-        (!value.is_empty()).then(|| value.to_string())
-    })
+    fn page_source_table(&self, page: &Frame) -> Option<String> {
+        if let Some((text, tree)) =
+            al_source::parsing::get_or_parse(&self.workspace.documents, self.uri)
+                .filter(|(text, _)| text.as_str() == self.text)
+        {
+            if let Some(object) =
+                al_syntax::find_node_at_position(&tree, &text, self.position.into()).and_then(
+                    |node| {
+                        al_syntax::binding::ancestors(node)
+                            .find(|n| n.kind() == "object_declaration")
+                    },
+                )
+            {
+                return al_syntax::binding::object_property(object, text.as_bytes(), "SourceTable");
+            }
+        }
+
+        // With closing braces still missing the parser can lose the object.
+        // Validate candidate assignments with the same scanner as the cursor
+        // so a comment, a nested block or a sibling page cannot supply Rec.
+        let before =
+            al_syntax::context::prefix_at(self.text, self.position.line, self.position.character)?;
+        for (equals, _) in before.rmatch_indices('=') {
+            if !al_syntax::extract_last_identifier(&before[..equals])
+                .eq_ignore_ascii_case("SourceTable")
+            {
+                continue;
+            }
+            // Scan up to the terminator so comments are skipped and quoted
+            // names decoded. A bare word touching the offset is the prefix.
+            let rhs = before[equals + 1..].trim_start();
+            let end = before.len() - rhs.len() + rhs.find([';', '\n']).unwrap_or(rhs.len());
+            let Some(PropertyPosition::Value {
+                frames,
+                property,
+                value,
+                prefix,
+                open_quote,
+            }) = al_syntax::property_position::property_position_at(before, end)
+            else {
+                continue;
+            };
+            if !property.eq_ignore_ascii_case("SourceTable") || frames.len() != 1 {
+                continue;
+            }
+            if &frames[0] != page || open_quote {
+                return None;
+            }
+            // The receiver resolver splits only on unquoted dots. Restore
+            // quotes inside a qualified reference, but pass a standalone
+            // name decoded for the symbol index.
+            let mut reference = String::new();
+            let mut tokens = value.iter();
+            while let Some(name) = tokens.next() {
+                if name.open || name.text.is_empty() {
+                    return None;
+                }
+                match name.kind {
+                    TokenKind::Quoted if value.len() > 1 => {
+                        reference.push('"');
+                        reference.push_str(&name.text.replace('"', "\"\""));
+                        reference.push('"');
+                    }
+                    TokenKind::Word | TokenKind::Quoted => reference.push_str(&name.text),
+                    _ => return None,
+                }
+                let Some(dot) = tokens.next() else {
+                    return prefix.is_empty().then_some(reference);
+                };
+                if dot.kind != TokenKind::Punct('.') {
+                    return None;
+                }
+                reference.push('.');
+            }
+            if prefix.is_empty() {
+                return None;
+            }
+            reference.push_str(&prefix);
+            return Some(reference);
+        }
+        None
+    }
 }

@@ -292,6 +292,67 @@ fn members_types_and_field_arguments_are_not_captured() {
 }
 
 #[test]
+fn nested_with_records_keep_their_lookup_order_across_files() {
+    let tables = r#"table 50100 OuterTab
+{
+    fields { field(1; "Old Value"; Integer) {} }
+}
+table 50101 InnerTab
+{
+    fields { field(1; Taken; Integer) {} }
+}"#;
+    let caller = r#"codeunit 50103 Caller
+{
+    procedure Test()
+    var
+        A: Record OuterTab;
+        B: Record InnerTab;
+    begin
+        with A do
+            with B do begin
+                "Old Value" := 3;
+                Taken := 4;
+            end;
+    end;
+}"#;
+    // Either rename would redirect the first assignment to B.
+    refused(
+        &[tables, caller],
+        "\"Old Value\"",
+        "Taken",
+        "a member of 'B'",
+    );
+    refused(
+        &[tables, caller],
+        "Taken",
+        "Old Value",
+        "the renamed 'Taken'",
+    );
+
+    let namespaced = format!("namespace Demo;\n{tables}");
+    let typed =
+        format!("namespace Demo;\n{caller}").replace("Record InnerTab", "Record Demo.InnerTab");
+    refused(
+        &[&namespaced, &typed],
+        "Taken",
+        "Old Value",
+        "the renamed 'Taken'",
+    );
+    let qualified = typed.replace("\"Old Value\"", "A.\"Old Value\"");
+    renamed(&[&namespaced, &qualified], "Taken", "Old Value", 2);
+
+    // Another namespace can export an identically named table and field.
+    let other = "namespace Other; table 50102 InnerTab { fields { field(1; Taken; Integer) {} } }";
+    let unrelated = typed.replace("Demo.InnerTab", "Other.InnerTab");
+    renamed(&[&namespaced, &unrelated, other], "Taken", "Old Value", 1);
+
+    // Explicitly naming A keeps both assignments unambiguous.
+    let qualified = caller.replace("\"Old Value\"", "A.\"Old Value\"");
+    renamed(&[tables, &qualified], "\"Old Value\"", "Taken", 2);
+    renamed(&[tables, &qualified], "Taken", "Old Value", 2);
+}
+
+#[test]
 fn a_record_in_with_comes_before_a_local() {
     let source = r#"codeunit 50100 P
 {

@@ -1,9 +1,7 @@
 //! Edit lifecycle tests — simulate real Zed editing sessions.
 //!
-//! These tests exercise the `textDocument/didChange` and `textDocument/didClose`
-//! notifications that Zed sends during normal editing. The key insight is that
-//! Zed uses `TextDocumentSyncKind::Full` — every change sends the complete new
-//! document text.
+//! Exercise Zed's incremental `textDocument/didChange` messages alongside
+//! whole-buffer replacement and `textDocument/didClose`.
 //!
 //! These tests catch bugs that only manifest during editing (as opposed to
 //! static file analysis), such as:
@@ -809,5 +807,417 @@ async fn files_changed_outside_the_editor_reach_the_index() {
         "the disk must not replace an open document: {symbols:?}"
     );
 
+    client.shutdown().await;
+}
+
+// The real Zed keystroke test opens this same project. Change the buffer
+// without writing it to disk or waiting for diagnostics at each keystroke.
+const DELIVERY_FILE: &str = "src/Delivery.Codeunit.al";
+const DELIVERY: &str = include_str!("../editor-e2e/arguments/src/Delivery.Codeunit.al");
+// Value parameters accept both variables and the fixture's Boolean functions.
+// A var parameter still requires one of the two writable variables.
+const DELIVERY_FLAGS: &[&str] = &[
+    "DeliveryAllowed",
+    "InvoiceReady",
+    "IsDelayed",
+    "IsShipmentReady",
+    r#"Meets "Ready" Criteria"#,
+    "false",
+    "true",
+];
+
+fn delivery_project() -> tempfile::TempDir {
+    let project = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("editor-e2e/arguments");
+    std::fs::create_dir(project.path().join("src")).unwrap();
+    for file in ["app.json", DELIVERY_FILE, "src/DeliveryStage.Enum.al"] {
+        std::fs::copy(fixture.join(file), project.path().join(file)).unwrap();
+    }
+    project
+}
+
+fn edit_call(old: &str, marked: &str) -> (String, u32, u32) {
+    assert_eq!(DELIVERY.matches(old).count(), 1, "fixture changed: {old}");
+    let text = DELIVERY.replace(old, marked);
+    let (before, _) = text.split_once('|').expect("cursor marker");
+    let line = before.matches('\n').count() as u32;
+    let column = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+    (text.replacen('|', "", 1), line, column)
+}
+
+#[tokio::test]
+async fn opening_a_folder_with_spaces_hash_and_percent_indexes_the_right_files() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("Orders #1 100% Été");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("app.json"),
+        include_str!("../editor-e2e/arguments/app.json"),
+    )
+    .unwrap();
+    let name = "Review #1 (100%).Codeunit.al";
+    std::fs::write(root.join(name), DELIVERY).unwrap();
+    let mut client = LspClient::spawn(&root).await.unwrap();
+    // This file has never been opened. It must come from the folder
+    // specified by initialize, even when the folder contains a literal '#'.
+    let symbols = client.workspace_symbol("Delivery Review").await;
+    let expected = client.file_uri(name);
+    assert!(
+        symbols
+            .iter()
+            .any(|item| item["location"]["uri"] == expected),
+        "{symbols:?}"
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn typing_during_startup_uses_the_last_keystroke_for_both_kinds_of_help() {
+    let project = delivery_project();
+    let mut client = LspClient::spawn_without_index_wait(project.path(), true, &[])
+        .await
+        .unwrap();
+    let (text, line, start) = edit_call("Route(Cust, InvoiceReady);", "Route(|Cust, D);");
+    let (_, _, cursor) = edit_call("Route(Cust, InvoiceReady);", "Route(Cust, D|);");
+    let mut version = client.open_file_no_wait(DELIVERY_FILE, &text).await;
+    // Replace a selection and type the rest of the identifier in one burst.
+    // A single request after each burst must see all four changes, even
+    // while didChange is still indexing the previous character.
+    for pass in 0..12 {
+        let date = pass % 2 == 0;
+        let keys = if date {
+            ["t", "r", "u", "e"]
+        } else {
+            ["C", "u", "s", "t"]
+        };
+        for (i, key) in keys.into_iter().enumerate() {
+            let at = start + i as u32;
+            let end = if i == 0 { start + 4 } else { at };
+            let next = client
+                .change_range_no_wait(DELIVERY_FILE, (line, at)..(line, end), key)
+                .await;
+            assert_eq!(next, version + 1);
+            version = next;
+        }
+        if pass % 4 < 2 {
+            let menu = client.completion(DELIVERY_FILE, line, cursor).await;
+            let labels = completion_labels(&menu);
+            assert_eq!(
+                labels.contains(&"DeliveryDate"),
+                date,
+                "v{version}: {labels:?}"
+            );
+            assert_eq!(
+                labels.contains(&"DeliveryAllowed"),
+                !date,
+                "v{version}: {labels:?}"
+            );
+        } else {
+            let help = client
+                .signature_help(DELIVERY_FILE, line, cursor)
+                .await
+                .unwrap();
+            let expected = if date {
+                "Due: Date"
+            } else {
+                "Allowed: Boolean"
+            };
+            assert_eq!(help["activeParameter"], 1);
+            assert!(
+                sig_label(&help).unwrap().contains(expected),
+                "v{version}: {help}"
+            );
+        }
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_first_file_in_an_empty_project_can_be_edited_immediately() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("app.json"),
+        include_str!("../editor-e2e/arguments/app.json"),
+    )
+    .unwrap();
+    let mut client = LspClient::spawn_with_snippets(project.path(), true)
+        .await
+        .unwrap();
+    let (text, line, column) = edit_call("Route(Cust, InvoiceReady);", "Route(Cust, D|);");
+    client.open_file("First.Codeunit.al", &text).await;
+    let menu = client.completion("First.Codeunit.al", line, column).await;
+    let options = completion_labels(&menu);
+    assert!(options.contains(&"DeliveryAllowed"), "{options:?}");
+    assert!(!options.contains(&"DeliveryDate"), "{options:?}");
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn zed_incremental_typing_replaces_the_selection_then_rebinds_after_undo() {
+    let project = delivery_project();
+    let mut client = LspClient::spawn_with_snippets(project.path(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.initialize_result()["capabilities"]["textDocumentSync"]["change"],
+        2
+    );
+    client.open_file(DELIVERY_FILE, DELIVERY).await;
+
+    // From a Zed editing session: delete the selection, type Del, accept
+    // the suggestion. The document on disk still has the original call.
+    let (_, line, start) = edit_call("Route(Cust, InvoiceReady);", "Route(Cust, |InvoiceReady);");
+    let (_, _, first) = edit_call("Route(Cust, InvoiceReady);", "Route(|Cust, InvoiceReady);");
+    let cols = |a, b| (line, a)..(line, b);
+    let width = |s: &str| s.encode_utf16().count() as u32;
+    let mut version = client
+        .change_range_no_wait(
+            DELIVERY_FILE,
+            cols(start, start + width("InvoiceReady")),
+            "",
+        )
+        .await;
+    let mut cursor = start;
+    for key in ["D", "e", "l"] {
+        let v = client
+            .change_range_no_wait(DELIVERY_FILE, cols(cursor, cursor), key)
+            .await;
+        assert_eq!(v, version + 1);
+        version = v;
+        cursor += width(key);
+        let menu = client.completion(DELIVERY_FILE, line, cursor).await;
+        let mut options = completion_labels(&menu);
+        options.sort_unstable();
+        assert_eq!(options, DELIVERY_FLAGS);
+    }
+    client
+        .change_range_no_wait(DELIVERY_FILE, cols(start, cursor), "DeliveryAllowed")
+        .await;
+    // Undo the acceptance, replace the previously entered receiver, and
+    // ask again before diagnostics. Both the selection and its offset move.
+    client
+        .change_range_no_wait(
+            DELIVERY_FILE,
+            cols(start, start + width("DeliveryAllowed")),
+            "Del",
+        )
+        .await;
+    for (old, new, date) in [("Cust", "false", true), ("false", "Cust", false)] {
+        client
+            .change_range_no_wait(DELIVERY_FILE, cols(first, first + width(old)), new)
+            .await;
+        cursor = first + width(new) + width(", Del");
+        let menu = client.completion(DELIVERY_FILE, line, cursor).await;
+        let options = completion_labels(&menu);
+        assert_eq!(options.contains(&"DeliveryDate"), date, "{options:?}");
+        assert_eq!(options.contains(&"DeliveryAllowed"), !date, "{options:?}");
+        let help = client
+            .signature_help(DELIVERY_FILE, line, cursor)
+            .await
+            .unwrap();
+        assert_eq!(help["activeParameter"], 1);
+        assert_eq!(
+            sig_label(&help).unwrap().contains("Due: Date"),
+            date,
+            "{help}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(DELIVERY_FILE)).unwrap(),
+        DELIVERY
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn editing_the_first_argument_uses_the_unsaved_argument_to_its_right() {
+    let project = delivery_project();
+    let mut client = LspClient::spawn(project.path()).await.unwrap();
+    client.open_file(DELIVERY_FILE, DELIVERY).await;
+    let (_, line, start) = edit_call("Route(Cust, InvoiceReady);", "Route(|Cust, InvoiceReady);");
+    let width = |s: &str| s.encode_utf16().count() as u32;
+    // Keep the caret in the first argument while replacing only the second,
+    // then delete, retype and undo. None of these changes are on disk.
+    for (before, old, new, left, recipient) in [
+        ("Cust, ", "InvoiceReady", "DeliveryDate", "Cu", false),
+        ("", "Cust", "", "", false),
+        ("", "", "InvoiceReady /* 📦 */", "Invoice", false),
+        (
+            "InvoiceReady /* 📦 */, ",
+            "DeliveryDate",
+            "DeliveryAllowed",
+            "Invoice",
+            true,
+        ),
+        ("", "InvoiceReady /* 📦 */", "Cust", "C", true),
+        ("Cust, ", "DeliveryAllowed", "InvoiceReady", "Cu", true),
+    ] {
+        let from = start + width(before);
+        let to = from + width(old);
+        client
+            .change_range_no_wait(DELIVERY_FILE, (line, from)..(line, to), new)
+            .await;
+        let column = start + width(left);
+        let items = client.completion(DELIVERY_FILE, line, column).await;
+        let mut labels = completion_labels(&items);
+        labels.sort_unstable();
+        let (expected, parameter) = if recipient {
+            // AL also accepts the fixture's RecordRef by value.
+            (&["Cust", "Ref"][..], "Recipient: Record Customer")
+        } else {
+            (DELIVERY_FLAGS, "Flag: Boolean")
+        };
+        assert_eq!(labels, expected, "{before}{old} -> {new}");
+        let help = client
+            .signature_help(DELIVERY_FILE, line, column)
+            .await
+            .unwrap();
+        assert_eq!(help["activeParameter"], 0, "{before}{old} -> {new}");
+        assert_eq!(
+            help["signatures"].as_array().unwrap().len(),
+            2,
+            "{before}{old} -> {new}"
+        );
+        assert!(
+            sig_label(&help).unwrap().contains(parameter),
+            "{before}{old} -> {new}: {help}"
+        );
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_argument_completion_follows_typing_correction_and_undo() {
+    let project = delivery_project();
+    let mut client = LspClient::spawn_with_snippets(project.path(), true)
+        .await
+        .unwrap();
+    client.open_file(DELIVERY_FILE, DELIVERY).await;
+    let original = "Route(Cust, InvoiceReady);";
+
+    // Only the first argument changes the target type. The cursor stays at
+    // the same partly typed second argument through correction and undo.
+    for (call, boolean) in [
+        ("Route(Cust, |);", true),
+        ("Route(Cust, D|);", true),
+        ("Route(Cust, De|);", true),
+        ("Route(true, De|);", false),
+        ("Route(Cust, De|);", true),
+        ("Route(Cust, // 😀\r\n            |);", true),
+        ("Route(InvoiceReady, |);", false),
+        ("Route(Cust, |DeliveryDate);", true),
+        ("Route(Cust, |", true),
+        ("Route(true, |", false),
+        ("Route(Cust, | // choose a flag", true),
+    ] {
+        // Without a closing parenthesis the parser can consume the block's
+        // 'end' as an argument and lose the following local declarations.
+        let target = if call.ends_with(");") {
+            original
+        } else {
+            r#"ChangeStage(Enum::"Delivery Stage"::Waiting);"#
+        };
+        let (text, line, column) = edit_call(target, call);
+        client.change_file_no_wait(DELIVERY_FILE, &text).await;
+        let items = client.completion(DELIVERY_FILE, line, column).await;
+        let mut labels = completion_labels(&items);
+        labels.sort_unstable();
+        if boolean {
+            assert_eq!(labels, DELIVERY_FLAGS, "{call}");
+        } else {
+            assert!(
+                labels.contains(&"DeliveryDate") && labels.contains(&"Today"),
+                "{call}: {labels:?}"
+            );
+            for wrong in DELIVERY_FLAGS.iter().chain(["Cust"].iter()) {
+                assert!(!labels.contains(wrong), "{call}: {labels:?}");
+            }
+        }
+        let help = client
+            .signature_help(DELIVERY_FILE, line, column)
+            .await
+            .unwrap_or_else(|| panic!("missing signature for {call}"));
+        assert_eq!(help["activeParameter"], 1, "{call}");
+        assert_eq!(help["signatures"].as_array().unwrap().len(), 2, "{call}");
+        let parameter = if boolean {
+            "Allowed: Boolean"
+        } else {
+            "Due: Date"
+        };
+        assert!(
+            sig_label(&help).unwrap().contains(parameter),
+            "{call}: {help}"
+        );
+    }
+
+    for (call, expected) in [
+        ("SetFlag(|);", &["DeliveryAllowed", "InvoiceReady"][..]),
+        ("CheckFlag(/* explain */ |);", DELIVERY_FLAGS),
+    ] {
+        let (text, line, column) = edit_call(original, call);
+        client.change_file_no_wait(DELIVERY_FILE, &text).await;
+        let items = client.completion(DELIVERY_FILE, line, column).await;
+        let mut labels = completion_labels(&items);
+        labels.sort_unstable();
+        assert_eq!(labels, expected, "{call}");
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepting_a_completion_replaces_an_existing_argument_in_utf16_coordinates() {
+    let project = delivery_project();
+    let mut client = LspClient::spawn_with_snippets(project.path(), true)
+        .await
+        .unwrap();
+    client.open_file(DELIVERY_FILE, DELIVERY).await;
+    let original = r#"ChangeStage(Enum::"Delivery Stage"::Waiting);"#;
+    let accepted = r#"/* 😀 */ ChangeStage(Enum::"Delivery Stage"::"Shipped Today");"#;
+    for (call, label, want) in [
+        (
+            r#"/* 😀 */ ChangeStage("Shi|");"#,
+            "Shipped Today",
+            accepted,
+        ),
+        (r#"/* 😀 */ ChangeStage("Shi|);"#, "Shipped Today", accepted),
+        (
+            r#"/* 😀 */ ChangeStage(Enum::"Delivery Stage"::"Shi|");"#,
+            "Shipped Today",
+            accepted,
+        ),
+        (
+            r#"/* 😀 */ ChangeStage(|Waiting);"#,
+            "Shipped Today",
+            accepted,
+        ),
+        (
+            "CheckFlag(|InvoiceReady);",
+            "DeliveryAllowed",
+            "CheckFlag(DeliveryAllowed);",
+        ),
+        (r#"CheckFlag("tr|");"#, "true", "CheckFlag(true);"),
+    ] {
+        let (text, line, column) = edit_call(original, call);
+        client.change_file_no_wait(DELIVERY_FILE, &text).await;
+        let items = client.completion(DELIVERY_FILE, line, column).await;
+        let item = items
+            .iter()
+            .find(|item| item["label"] == label)
+            .unwrap_or_else(|| panic!("{call}: no {label} in {:?}", completion_labels(&items)));
+        let edit = &item["textEdit"];
+        let at = |edge: &str| {
+            let p = &edit["range"][edge];
+            assert_eq!(p["line"], line, "{call}: {item}");
+            p["character"].as_u64().unwrap() as usize
+        };
+        let range = at("start")..at("end");
+        assert!(range.start <= column as usize && range.end >= column as usize);
+        let source_line = text.lines().nth(line as usize).unwrap();
+        let mut units: Vec<u16> = source_line.encode_utf16().collect();
+        units.splice(range, edit["newText"].as_str().unwrap().encode_utf16());
+        let saved = text.replacen(source_line, &String::from_utf16(&units).unwrap(), 1);
+        assert_eq!(saved, DELIVERY.replace(original, want), "{call}: {item}");
+        client.change_file_no_wait(DELIVERY_FILE, &saved).await;
+    }
     client.shutdown().await;
 }

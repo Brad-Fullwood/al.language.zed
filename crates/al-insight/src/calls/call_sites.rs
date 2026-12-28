@@ -12,37 +12,35 @@ pub fn extract_call_sites(
     source: &str,
     procedure_name: &str,
 ) -> Vec<CallSite> {
-    let source_bytes = source.as_bytes();
-    let mut sites = Vec::new();
-
-    let proc_node = match find_procedure_node(tree, source_bytes, procedure_name) {
-        Some(n) => n,
-        None => return sites,
-    };
-
-    let mut cursor = proc_node.walk();
-    for child in proc_node.children(&mut cursor) {
-        if child.kind() == "begin_end_block" {
-            collect_call_sites_from_block(child, source_bytes, &mut sites);
-        }
-    }
-
-    sites
+    find_procedure_node(tree, source.as_bytes(), procedure_name)
+        .map(|node| call_sites_in_node(node, source))
+        .unwrap_or_default()
 }
 
 /// [`extract_call_sites`] for a declaration node the caller already holds.
 ///
 /// See [`procedure_var_types_in_node`] for why the node-taking form exists.
 pub fn call_sites_in_node(proc_node: tree_sitter::Node<'_>, source: &str) -> Vec<CallSite> {
+    declaration_sites(proc_node, source, false).0
+}
+
+/// The second list indexes calls that can see the page record. Two calls
+/// of the same name may have different receivers inside and outside `with`.
+pub(super) fn declaration_sites(
+    proc_node: tree_sitter::Node<'_>,
+    source: &str,
+    page: bool,
+) -> (Vec<CallSite>, Vec<usize>) {
     let source_bytes = source.as_bytes();
+    let mut implicit = Vec::new();
     let mut sites = Vec::new();
     let mut cursor = proc_node.walk();
     for child in proc_node.children(&mut cursor) {
         if child.kind() == "begin_end_block" {
-            collect_call_sites_from_block(child, source_bytes, &mut sites);
+            collect_call_sites_from_block(child, source_bytes, &mut sites, page, &mut implicit);
         }
     }
-    sites
+    (sites, implicit)
 }
 
 /// Iteratively collect call sites from a `begin_end_block` or any child node.
@@ -52,6 +50,8 @@ pub(super) fn collect_call_sites_from_block(
     node: tree_sitter::Node,
     source: &[u8],
     sites: &mut Vec<CallSite>,
+    page: bool,
+    implicit: &mut Vec<usize>,
 ) {
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
@@ -59,13 +59,23 @@ pub(super) fn collect_call_sites_from_block(
         for child in current.children(&mut cursor) {
             if child.kind() == "postfix_expression" {
                 if let Some(site) = parse_postfix_expression(child, source) {
+                    if page
+                        && matches!(site, CallSite::BareCall { .. })
+                        && al_syntax::binding::with_records(child).next().is_none()
+                    {
+                        implicit.push(sites.len());
+                    }
                     sites.push(site);
                 }
             }
             // An index and the list after `in` are flat tokens, like a
             // section head.
             if child.kind() == "bracketed_block" {
+                let start = sites.len();
                 collect_block_calls(child, source, sites);
+                if page && al_syntax::binding::with_records(child).next().is_none() {
+                    implicit.extend(start..sites.len());
+                }
                 continue;
             }
             // Keep walking into a call: its arguments hold calls too, as in
@@ -86,6 +96,15 @@ pub(super) fn collect_call_sites_from_block(
 /// the same text, and `al_syntax::collect_call_site_names` applies it to
 /// these blocks.
 pub fn head_call_sites(object_node: tree_sitter::Node<'_>, source: &str) -> Vec<CallSite> {
+    section_sites(object_node, source, false).0
+}
+
+pub(super) fn section_sites(
+    object_node: tree_sitter::Node<'_>,
+    source: &str,
+    page: bool,
+) -> (Vec<CallSite>, Vec<usize>) {
+    let mut implicit = Vec::new();
     let bytes = source.as_bytes();
     let mut sites = Vec::new();
     let mut stack = vec![object_node];
@@ -93,13 +112,23 @@ pub fn head_call_sites(object_node: tree_sitter::Node<'_>, source: &str) -> Vec<
         let mut cursor = current.walk();
         for child in current.children(&mut cursor) {
             if current.kind() == "object_section" && child.kind() == "parenthesized_block" {
+                let start = sites.len();
                 collect_block_calls(child, bytes, &mut sites);
+                // Only a page field has an executable source expression.
+                if page
+                    && current
+                        .child(0)
+                        .and_then(|node| node.utf8_text(bytes).ok())
+                        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("field"))
+                {
+                    implicit.extend(start..sites.len());
+                }
             } else {
                 stack.push(child);
             }
         }
     }
-    sites
+    (sites, implicit)
 }
 
 /// The calls inside `block` and its nested blocks, in source order. An
@@ -134,11 +163,26 @@ fn collect_block_calls(block: tree_sitter::Node<'_>, source: &[u8], sites: &mut 
                     continue;
                 };
                 let name = text.unquote_identifier().into_owned();
-                let receiver = (i >= 2
-                    && children[i - 1].utf8_text(source) == Ok(".")
-                    && matches!(children[i - 2].kind(), "identifier" | "quoted_identifier"))
-                .then(|| children[i - 2].utf8_text(source).ok())
-                .flatten();
+                // A dotted call never becomes a bare call just because its
+                // receiver is an indexed expression or another call.
+                let mut before = children[..i].iter().rev().filter(|node| !node.is_extra());
+                let receiver = if before
+                    .next()
+                    .is_some_and(|node| node.utf8_text(source) == Ok("."))
+                {
+                    let Some(object) = before
+                        .next()
+                        .filter(|node| matches!(node.kind(), "identifier" | "quoted_identifier"))
+                    else {
+                        continue;
+                    };
+                    let Ok(object) = object.utf8_text(source) else {
+                        continue;
+                    };
+                    Some(object)
+                } else {
+                    None
+                };
                 sites.push(match receiver {
                     Some(object) => CallSite::MemberCall {
                         object: object.unquote_identifier().into(),

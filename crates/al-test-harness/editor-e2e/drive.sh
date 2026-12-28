@@ -24,6 +24,7 @@
 #   drive.sh --no-settings-prompt         # pre-create al-lsp's .settings-prompt-shown file in the container
 #   drive.sh --toolchain                  # read-only DOTNET_ROOT and AL_TOOL_PATH, requires --symbols
 #   drive.sh --prebuilt                   # use prepared WASM and binaries from Cargo's target directory
+#   drive.sh --prebuilt --extension-wasm PATH   # use a separately built Zed component
 #   drive.sh --bin-dir DIR                # test installed/staged al-lsp, al-explorer and bridge together
 #   drive.sh --symbols DIR                # symbol packages for a project that has none in .alpackages
 #   drive.sh --line TEXT                  # text that must be readable in the frame (default: one of the
@@ -47,6 +48,8 @@ OUT=""
 BUILD_IMAGE=0
 TOOLCHAIN=0
 PREBUILT=0
+EXTENSION_WASM=""
+GRAMMAR_WASM="$ROOT/grammars/al.wasm"
 KEYS=""
 PROJ=""   # repo-relative project subdir to open (default: the bundled fixture in run-zed.sh)
 PROJ_DIR=""      # absolute project dir outside the repo
@@ -66,6 +69,7 @@ while [[ $# -gt 0 ]]; do
     --out)         OUT="$2"; shift 2 ;;
     --toolchain)   TOOLCHAIN=1; shift ;;
     --prebuilt)    PREBUILT=1; shift ;;
+    --extension-wasm) EXTENSION_WASM="$(realpath -e "$2")" || exit 2; shift 2 ;;
     --bin-dir)     BIN_DIR="$(cd "$2" && pwd -P)" || exit 2; shift 2 ;;
     --build-image) BUILD_IMAGE=1; shift ;;
     --keys)        KEYS="$2"; shift 2 ;;
@@ -89,6 +93,12 @@ case "$MODE" in
   vscode)  SCRIPT=/opt/al/run-vscode.sh;  RESULT=vscode.png;  : "${OUT:=$ROOT/target/vscode-screenshot.png}" ;;
   compare) SCRIPT=/opt/al/compare.sh;     RESULT=compare.png; : "${OUT:=$ROOT/target/al-editor-compare.png}" ;;
 esac
+if [[ -n "$EXTENSION_WASM" && ( "$MODE" == vscode || $PREBUILT != 1 ) ]]; then
+  echo "ERROR: --extension-wasm requires --prebuilt and Zed"; exit 2
+fi
+if [[ "$MODE" == vscode && -n "$KEYS$KEYS_FILE" ]]; then
+  echo "ERROR: --keys and --keys-file require Zed"; exit 2
+fi
 if [[ -n "$SYMBOLS" ]]; then
   compgen -G "$SYMBOLS/*.app" > /dev/null || { echo "no .app packages in $SYMBOLS"; exit 2; }
   MOUNTS+=(-v "$SYMBOLS:/symbols:ro")
@@ -120,10 +130,11 @@ rm -f "${OUT%.png}.failed.log"
 if [[ -n "$BIN_DIR" && ! -x "$BIN_DIR/al-lsp" ]]; then
   echo "ERROR: --bin-dir lacks an executable al-lsp"; exit 2
 fi
-BIN_DIR="${BIN_DIR:-$TARGET_DIR/debug}"
 if [[ "$MODE" != vscode && $PREBUILT == 1 ]]; then
-  "$ROOT/scripts/check-zed-wasm-component.sh" "$ROOT/extension.wasm" || exit 1
-  [[ -s "$ROOT/grammars/al.wasm" && -x "$BIN_DIR/al-lsp" &&
+  BIN_DIR="${BIN_DIR:-$TARGET_DIR/debug}"
+  EXTENSION_WASM="${EXTENSION_WASM:-$ROOT/extension.wasm}"
+  "$ROOT/scripts/check-zed-wasm-component.sh" "$EXTENSION_WASM" || exit 1
+  [[ -s "$GRAMMAR_WASM" && -x "$BIN_DIR/al-lsp" &&
      -x "$TARGET_DIR/debug/gen-zed-index" ]] || { echo "ERROR: incomplete prebuilt extension"; exit 2; }
 elif [[ "$MODE" != vscode ]]; then
   command -v tree-sitter >/dev/null 2>&1 || {
@@ -131,25 +142,32 @@ elif [[ "$MODE" != vscode ]]; then
     exit 1
   }
   echo "=== building current Zed extension + grammar WASM artifacts ==="
+  # A dev installation can point at this checkout. Build into the target
+  # directory so an isolated test never replaces the host editor's extension.
+  EXTENSION_WASM="$TARGET_DIR/wasm32-wasip2/release/zed_al.wasm"
+  GRAMMAR_WASM="$TARGET_DIR/editor-e2e/al.wasm"
   (
     cd "$ROOT" &&
       rustup target add wasm32-wasip2 >/dev/null &&
-      cargo build -q -p zed-al --target wasm32-wasip2 --release &&
-      install -m 0644 "$TARGET_DIR/wasm32-wasip2/release/zed_al.wasm" extension.wasm
+      cargo build -q -p zed-al --target wasm32-wasip2 --release
   ) || { echo "Zed extension component build failed"; exit 1; }
-  mkdir -p "$ROOT/grammars"
+  mkdir -p "$(dirname "$GRAMMAR_WASM")" || exit 1
   (
     cd "$ROOT/tree-sitter-al" &&
-      tree-sitter build --wasm --output "$ROOT/grammars/al.wasm"
+      tree-sitter build --wasm --output "$GRAMMAR_WASM"
   ) || { echo "Zed grammar WASM build failed"; exit 1; }
-  "$ROOT/scripts/check-zed-wasm-component.sh" "$ROOT/extension.wasm" || {
+  "$ROOT/scripts/check-zed-wasm-component.sh" "$EXTENSION_WASM" || {
     echo "The freshly built Rust extension is not loadable by current Zed."
     exit 1
   }
-  # al-lsp native binary (runs inside the container; the extension spawns it).
-  if [[ ! -x "$BIN_DIR/al-lsp" ]]; then
+  # Ask Cargo to check freshness even when an older al-lsp exists. Only
+  # --prebuilt and an explicit --bin-dir intentionally skip this step.
+  if [[ -z "$BIN_DIR" ]]; then
     echo "=== building al-lsp (needed by the extension inside Zed) ==="
-    ( cd "$ROOT" && cargo build -p al-lsp --bin al-lsp ) || { echo "al-lsp build failed"; exit 1; }
+    BIN_DIR="$TARGET_DIR/debug"
+    features=()
+    if [[ $TOOLCHAIN == 1 ]]; then features=(--features semantic); fi
+    ( cd "$ROOT" && cargo build -p al-lsp --bin al-lsp "${features[@]}" ) || { echo "al-lsp build failed"; exit 1; }
   fi
 fi
 
@@ -186,8 +204,12 @@ MOUNTS+=(-v "$HERE/container:/opt/al:ro")
 # writing a target symlink into the checkout or changing the host install.
 if [[ "$MODE" != vscode ]]; then
   BIN_DIR="$(cd "$BIN_DIR" && pwd -P)" || exit 2
+  # Absolute paths differ inside the container. Compare the three digests
+  # in the same order as run-zed.sh, recorded before mounting the files.
+  expected_zed=$(sha256sum "$BIN_DIR/al-lsp" "$EXTENSION_WASM" "$GRAMMAR_WASM" | cut -d' ' -f1) || exit 2
   MOUNTS+=(-v "$BIN_DIR:/opt/al-bin:ro")
-  EXTRA_ENV+=(-e AL_E2E_BIN_DIR=/opt/al-bin)
+  MOUNTS+=(-v "$EXTENSION_WASM:/opt/extension.wasm:ro" -v "$GRAMMAR_WASM:/opt/al.wasm:ro")
+  EXTRA_ENV+=(-e AL_E2E_BIN_DIR=/opt/al-bin -e AL_E2E_EXTENSION_WASM=/opt/extension.wasm -e AL_E2E_GRAMMAR_WASM=/opt/al.wasm)
 fi
 if [[ -n "$PROJ_DIR" ]]; then
   MOUNTS+=(-v "$PROJ_DIR:/extproj:$PROJ_MODE"); EXTRA_ENV+=(-e EXT_PROJ=/extproj)
@@ -235,12 +257,25 @@ visible_line() {
   return 1
 }
 
+if [[ -n "$KEYS" ]]; then
+  keys_rc=$(cat "$OUTDIR/zed.keys-status" 2>/dev/null)
+  if [[ ! $keys_rc =~ ^[0-9]+$ ]]; then
+    bad_behaviour "Zed did not report the interaction result"
+  elif [[ $keys_rc != 0 ]]; then
+    bad_behaviour "Zed interaction exited with code $keys_rc"
+    # The runner returns the script's status after saving the frame.
+    if [[ "$MODE" == zed && $container_rc == "$keys_rc" ]]; then container_rc=0; fi
+  fi
+fi
 [[ $container_rc -eq 0 ]] || bad_picture "the container ended with exit code $container_rc"
 for f in "$RESULT" "${FRAMES[@]/%/.png}"; do
   [[ -s "$OUTDIR/$f" ]] || bad_picture "no $f from this run"
 done
 
 if [[ "$MODE" != vscode ]]; then
+  if [[ ! -s "$OUTDIR/zed.sha256" || "$(cut -d' ' -f1 "$OUTDIR/zed.sha256")" != "$expected_zed" ]]; then
+    bad_behaviour "Zed did not report the selected al-lsp, extension and grammar hashes"
+  fi
   procs=$(count AL_LSP_PROCS); dev=$(count AL_LSP_DEV)
   [[ "$procs" == 1 ]] || bad_behaviour "${procs:-no} al-lsp servers run inside Zed, expected 1"
   [[ "$dev" == 1 ]]   || bad_behaviour "${dev:-no} al-lsp servers are the managed dev/ copy, expected 1"
@@ -276,6 +311,8 @@ kept=""; [[ $picture$behaviour == PASSPASS ]] || kept=.failed
 [[ -n "$kept" ]] && cp "$LOG" "${OUT%.png}$kept.log"
 [[ -f "$OUTDIR/zed.log" ]] && cp "$OUTDIR/zed.log" "$OUT_DIR/zed-editor.log"
 [[ -f "$OUTDIR/zed-app.log" ]] && cp "$OUTDIR/zed-app.log" "$OUT_DIR/zed-app.log"
+[[ -f "$OUTDIR/zed-lsp.log" ]] && cp "$OUTDIR/zed-lsp.log" "$OUT_DIR/zed-lsp.log"
+[[ -f "$OUTDIR/zed.sha256" ]] && cp "$OUTDIR/zed.sha256" "$OUT_DIR/zed.sha256"
 for f in "$OUTDIR"/shot-*.png "$OUTDIR"/artifact-*; do [[ -f "$f" ]] && cp "$f" "$OUT_DIR/"; done   # artifact-*: files a --keys-file script copies to /out
 [[ -f "$OUTDIR/dap.log" ]] && cp "$OUTDIR/dap.log" "$OUT_DIR/"
 if [[ "$MODE" == "compare" ]]; then

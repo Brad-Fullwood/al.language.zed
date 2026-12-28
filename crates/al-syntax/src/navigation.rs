@@ -13,10 +13,30 @@ use tree_sitter::{Node, Tree};
 /// tree. ASCII-only lines are equal in both representations; lines with
 /// non-ASCII characters need the conversion to land on the correct node.
 pub fn find_node_at_position<'a>(tree: &'a Tree, source: &str, pos: Position) -> Option<Node<'a>> {
-    let row = pos.line as usize;
-    let line = source.lines().nth(row).unwrap_or("");
-    let column = super::utf16_col_to_byte_offset(line, pos.character as usize);
-    let point = tree_sitter::Point { row, column };
+    node_on_line(
+        tree,
+        source.lines().nth(pos.line as usize).unwrap_or(""),
+        pos,
+    )
+}
+
+impl crate::SourceLines<'_> {
+    /// As [`find_node_at_position`], reusing the line index when looking
+    /// up many positions in the same tree.
+    pub fn node_at_position<'a>(&self, tree: &'a Tree, pos: Position) -> Option<Node<'a>> {
+        node_on_line(tree, self.line(pos.line as usize), pos)
+    }
+}
+
+pub(crate) fn point_on_line(line: &str, pos: Position) -> tree_sitter::Point {
+    tree_sitter::Point {
+        row: pos.line as usize,
+        column: super::utf16_col_to_byte_offset(line, pos.character as usize),
+    }
+}
+
+fn node_on_line<'a>(tree: &'a Tree, line: &str, pos: Position) -> Option<Node<'a>> {
+    let point = point_on_line(line, pos);
     let root = tree.root_node();
     root.descendant_for_point_range(point, point)
 }
@@ -303,8 +323,7 @@ pub fn count_identifier_occurrences(
 /// — not an identifier.
 ///
 /// Scope is deliberately narrow to avoid false positives: only the event-name
-/// argument (the 3rd positional argument, mirroring
-/// `insight::calls::parse_subscriber_target_from_attrs`) of an `EventSubscriber`
+/// argument (the 3rd positional argument) of an `EventSubscriber`
 /// attribute is matched, so unrelated string literals that happen to equal
 /// `event_name` are never reported.
 pub fn find_event_subscriber_references(
@@ -325,6 +344,9 @@ pub fn find_event_subscriber_references(
 pub struct SubscriberArgument {
     /// The name with its quotes, `Type::` prefix and `''` escapes removed.
     pub name: String,
+    /// Only a bare integer can denote an object ID. A quoted numeric name
+    /// such as `Codeunit::"50104"` has the same cleaned text but names another object.
+    pub numeric_id: Option<i64>,
     /// The range of the token spelling the name: the `'…'` literal for the
     /// event and element arguments, the identifier after `::` for the object.
     pub range: tree_sitter::Range,
@@ -332,7 +354,7 @@ pub struct SubscriberArgument {
 
 /// The name arguments of one `[EventSubscriber(...)]` attribute.
 ///
-/// The positional order mirrors `insight::calls::parse_subscriber_target_from_attrs`:
+/// The positional order is
 /// `(ObjectType, Object, Event, Element, …)`.
 #[derive(Debug, Clone)]
 pub struct EventSubscriberAttribute {
@@ -361,67 +383,78 @@ pub fn find_event_subscriber_attributes(tree: &Tree, text: &str) -> Vec<EventSub
     let source = text.as_bytes();
     let mut found = Vec::new();
     walk_tree(tree.root_node(), &mut |node| {
-        if node.kind() != "attribute" {
-            return;
+        if let Some(attribute) = event_subscriber_attribute(node, source) {
+            found.push(attribute);
         }
-        let attr_name = node
-            .child_by_field_name("name")
-            .or_else(|| node.child(0))
-            .and_then(|n| n.utf8_text(source).ok())
-            .unwrap_or("");
-        if !attr_name.trim().eq_ignore_ascii_case("EventSubscriber") {
-            return;
-        }
-        let mut ac = node.walk();
-        let Some(arg_list) = node
-            .children(&mut ac)
-            .find(|n| n.kind() == "attribute_argument_list")
-        else {
-            return;
-        };
-        let mut lc = arg_list.walk();
-        let args: Vec<Node> = arg_list
-            .children(&mut lc)
-            .filter(|n| n.kind() == "attribute_argument")
-            .collect();
-        let argument = |index: usize| {
-            args.get(index).and_then(|arg| {
-                let token = subscriber_name_token(*arg);
-                let text = token.utf8_text(source).ok()?;
-                Some(SubscriberArgument {
-                    name: crate::clean_attr_arg(text),
-                    range: token.range(),
-                })
-            })
-        };
-        found.push(EventSubscriberAttribute {
-            object_type: args
-                .first()
-                .and_then(|arg| arg.utf8_text(source).ok())
-                .map(crate::clean_attr_arg)
-                .unwrap_or_default(),
-            object: argument(1),
-            event: argument(2),
-            element: argument(3),
-        });
     });
     found
 }
 
+/// Read one EventSubscriber from its grammar arguments. Comments and commas
+/// inside them are trivia or literal contents, not argument boundaries.
+pub fn event_subscriber_attribute(
+    node: Node<'_>,
+    source: &[u8],
+) -> Option<EventSubscriberAttribute> {
+    if node.kind() != "attribute" {
+        return None;
+    }
+    let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
+    if !name.eq_ignore_ascii_case("EventSubscriber") {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let list = node
+        .children(&mut cursor)
+        .find(|n| n.kind() == "attribute_argument_list")?;
+    let mut cursor = list.walk();
+    let mut args = list
+        .children(&mut cursor)
+        .filter(|n| n.kind() == "attribute_argument");
+    let argument = |arg: Node<'_>| {
+        let token = subscriber_name_token(arg);
+        let text = token.utf8_text(source).ok()?;
+        Some(SubscriberArgument {
+            name: crate::clean_attr_arg(text),
+            numeric_id: arg.utf8_text(source).ok()?.trim().parse().ok(),
+            range: token.range(),
+        })
+    };
+    Some(EventSubscriberAttribute {
+        object_type: args
+            .next()
+            .and_then(argument)
+            .map(|arg| arg.name)
+            .unwrap_or_default(),
+        object: args.next().and_then(argument),
+        event: args.next().and_then(argument),
+        element: args.next().and_then(argument),
+    })
+}
+
 /// The node spelling an attribute argument's name.
 ///
-/// `Codeunit::"Sales-Post"` puts the name on the `member` field of a
-/// `scope_suffix`, so only that part may be rewritten; the `'…'` literals and a
-/// bare identifier are the whole argument.
+/// The last member of a scope expression names the object. In
+/// Codeunit::Food.Produce.Orchard the namespace must survive an object rename.
+/// String literals and bare integer IDs are the whole argument.
 fn subscriber_name_token(argument: Node<'_>) -> Node<'_> {
     fn scope_member<'a>(node: Node<'a>) -> Option<Node<'a>> {
-        if node.kind() == "scope_suffix" {
-            if let Some(member) = node.child_by_field_name("member") {
-                return Some(member);
+        if node.kind() == "postfix_expression" {
+            let mut cursor = node.walk();
+            let mut member = None;
+            for child in node.children(&mut cursor) {
+                match child.kind() {
+                    "scope_suffix" => member = child.child_by_field_name("member"),
+                    "member_suffix" if member.is_some() => {
+                        member = child.child_by_field_name("member")
+                    }
+                    _ => {}
+                }
             }
+            return member;
         }
         let mut cursor = node.walk();
-        let found = node.children(&mut cursor).find_map(scope_member);
+        let found = node.named_children(&mut cursor).find_map(scope_member);
         found
     }
     scope_member(argument).unwrap_or(argument)
@@ -867,6 +900,45 @@ pub(crate) fn collect_primary_expression_names_into(
 mod tests {
     use super::*;
     use crate::AlParser;
+
+    #[test]
+    fn subscriber_names_keep_their_spelling_and_select_only_the_final_token() {
+        for (selector, name, spelling, numeric_id) in [
+            ("50104", "50104", "50104", Some(50104)),
+            (r#"Codeunit::"50104""#, "50104", r#""50104""#, None),
+            (
+                r#"Codeunit::Food.Produce."Orchard ""A"".""#,
+                r#"Orchard "A"."#,
+                r#""Orchard ""A"".""#,
+                None,
+            ),
+            (
+                "Codeunit::/* comment */ Orchard",
+                "Orchard",
+                "Orchard",
+                None,
+            ),
+        ] {
+            let text = format!(
+                "codeunit 50100 Subs {{ [eventsubscriber(ObjectType::Codeunit, /* source, type */ {selector}, /* hook */ 'OnPick', 'Farmer''s, field', false, false)] local procedure Log() begin end; }}"
+            );
+            let tree = AlParser::parse_quick(&text).tree;
+            assert!(!tree.root_node().has_error(), "{selector}");
+            let mut attrs = find_event_subscriber_attributes(&tree, &text);
+            assert_eq!(attrs.len(), 1);
+            let attr = attrs.pop().unwrap();
+            assert_eq!(attr.object_type, "Codeunit");
+            let object = attr.object.unwrap();
+            assert_eq!(object.name, name);
+            assert_eq!(object.numeric_id, numeric_id);
+            assert_eq!(
+                &text[object.range.start_byte..object.range.end_byte],
+                spelling
+            );
+            assert_eq!(attr.event.unwrap().name, "OnPick");
+            assert_eq!(attr.element.unwrap().name, "Farmer's, field");
+        }
+    }
 
     /// The grammar nests `repeat($.attribute)` inside `procedure_declaration`,
     /// so the node's own row is the first attribute's line. Subscribers and

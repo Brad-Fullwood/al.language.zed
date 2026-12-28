@@ -25,48 +25,84 @@ struct IdentifierEdit {
     close_quote: bool,
 }
 
-impl IdentifierEdit {
+#[derive(Default)]
+struct CompletionSite {
+    edit: Option<IdentifierEdit>,
+    can_add_call: bool,
+}
+
+impl CompletionSite {
     fn at(text: &str, pos: Position) -> Option<Self> {
-        let line = text.lines().nth(pos.line as usize)?;
-        let cursor = al_syntax::utf16_col_to_byte_offset(line, pos.character as usize);
-        let before = &line[..cursor];
+        let prefix = al_syntax::context::prefix_at(text, pos.line, pos.character)?;
+        let before = prefix.rsplit('\n').next()?;
+        let cursor = before.len();
+        let rest = &text[prefix.len() - cursor..];
+        let line = rest.split(['\r', '\n']).next()?;
         let to_pos =
             |offset| Position::new(pos.line, al_syntax::byte_col_to_utf16_col(line, offset));
-        if let Some(start) = al_syntax::context::open_identifier_start(before) {
-            let closing = al_syntax::context::identifier_closing_quote(&line[start..])
-                .map(|offset| start + offset)
-                .filter(|&end| end >= cursor);
-            return Some(Self {
-                range: Range::new(to_pos(start + 1), to_pos(closing.unwrap_or(cursor))),
-                quoted: true,
-                close_quote: closing.is_none(),
-            });
-        }
-
-        // In the middle of an unquoted name a prefix-only replacement
-        // leaves the rest of the old name attached to the selected one.
-        let name_char = |c: char| c.is_alphanumeric() || c == '_';
-        let start = before.trim_end_matches(name_char).len();
-        let end = line.len() - line[cursor..].trim_start_matches(name_char).len();
-        (start < cursor && cursor < end).then(|| Self {
-            range: Range::new(to_pos(start), to_pos(end)),
-            quoted: false,
-            close_quote: false,
+        let name = al_syntax::context::completion_identifier(line, cursor)?;
+        let quoted = name.inside_quotes;
+        let close_quote = name.needs_closing_quote;
+        let start = name.range.start + usize::from(quoted);
+        let end = name.range.end - usize::from(quoted && !close_quote);
+        Some(Self {
+            edit: (quoted || cursor < end).then(|| IdentifierEdit {
+                range: Range::new(to_pos(start), to_pos(end)),
+                quoted,
+                close_quote,
+            }),
+            can_add_call: !al_syntax::context::after_trivia(&rest[name.range.end..])
+                .starts_with('('),
         })
     }
+}
 
-    fn for_item(self, label: &str, insert_text: Option<&str>) -> CompletionTextEdit {
-        let new_text = if self.quoted {
+impl IdentifierEdit {
+    fn for_item(
+        mut self,
+        label: &str,
+        insert_text: Option<&str>,
+        literal: bool,
+        call: bool,
+    ) -> CompletionTextEdit {
+        // The text of a value completion can be a whole expression. Keeping
+        // the user's quotes would turn it into a reference to a single name.
+        let qualified = insert_text.is_some_and(|s| !s.starts_with('"') && s.contains("::"));
+        let mut new_text = if self.quoted && (qualified || literal) {
+            self.range.start.character -= 1;
+            if !self.close_quote {
+                self.range.end.character += 1;
+            }
+            insert_text.unwrap_or(label).to_owned()
+        } else if self.quoted {
             let mut name = label.replace('"', "\"\"");
-            if self.close_quote {
+            // Include the auto-closing quote when appending () outside it.
+            if call && !self.close_quote {
+                self.range.end.character += 1;
+            }
+            if self.close_quote || call {
                 name.push('"');
             }
             name
         } else {
             insert_text.unwrap_or(label).to_owned()
         };
+        if call {
+            new_text.push_str("()");
+        }
         CompletionTextEdit::Edit(TextEdit::new(self.range, new_text))
     }
+}
+
+// Zed accepts a plain identifier verbatim. Only a complete, parameterless
+// signature proves that adding () will fix AA0008 without inventing arguments.
+fn takes_no_arguments(label: &str, detail: &str) -> bool {
+    // Source declarations start at '(', package signatures include the name.
+    let signature = detail.strip_prefix(label).unwrap_or(detail).trim_start();
+    let mut empty = true;
+    signature.starts_with('(')
+        && al_syntax::context::scan_signature(signature, |_, _, _| empty = false).is_some()
+        && empty
 }
 
 pub(crate) async fn handle_completion(
@@ -95,7 +131,9 @@ pub(super) fn response(
     if entries.is_empty() {
         return None;
     }
-    let edit = text.and_then(|text| IdentifierEdit::at(text, position));
+    let site = text
+        .and_then(|text| CompletionSite::at(text, position))
+        .unwrap_or_default();
     let items: Vec<CompletionItem> = entries
         .into_iter()
         .map(|e| {
@@ -153,7 +191,19 @@ pub(super) fn response(
                     kind == CompletionItemKind::SNIPPET && contains_snippet_placeholder(text)
                 })
                 .map(|_| InsertTextFormat::SNIPPET);
-            let text_edit = edit
+            let call = site.can_add_call
+                && matches!(
+                    kind,
+                    CompletionItemKind::METHOD | CompletionItemKind::FUNCTION
+                )
+                && e.insert_text.as_deref().is_none_or(|text| {
+                    text == e.label || (text.starts_with('"') && text.ends_with('"'))
+                })
+                && e.detail
+                    .as_deref()
+                    .is_some_and(|d| takes_no_arguments(&e.label, d));
+            let text_edit = site
+                .edit
                 .filter(|_| {
                     matches!(
                         kind,
@@ -169,13 +219,23 @@ pub(super) fn response(
                             | CompletionItemKind::MODULE
                     )
                 })
-                .map(|edit| edit.for_item(&e.label, e.insert_text.as_deref()));
+                .map(|edit| {
+                    let literal =
+                        kind == CompletionItemKind::VALUE && e.detail.as_deref() == Some("Boolean");
+                    edit.for_item(&e.label, e.insert_text.as_deref(), literal, call)
+                });
+            let mut insert_text = e.insert_text;
+            if call && text_edit.is_none() {
+                insert_text
+                    .get_or_insert_with(|| e.label.clone())
+                    .push_str("()");
+            }
             CompletionItem {
                 label: e.label,
                 kind: Some(kind),
                 detail: e.detail,
                 documentation,
-                insert_text: e.insert_text,
+                insert_text,
                 text_edit,
                 insert_text_format,
                 sort_text: e.sort_text,
@@ -194,8 +254,8 @@ mod tests {
         let (before, after) = source.split_once('|').unwrap();
         let mut line = format!("{before}{after}");
         let pos = Position::new(0, before.encode_utf16().count() as u32);
-        let edit = IdentifierEdit::at(&line, pos).unwrap();
-        let CompletionTextEdit::Edit(edit) = edit.for_item(label, insert) else {
+        let edit = CompletionSite::at(&line, pos).unwrap().edit.unwrap();
+        let CompletionTextEdit::Edit(edit) = edit.for_item(label, insert, false, false) else {
             panic!("expected one edit");
         };
         assert!(edit.range.start <= pos && edit.range.end >= pos);
@@ -205,11 +265,48 @@ mod tests {
     }
 
     #[test]
+    fn accepts_a_qualified_value_without_losing_the_scope_or_duplicating_quotes() {
+        let insert = r#"Enum::"Payment State"::"Shipped Today""#;
+        for source in [
+            r#"State("Sh|");"#,
+            r#"State("Sh|);"#,
+            r#"State("Sh|ipped Yesterday");"#,
+            r#"State(|"Old Value");"#,
+            r#"State(|Waiting);"#,
+            r#"State(Wai|ting);"#,
+        ] {
+            assert_eq!(
+                apply_identifier(source, "Shipped Today", Some(insert)),
+                format!("State({insert});"),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            apply_identifier(
+                r#"State(Enum::"Payment State"::"Sh|");"#,
+                "Shipped Today",
+                None
+            ),
+            format!("State({insert});")
+        );
+        assert_eq!(
+            apply_identifier(r#"Cust."A|""#, "A::B", Some(r#""A::B""#)),
+            r#"Cust."A::B""#
+        );
+        assert_eq!(
+            apply_identifier("CheckFlag(|Invalid);", "Enabled", None),
+            "CheckFlag(Enabled);"
+        );
+    }
+
+    #[test]
     fn accepts_one_escaped_identifier_even_with_auto_close_and_non_bmp_text() {
         for source in [
             r#"Rec."A ""b"" c.|"#,
             r#"Rec."A ""b"" c.|""#,
             r#"Rec."A |suffix""#,
+            r#"Rec."A "|"b"" c.""#,
+            r#"Rec."A ""b"|" c.""#,
         ] {
             assert_eq!(
                 apply_identifier(source, "A \"b\" c.", None),
@@ -245,10 +342,105 @@ mod tests {
             "'\"",
         ] {
             assert_eq!(
-                IdentifierEdit::at(line, Position::new(0, line.len() as u32)),
+                CompletionSite::at(line, Position::new(0, line.len() as u32))
+                    .unwrap()
+                    .edit,
                 None,
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn accepts_only_proven_zero_argument_calls_and_keeps_existing_arguments() {
+        use al_analysis::queries::completions::{CompletionEntry, CompletionKind};
+
+        let accept = |source: &str, label: &str, detail: &str, kind| {
+            let (before, after) = source.split_once('|').unwrap();
+            let mut text = format!("{before}{after}");
+            let pos = Position::new(0, before.encode_utf16().count() as u32);
+            let entry = CompletionEntry {
+                label: label.into(),
+                kind,
+                detail: Some(detail.into()),
+                documentation: None,
+                insert_text: None,
+                sort_text: None,
+            };
+            let Some(CompletionResponse::Array(items)) = response(Some(&text), pos, vec![entry])
+            else {
+                panic!("missing completion");
+            };
+            let item = &items[0];
+            assert_ne!(item.insert_text_format, Some(InsertTextFormat::SNIPPET));
+            match &item.text_edit {
+                Some(CompletionTextEdit::Edit(edit)) => {
+                    let byte = |p: Position| {
+                        al_syntax::utf16_col_to_byte_offset(&text, p.character as usize)
+                    };
+                    text.replace_range(
+                        byte(edit.range.start)..byte(edit.range.end),
+                        &edit.new_text,
+                    );
+                }
+                None => {
+                    // A plain completion replaces the prefix in Zed.
+                    let start = before.trim_end_matches(char::is_alphanumeric).len();
+                    text.replace_range(
+                        start..before.len(),
+                        item.insert_text.as_deref().unwrap_or(label),
+                    );
+                }
+                _ => panic!("expected a single edit"),
+            }
+            text
+        };
+        use CompletionKind::{Field, Function, Method};
+        for source in [
+            "Send(Rec.Ge|);",
+            "Send(Rec.|Old);",
+            "Send(Rec.Ge|tOld);",
+            "Send(Rec.Ge|());",
+            "Send(Rec.|Old());",
+        ] {
+            assert_eq!(
+                accept(source, "Get", "Get(): Boolean", Method),
+                "Send(Rec.Get());",
+                "{source}"
+            );
+        }
+        for source in [
+            r#"/* 🚚 */ Send(Rec."Ge|");"#,
+            r#"/* 🚚 */ Send(Rec."Ge|);"#,
+            r#"/* 🚚 */ Send(Rec."Ge|t old"());"#,
+        ] {
+            assert_eq!(
+                accept(source, "Get \"it\"", "(): Boolean", Method),
+                r#"/* 🚚 */ Send(Rec."Get ""it"""());"#,
+                "{source}"
+            );
+        }
+        for rest in [
+            " (1)",
+            " /* intervening */ ()",
+            "\r\n// comment\r\n()",
+            "/* ( */\n()",
+        ] {
+            let source = format!("Rec.Ge|{rest};");
+            assert_eq!(
+                accept(&source, "Get", "Get()", Method),
+                format!("Rec.Get{rest};")
+            );
+        }
+        assert_eq!(accept("To|;", "Today", "(): Date", Function), "Today();");
+        for (detail, kind) in [
+            ("Get(Key: Text): Boolean", Method),
+            ("Get(", Method),
+            ("Record method", Method),
+            ("AL trigger", Method),
+            ("(): Boolean", Field),
+        ] {
+            assert_eq!(accept("Rec.Ge|;", "Get", detail, kind), "Rec.Get;");
         }
     }
 

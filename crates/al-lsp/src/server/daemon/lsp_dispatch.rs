@@ -446,6 +446,7 @@ pub(super) async fn dispatch_code_actions(
         }
     }
     actions.extend(source_actions(workspace, &uri, range));
+    actions.retain(super::super::handlers::unique_using_actions());
     if version(workspace) != read_version {
         return rpc_error(
             id,
@@ -1218,42 +1219,65 @@ pub(super) fn dispatch_subscribers(
             );
         }
     };
+    // The symbol index has package and source metadata. The graph also
+    // includes handlers from extracted package source and knows whether a
+    // publisher was actually found. Join these before producing JSON.
     let results = workspace.symbols.get_events(event);
-    let mut subscribers: Vec<serde_json::Value> = results
-        .subscribers
-        .iter()
-        .map(|s| {
-            serde_json::json!({
-                "objectKind": s.object.kind.to_string(),
-                "objectName": s.object.name,
-                "methodName": s.method.name,
-                "targetObjectType": s.target_object_type,
-                "targetObjectName": s.target_object_name,
-                "targetEventName": s.target_event_name,
-                "package": s.object.package,
-                "resolved": true,
-                "source_availability": workspace.symbols.source_availability(&s.object),
-            })
-        })
-        .collect();
+    let mut indexed = std::collections::HashMap::new();
+    let mut subscribers = Vec::with_capacity(results.subscribers.len());
+    let key = |kind: &str, object: &str, method: &str, event: &str| {
+        (
+            kind.to_ascii_lowercase(),
+            object.identifier_key(),
+            method.identifier_key(),
+            event.identifier_key(),
+        )
+    };
+    for s in &results.subscribers {
+        let kind = s.object.kind.to_string();
+        let identity = key(&kind, &s.object.name, &s.method.name, &s.target_event_name);
+        let std::collections::hash_map::Entry::Vacant(entry) = indexed.entry(identity) else {
+            continue;
+        };
+        entry.insert(subscribers.len());
+        subscribers.push(serde_json::json!({
+            "objectKind": kind,
+            "objectName": s.object.name,
+            "methodName": s.method.name,
+            "targetObjectType": s.target_object_type,
+            "targetObjectName": s.target_object_name,
+            "targetEventName": s.target_event_name,
+            "package": s.object.package,
+            "resolved": false,
+            "source_availability": workspace.symbols.source_availability(&s.object),
+        }));
+    }
 
-    // Microsoft symbol packages carry no EventSubscriber attribute, so the
-    // symbol index sees workspace subscribers only. The insight graph also
-    // holds the subscribers parsed out of each package's extracted AL source,
-    // which is the set `trace` was reporting while this method returned [].
+    let mut package_of = subscriber_package_resolver(workspace);
     for matched in al_insight::discovery::subscribers_of(&graph, event) {
+        let identity = key(
+            &matched.object_kind,
+            &matched.object_name,
+            &matched.method_name,
+            &matched.target_event,
+        );
+        if let Some(&position) = indexed.get(&identity) {
+            subscribers[position]["resolved"] = matched.resolved.into();
+            subscribers[position]["targetObjectName"] = matched.target_object.into();
+            continue;
+        }
+        indexed.insert(identity, subscribers.len());
         subscribers.push(serde_json::json!({
             "objectKind": matched.object_kind,
             "objectName": matched.object_name,
             "methodName": matched.method_name,
-            "targetObjectType": "",
+            "targetObjectType": matched.target_kind.map(|kind| format!("ObjectType::{kind}")).unwrap_or_default(),
             "targetObjectName": matched.target_object,
             "targetEventName": matched.target_event,
-            "package": package_of_object(workspace, &matched.object_name),
+            "package": package_of(&matched.object_name),
             "resolved": matched.resolved,
         }));
     }
-    dedup_subscribers(&mut subscribers);
 
     Response {
         id,
@@ -1263,50 +1287,27 @@ pub(super) fn dispatch_subscribers(
     }
 }
 
-/// The package that owns an object name, for rows whose source carries no
-/// package of its own (insight-graph nodes). Workspace objects win over a
-/// same-named package object because the workspace copy is the one a developer
-/// can change.
-fn package_of_object(workspace: &Workspace, object_name: &str) -> String {
-    if workspace_file_objects(workspace)
-        .iter()
-        .any(|info| info.name.is_identifier(object_name))
-    {
-        return WORKSPACE_PACKAGE.to_string();
-    }
-    workspace
-        .symbols
-        .get_by_name(object_name)
-        .first()
-        .map(|entry| entry.package.clone())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-/// Collapse rows that name the same handler. The symbol index and the insight
-/// graph both see a workspace subscriber, so the merge above lists it twice.
-fn dedup_subscribers(subscribers: &mut Vec<serde_json::Value>) {
-    let mut seen = std::collections::HashSet::new();
-    let mut unique = Vec::with_capacity(subscribers.len());
-    for row in subscribers.drain(..) {
-        let key = (
-            row.get("objectName")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_lowercase(),
-            row.get("methodName")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_lowercase(),
-            row.get("targetEventName")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_lowercase(),
-        );
-        if seen.insert(key) {
-            unique.push(row);
+/// Workspace objects take precedence over package objects of the same
+/// name. Index the workspace at most once, and only for graph-only rows.
+fn subscriber_package_resolver(workspace: &Workspace) -> impl FnMut(&str) -> String + '_ {
+    let mut names = None;
+    move |object_name| {
+        let workspace_names = names.get_or_insert_with(|| {
+            workspace_file_objects(workspace)
+                .into_iter()
+                .map(|info| info.name.identifier_key())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        if workspace_names.contains(&object_name.identifier_key()) {
+            return WORKSPACE_PACKAGE.to_string();
         }
+        workspace
+            .symbols
+            .get_by_name(object_name)
+            .first()
+            .map(|entry| entry.package.clone())
+            .unwrap_or_else(|| "unknown".to_string())
     }
-    *subscribers = unique;
 }
 
 pub(super) fn dispatch_composed(

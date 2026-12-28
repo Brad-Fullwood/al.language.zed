@@ -1,5 +1,9 @@
+namespace ALTest.WorkOrders;
+
+/// <summary>Processes work orders selected from staging.</summary>
 report 50130 "Work Order Process Staging"
 {
+    Permissions = tabledata "Work Order Staging" = r;
     UsageCategory = ReportsAndAnalysis;
     ApplicationArea = All;
     DefaultLayout = Word;
@@ -14,30 +18,34 @@ report 50130 "Work Order Process Staging"
 
             trigger OnAfterGetRecord()
             begin
-                this.Helper.SchedulePost(Staging);
-                this.PostTask.Run(Staging);
+                if Staging.Status = Staging.Status::Pending then
+                    this.Helper.SchedulePost(Staging);
+                this.PostTask.PostOrder(Staging);
             end;
         }
     }
 
     var
+        StagingRec: Record "Work Order Staging";
         Helper: Codeunit "Work Order Helper";
         PostTask: Codeunit "Work Order Post Task";
         ActionType: Enum "Work Order Action";
-        StagingRec: Record "Work Order Staging";
 
+    /// <summary>Selects the operation to run.</summary>
+    /// <param name="NewAction">The operation for this report.</param>
     procedure SetAction(NewAction: Enum "Work Order Action")
     begin
-        ActionType := NewAction;
+        this.ActionType := NewAction;
     end;
 
+    /// <summary>Checks journal data before posting the current work order.</summary>
     procedure ProcessStagingRec()
     var
         Dummy: Text;
     begin
-        Dummy := StagingRec.GetJournalData();
-        if this.Helper.PrecheckRecord(StagingRec) then
-            if StagingRec.Status = StagingRec.Status::Posting then
-                this.PostTask.Run(StagingRec);
+        Dummy := this.StagingRec.GetJournalData();
+        if this.Helper.PrecheckRecord(this.StagingRec) then
+            if this.StagingRec.Status = this.StagingRec.Status::Posting then
+                this.PostTask.PostOrder(this.StagingRec);
     end;
 }
