@@ -54,7 +54,7 @@ fn manifest_source_problem(
                 (
                     "AL0317",
                     format!("The property '{name}' is specified more than once."),
-                    token[..strings.byte_offset()].chars().count(),
+                    token[..strings.byte_offset()].encode_utf16().count(),
                 )
             }
             b'/' if token.starts_with("//") || token.starts_with("/*") => (
@@ -67,6 +67,7 @@ fn manifest_source_problem(
         let prefix = &text[..text.len() - token.len()];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
         let tail = prefix.rsplit('\n').next()?;
+        // serde reports byte columns. The LSP forwards our ranges as UTF-16.
         if let Some(error) = syntax_error {
             if (error.line(), error.column()) != (line, tail.len() + 1) {
                 return None;
@@ -75,7 +76,7 @@ fn manifest_source_problem(
         let mut diagnostic = VerificationDiagnostic::error("app.json", code, message);
         diagnostic.line = line as u32;
         diagnostic.end_line = diagnostic.line;
-        diagnostic.column = tail.chars().count() as u32 + 1;
+        diagnostic.column = tail.encode_utf16().count() as u32 + 1;
         diagnostic.end_column = diagnostic.column + width as u32;
         return Some(diagnostic);
     }
@@ -1238,28 +1239,27 @@ mod tests {
             std::fs::write(dir.path().join("app.json"), text).unwrap();
             build_verified_app_from_project(dir.path(), "test", "2026-01-01T00:00:00Z").unwrap()
         };
-        for (fields, code, marker) in [
-            (
-                r#""name":"é😀", "na\u006de":"B","#,
-                "AL0317",
-                r#""na\u006de""#,
-            ),
+        for (fields, code, column, end_column) in [
+            (r#""name":"é😀", "na\u006de":"B","#, "AL0317", 17, 28),
             (
                 r#""name":"A","build":{"by":"A","by":"B"},"#,
                 "AL0317",
-                r#""by""#,
+                32,
+                36,
             ),
-            (r#""name":"A", // note"#, "AL1156", "//"),
-            (r#""name":"é😀", /* note */"#, "AL1156", "/*"),
+            (r#""name":"A", // note"#, "AL1156", 15, 17),
+            (r#""name":"é😀", /* note */"#, "AL1156", 17, 19),
         ] {
             let result = build(fields);
             assert!(result.app.is_none(), "{fields}");
             let diagnostic = &result.diagnostics[0];
             assert_eq!(diagnostic.code, code, "{fields}");
             assert_eq!(diagnostic.file, "app.json");
-            let column = 3 + fields[..fields.rfind(marker).unwrap()].chars().count() as u32;
             assert_eq!((diagnostic.line, diagnostic.column), (2, column));
-            assert_eq!(diagnostic.end_column, column + marker.len() as u32);
+            assert_eq!(
+                (diagnostic.end_line, diagnostic.end_column),
+                (2, end_column)
+            );
         }
         for fields in [
             r#""name": /,"#,
