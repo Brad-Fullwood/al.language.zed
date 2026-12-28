@@ -203,11 +203,15 @@ Strict mode adds two numeric forms that default mode keeps in typed AL.
 Strict mode also supports a limited Boolean return type. A procedure such as
 `Eligible(Quantity: Decimal; Minimum: Decimal): Boolean` can use
 `exit(Quantity >= Minimum);`. All parameters must be passed by value and share
-one type, Integer or Decimal. Each `if` condition and `exit` must compare two
-bare parameters using `=`, `<>`, `<`, `<=`, `>` or `>=`. Falling through returns
-false. Locals, assignments, loops, calls, literals and arithmetic are unsupported
-in these predicates. Numeric procedures cannot call them. Default mode keeps
-predicates in typed AL.
+one type, Integer or Decimal. Each `if` condition and `exit` must compare a
+bare parameter with another parameter or a numeric literal on either side
+using `=`, `<>`, `<`, `<=`, `>` or `>=`. Examples include `exit(0 <= Quantity);`
+and `if Balance < -0.01 then exit(Balance <> 0);`. Literals allow one optional
+sign and follow the limits above. Decimal parameters accept Integer literals.
+Integer parameters reject dotted literals. Falling through returns false.
+Locals, assignments, loops, calls and arithmetic are unsupported in these
+predicates. Numeric procedures cannot call them. Default mode keeps predicates
+in typed AL.
 
 Strict mode also compiles explicit calls to unique `local` numeric procedures
 in the same codeunit. For example, `Round(Net(Amount, Discount) + Tax(Net(Amount, Discount)), 0.01)`

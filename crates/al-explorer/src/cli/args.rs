@@ -509,7 +509,7 @@ Examples:
         out: Option<std::path::PathBuf>,
         /// Require at least one procedure and bytecode for every procedure and trigger.
         /// Enables bounded calls to same-codeunit local numeric helpers with exact argument types.
-        /// Boolean procedures can compare bare parameters of a single numeric type.
+        /// Boolean procedures can compare same-type numeric parameters with each other or with signed numeric literals.
         /// Generated AL, metadata and instructions remain inspectable.
         #[arg(long)]
         require_bytecode: bool,
