@@ -733,3 +733,75 @@ fn helper_frames_reset_on_back_edges_and_preserve_outer_operands() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn numeric_boolean_literals_survive_typed_fallback() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            for ty in ["Integer", "Decimal"] {
+                for locals in [false, true] {
+                    let (params, vars, init) = if locals {
+                        (
+                            "",
+                            r#"var "True", "False": TYPE;"#,
+                            r#""True" := 7; "False" := 7;"#,
+                        )
+                    } else {
+                        (r#""True": TYPE; "False": TYPE"#, "", "")
+                    };
+                    let source = format!(
+                        r#"codeunit 50100 Probe {{
+                    procedure Score({params}): TYPE {vars}
+                    begin {init}
+                        if TrUe = fAlSe then exit(1);
+                        exit(0);
+                    end;
+                }}"#
+                    )
+                    .replace("TYPE", ty);
+                    let (dir, app) = project(&source);
+                    let (bytes, numeric, typed) =
+                        emit_with_options(dir.path(), &app, false).unwrap();
+                    let generated = inspect(&bytes, &[]);
+                    let value = |v: i64| {
+                        if ty == "Integer" {
+                            Value::Integer(v)
+                        } else {
+                            Value::Decimal(v.into())
+                        }
+                    };
+                    let check = |program: &str, expected| {
+                        let index = Arc::new(FileIndex::new());
+                        index.add_file("Probe.al".into(), program.to_owned());
+                        let mut ctx = DispatchCtx::new_pure(index);
+                        let args = if locals {
+                            vec![]
+                        } else {
+                            vec![value(7), value(7)]
+                        };
+                        match dispatch_call(Some("Probe"), "Score", args, &mut ctx) {
+                            Eval::Normal(v) | Eval::Exit(v) => {
+                                assert_eq!(v, value(expected), "{ty}, locals={locals}, {program}")
+                            }
+                            other => panic!("unexpected result {other:?}"),
+                        }
+                    };
+                    check(&source, 0);
+                    check(&generated, 0);
+                    assert_eq!((numeric, typed), (0, 1));
+                    assert!(emit_with_options(dir.path(), &app, true).is_err());
+                    let quoted = source.replace("TrUe = fAlSe", r#""TrUe" = "fAlSe""#);
+                    let (dir, app) = project(&quoted);
+                    let (bytes, numeric, typed) =
+                        emit_with_options(dir.path(), &app, true).unwrap();
+                    assert_eq!((numeric, typed), (1, 0));
+                    check(&quoted, 1);
+                    check(&inspect(&bytes, &[]), 1);
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

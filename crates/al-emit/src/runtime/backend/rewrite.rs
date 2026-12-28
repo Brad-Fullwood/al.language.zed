@@ -313,7 +313,10 @@ fn rename(source: &str, root: Node, names: &mut Names) -> Result<(String, Vec<bo
                 return true;
             }
             if binding::is_bare_use(node, source.as_bytes()) && !binding::is_call(node) {
-                if let Some(new) = locals.get(&key(&source[node.byte_range()])) {
+                let Some(name) = super::helpers::reference_key(&source[node.byte_range()]) else {
+                    return false;
+                };
+                if let Some(new) = locals.get(&name) {
                     safe &= binding::field_argument(node, source.as_bytes()).is_none();
                     edits.push((node.byte_range(), new.clone()));
                 }
@@ -413,6 +416,78 @@ mod tests {
 
     fn compile(source: &str) -> Result<String, String> {
         compile_unit(source, &mut ProcedureCounts::default(), false)
+    }
+
+    #[test]
+    fn boolean_literals_never_bind_to_numeric_storage() {
+        for (ty, result, body) in [
+            ("Integer", "Integer", "exit(TrUe)"),
+            ("Integer", "Integer", "exit(1 + FaLsE)"),
+            ("Integer", "Integer", "TrUe := 1; exit(0)"),
+            (
+                "Integer",
+                "Integer",
+                "for FaLsE := 1 to 2 do exit(1); exit(0)",
+            ),
+            (
+                "Integer",
+                "Integer",
+                "while TrUe <> FaLsE do exit(1); exit(0)",
+            ),
+            ("Integer", "Integer", "repeat exit(1) until TrUe = FaLsE"),
+            ("Decimal", "Decimal", "exit(Round(TrUe, FaLsE))"),
+            ("Decimal", "Decimal", "exit(Adjust(TrUe))"),
+            ("Decimal", "Decimal", "exit(TrUe * FaLsE)"),
+            ("Integer", "Boolean", "exit(TrUe = FaLsE)"),
+            (
+                "Decimal",
+                "Boolean",
+                "if TrUe = FaLsE then exit(TrUe <> FaLsE)",
+            ),
+        ] {
+            for local in [false, true] {
+                let (params, vars) = if local {
+                    ("", r#"var "True", "False": TYPE;"#)
+                } else {
+                    (r#""True": TYPE; "False": TYPE"#, "")
+                };
+                let unit = format!(
+                    r#"codeunit 50100 Probe {{
+                    procedure Score({params}): {result} {vars} begin {body}; end;
+                    local procedure Adjust(A: TYPE): TYPE begin exit(A); end;
+                }}"#
+                )
+                .replace("TYPE", ty);
+                assert!(
+                    compile_unit(&unit, &mut ProcedureCounts::default(), true).is_err(),
+                    "{unit}"
+                );
+                // Boolean predicates do not support locals, even when quoted.
+                if !local || result != "Boolean" {
+                    let quoted = unit
+                        .replace("TrUe", r#""TrUe""#)
+                        .replace("FaLsE", r#""FaLsE""#);
+                    compile_unit(&quoted, &mut ProcedureCounts::default(), true)
+                        .unwrap_or_else(|e| panic!("{quoted}: {e}"));
+                }
+                let mut counts = ProcedureCounts::default();
+                let mixed = compile_unit(&unit, &mut counts, false);
+                if body.starts_with("for ") {
+                    // Typed lowering has no counted loop fallback.
+                    assert!(mixed.unwrap_err().contains("for_statement"));
+                    continue;
+                }
+                let generated = mixed.unwrap();
+                assert_eq!(counts.typed, 1, "{unit}");
+                for literal in ["TrUe", "FaLsE"] {
+                    assert_eq!(
+                        generated.matches(literal).count(),
+                        body.matches(literal).count(),
+                        "{unit}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

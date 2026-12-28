@@ -3,7 +3,7 @@
 //! initialisers and let native AL operations perform the arithmetic.
 //! This is inspectable code, not a security boundary.
 
-use al_syntax::IdentifierText;
+use super::helpers::reference_key;
 use std::{collections::HashMap, fmt::Write, rc::Rc};
 use tree_sitter::Node;
 
@@ -77,20 +77,16 @@ fn only(n: Node<'_>) -> Option<Node<'_>> {
     (n.named_child_count() == 1).then(|| n.named_child(0))?
 }
 
-fn key(name: &str) -> String {
-    name.unquote_identifier().identifier_key()
-}
-
 impl<'a> Program<'a> {
     fn text(&self, node: Node<'_>) -> &'a str {
         &self.source[node.byte_range()]
     }
 
     fn slot(&self, name: Node<'_>) -> Option<i32> {
-        let name = key(self.text(name));
+        let name = reference_key(self.text(name))?;
         self.slots
             .iter()
-            .position(|s| key(s) == name)
+            .position(|s| reference_key(s).as_ref() == Some(&name))
             .map(|i| (i + 1) as i32)
     }
 
@@ -105,6 +101,7 @@ impl<'a> Program<'a> {
         }
         let mut cursor = decl.walk();
         for name in decl.children_by_field_name("name", &mut cursor) {
+            reference_key(self.text(name))?;
             if self.slots.len() == MAX_SLOTS || self.slot(name).is_some() {
                 return None;
             }
@@ -225,7 +222,7 @@ impl<'a> Program<'a> {
         if self.number == Number::Decimal && self.text(name).eq_ignore_ascii_case("Round") {
             return self.round_call(suffix, depth);
         }
-        let helper = Rc::clone(self.helpers.get(&key(self.text(name)))?);
+        let helper = Rc::clone(self.helpers.get(&reference_key(self.text(name))?)?);
         if helper.predicate || helper.number != self.number {
             return None;
         }
@@ -484,13 +481,7 @@ impl<'a> Program<'a> {
             };
             for operand in [lhs, rhs] {
                 let name = only(only(only(*operand)?)?)?;
-                // AL recognises Boolean literals before identifier unquoting.
-                // Only quoted references can bind parameters named True or False.
-                let raw = self.text(name);
-                if name.kind() != "name"
-                    || raw.eq_ignore_ascii_case("true")
-                    || raw.eq_ignore_ascii_case("false")
-                {
+                if name.kind() != "name" {
                     return None;
                 }
                 self.code.push((Load, self.slot(name)?));

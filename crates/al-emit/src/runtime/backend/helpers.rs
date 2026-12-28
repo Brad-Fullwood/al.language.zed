@@ -7,6 +7,15 @@ use tree_sitter::Node;
 
 type Links = HashMap<String, usize>;
 
+// The syntax tree represents Boolean literals as names. Classify the raw
+// spelling before unquoting so renaming and numeric binding agree.
+pub(super) fn reference_key(raw: &str) -> Option<String> {
+    if raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false") {
+        return None;
+    }
+    Some(raw.unquote_identifier().identifier_key())
+}
+
 pub(super) fn declarations(root: Node, source: &str, mut visit: impl FnMut(Node, Node, String)) {
     walk_with_ancestors(root, |n, path| {
         if n.kind() == "begin_end_block" {
@@ -95,7 +104,9 @@ pub(super) fn resolve(root: Node, source: &str, blocks: &[Node]) -> Option<Vec<L
                 if n.kind() != "name" || !binding::is_call(n) {
                     return true;
                 }
-                let name = key(n);
+                let Some(name) = reference_key(&source[n.byte_range()]) else {
+                    return false;
+                };
                 if name == "round" {
                     return true; // Existing built-in shadow and precision checks apply.
                 }
