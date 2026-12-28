@@ -1,12 +1,47 @@
 use super::*;
+use al_project::errors::DiscoveryError;
 use serde_json::json;
+
+fn missing_compiler() -> DiscoveryError {
+    DiscoveryError::AlToolNotInstalled {
+        install_cmd: String::new(),
+    }
+}
+
+fn inaccessible_tool_store() -> DiscoveryError {
+    DiscoveryError::ToolchainDirectory {
+        path: ".dotnet/tools/.store".into(),
+        source: std::io::ErrorKind::PermissionDenied.into(),
+    }
+}
+
+#[tokio::test]
+async fn offline_signatures_require_confirmed_absence_on_every_reindex() {
+    let workspace = Workspace::new();
+    refresh_offline_builtins(&workspace, &missing_compiler()).await;
+    assert!(!workspace.builtins.read().unwrap().is_empty());
+    assert!(!workspace.semantic_cache.read().unwrap().is_empty());
+
+    refresh_offline_builtins(&workspace, &inaccessible_tool_store()).await;
+    assert!(workspace.builtins.read().unwrap().is_empty());
+    {
+        let cache = workspace.semantic_cache.read().unwrap();
+        assert!(cache.is_empty());
+        assert!(cache.version().is_empty());
+        assert!(cache.get_method("TableClass", "SetRange").is_none());
+    }
+
+    refresh_offline_builtins(&workspace, &missing_compiler()).await;
+    let cache = workspace.semantic_cache.read().unwrap();
+    assert!(cache.get_method("TableClass", "SetRange").is_some());
+}
 
 #[tokio::test]
 async fn offline_signatures_yield_to_the_first_installed_compiler() {
     use al_project::toolchain::{AlToolchain, AnalyzerPaths};
 
     let workspace = Workspace::new();
-    load_offline_builtins(&workspace).await;
+    refresh_offline_builtins(&workspace, &missing_compiler()).await;
     assert!(workspace.toolchain.read().await.is_none());
     assert!(workspace.semantic.read().await.is_none());
     assert!(workspace.error_codes.is_empty());
@@ -34,9 +69,17 @@ async fn offline_signatures_yield_to_the_first_installed_compiler() {
     al_workspace::set_toolchain(&workspace, compiler).await;
     assert!(workspace.builtins.read().unwrap().is_empty());
     // A slower discovery that found no compiler must not repopulate it.
-    load_offline_builtins(&workspace).await;
+    refresh_offline_builtins(&workspace, &missing_compiler()).await;
     assert!(workspace.semantic_cache.read().unwrap().is_empty());
     assert!(workspace.builtins.read().unwrap().is_empty());
+
+    // An inconclusive result racing with installed signatures cannot erase them.
+    let (_, types) = crate::semantic::cache::offline_builtins().unwrap();
+    crate::semantic::set_builtins(&workspace, types, "0.0.0.0");
+    refresh_offline_builtins(&workspace, &inaccessible_tool_store()).await;
+    let cache = workspace.semantic_cache.read().unwrap();
+    assert_eq!(cache.version(), "0.0.0.0");
+    assert!(cache.get_method("TextClass", "Split").is_some());
 }
 
 fn write_manifest_app(path: &std::path::Path, id: &str, version: &str) {

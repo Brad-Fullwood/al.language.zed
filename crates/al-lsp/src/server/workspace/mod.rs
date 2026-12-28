@@ -286,12 +286,7 @@ pub(crate) async fn initialize_workspace(
         }
         Err(e) => {
             warn!(error = %e, "AL toolchain not found (continuing without)");
-            if matches!(
-                e,
-                al_project::errors::DiscoveryError::AlToolNotInstalled { .. }
-            ) {
-                load_offline_builtins(&workspace).await;
-            }
+            refresh_offline_builtins(&workspace, &e).await;
             client
                 .show_message(MessageType::WARNING, format!("AL toolchain not found: {e}"))
                 .await;
@@ -651,13 +646,27 @@ async fn download_missing_symbols(
 
 /// Discovery can finish after another initialization has selected a real
 /// compiler. Hold the selection through publication, just like bridge results.
-async fn load_offline_builtins(workspace: &Workspace) {
+async fn refresh_offline_builtins(
+    workspace: &Workspace,
+    error: &al_project::errors::DiscoveryError,
+) {
     let selected = workspace.toolchain.read().await;
-    if selected.is_some()
-        || workspace
-            .builtins
-            .read()
-            .is_ok_and(|types| !types.is_empty())
+    if selected.is_some() {
+        return;
+    }
+    if !matches!(
+        error,
+        al_project::errors::DiscoveryError::AlToolNotInstalled { .. }
+    ) {
+        // Reindex could no longer inspect a previously empty tool store.
+        // Replace both offline indexes atomically with an unversioned cache.
+        crate::semantic::set_builtins(workspace, Vec::new(), "");
+        return;
+    }
+    if workspace
+        .builtins
+        .read()
+        .is_ok_and(|types| !types.is_empty())
     {
         return;
     }
