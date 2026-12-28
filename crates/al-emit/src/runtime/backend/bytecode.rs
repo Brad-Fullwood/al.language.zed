@@ -68,6 +68,7 @@ pub(super) struct Program<'a> {
     source: &'a str,
     number: Number,
     predicate: bool,
+    implicit_result: Option<(Op, i32)>,
     slots: Vec<&'a str>,
     data: Vec<String>,
     code: Vec<(Op, i32)>,
@@ -95,6 +96,15 @@ impl<'a> Program<'a> {
             .map(|i| (i + 1) as i32)
     }
 
+    fn add_slot(&mut self, name: Node<'_>) -> Option<i32> {
+        reference_key(self.text(name))?;
+        if self.slots.len() == MAX_SLOTS || self.slot(name).is_some() {
+            return None;
+        }
+        self.slots.push(self.text(name));
+        Some(self.slots.len() as i32)
+    }
+
     fn declare(&mut self, decl: Node<'_>) -> Option<()> {
         if !self
             .text(decl.child_by_field_name("type")?)
@@ -106,11 +116,7 @@ impl<'a> Program<'a> {
         }
         let mut cursor = decl.walk();
         for name in decl.children_by_field_name("name", &mut cursor) {
-            reference_key(self.text(name))?;
-            if self.slots.len() == MAX_SLOTS || self.slot(name).is_some() {
-                return None;
-            }
-            self.slots.push(self.text(name));
+            self.add_slot(name)?;
         }
         Some(())
     }
@@ -142,7 +148,6 @@ impl<'a> Program<'a> {
             || proc.byte_range().len() > 16_384
             || proc.end_byte() > source.len()
             || proc.has_error()
-            || proc.child_by_field_name("return_var").is_some()
             || !al_syntax::walk_tree_until(proc, &mut |n| {
                 !n.is_extra() && (strict || n.kind() != "case_statement")
             })
@@ -167,6 +172,7 @@ impl<'a> Program<'a> {
             source,
             number,
             predicate,
+            implicit_result: (strict && !predicate).then_some((Push, 0)),
             data: Vec::new(),
             parameters: 0,
             frame_slots: 0,
@@ -181,6 +187,16 @@ impl<'a> Program<'a> {
             }
         }
         p.parameters = p.slots.len();
+        let mut allow_round = allow_round;
+        if let Some(name) = proc.child_by_field_name("return_var") {
+            if !strict || predicate {
+                return None;
+            }
+            // A result is a writable local, never an argument. Inlined calls
+            // reset it with the other locals on every visit.
+            allow_round &= reference_key(p.text(name))? != "round";
+            p.implicit_result = Some((Load, p.add_slot(name)?));
+        }
         for section in children(proc) {
             if section.kind() != "var_section" {
                 continue;
@@ -201,6 +217,10 @@ impl<'a> Program<'a> {
         }
         p.frame_slots = p.slots.len();
         p.statement(block, 0)?;
+        // Branch targets at the old end now land on the result load.
+        if let Some(load @ (Load, _)) = p.implicit_result {
+            p.code.extend([load, (Return, 0)]);
+        }
         p.helpers.clear();
         if !strict && p.uses_abs() {
             return None;
@@ -631,7 +651,11 @@ impl<'a> Program<'a> {
             "exit_statement" => {
                 let args = children(n)
                     .into_iter()
-                    .find(|c| c.kind() == "argument_list")?;
+                    .find(|c| c.kind() == "argument_list");
+                let Some(args) = args.filter(|a| a.named_child_count() != 0) else {
+                    self.code.extend([self.implicit_result?, (Return, 0)]);
+                    return Some(());
+                };
                 let value = only(only(args)?)?;
                 if self.predicate {
                     // Comparisons pop both operands and jump on false.
@@ -863,6 +887,139 @@ mod tests {
             .find(|n| n.kind() == "begin_end_block")
             .unwrap();
         verify(block, &unit);
+    }
+
+    #[test]
+    fn strict_results_reset_in_loops_and_exit_only_the_inlined_call() {
+        use al_runtime::interpreter::dispatch::{dispatch_call, DispatchCtx, INTERP_STACK_BYTES};
+        use al_runtime::{Eval, Value};
+        use al_source::file_index::FileIndex;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        std::thread::Builder::new()
+            .stack_size(INTERP_STACK_BYTES)
+            .spawn(|| {
+                let source = "codeunit 50100 Probe {
+                    procedure Score(N: Integer) Total: Integer
+                    var I: Integer;
+                    begin
+                        I := 0;
+                        while I < N do begin
+                            I += 1;
+                            Total += Part(I);
+                        end;
+                    end;
+                    local procedure Part(X: Integer) Amount: Integer
+                    begin
+                        if X = 2 then exit;
+                        Amount += 4;
+                        if X = 1 then exit;
+                        if X = 3 then exit(9);
+                    end;
+                }";
+                let mut counts = ProcedureCounts::default();
+                let strict = compile_unit(source, &mut counts, true).unwrap();
+                assert_eq!((counts.bytecode, counts.typed), (2, 0));
+                let mut counts = ProcedureCounts::default();
+                let mixed = compile_unit(source, &mut counts, false).unwrap();
+                assert_eq!((counts.bytecode, counts.typed), (0, 2));
+                for unit in [source, &strict, &mixed] {
+                    let index = Arc::new(FileIndex::new());
+                    index.add_file("Probe.al".into(), unit.to_owned());
+                    let mut ctx = DispatchCtx::new_pure(index);
+                    ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                    for (n, expected) in [(0, 0), (1, 4), (2, 4), (3, 13), (4, 17)] {
+                        let args = vec![Value::Integer(n)];
+                        match dispatch_call(Some("Probe"), "Score", args, &mut ctx) {
+                            Eval::Normal(Value::Integer(v)) | Eval::Exit(Value::Integer(v)) => {
+                                assert_eq!(v, expected, "{unit} at {n}");
+                            }
+                            other => panic!("Unexpected result {other:?} in {unit}"),
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn strict_results_share_numeric_cells_and_preserve_decimal_scale() {
+        check(
+            r#"procedure F(A: Decimal) "Net Total": Decimal begin
+                "net total" := A;
+                if A < 0 then exit();
+                "Net Total" += 0.0100;
+            end;"#,
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.data, ["0.0100"]);
+                assert_eq!(
+                    p.code,
+                    [
+                        (Load, 1),
+                        (Store, 2),
+                        (Load, 1),
+                        (Push, 0),
+                        (Lt, 8),
+                        (Load, 2),
+                        (Return, 0),
+                        (Load, 2),
+                        (Load, 3),
+                        (Add, 0),
+                        (Store, 2),
+                        (Load, 2),
+                        (Return, 0),
+                    ]
+                );
+            },
+        );
+        check(
+            "procedure F(): Integer begin exit; end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.code, [(Push, 0), (Return, 0)]);
+                assert!(compile(block, source, "PcNo", true, &mut |_| panic!()).is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn strict_results_reject_ambiguous_bindings_and_unsafe_values() {
+        for proc in [
+            "procedure F(A: Integer) a: Integer begin exit; end;",
+            r#"procedure F() R: Integer var "r": Integer; begin R := 1; end;"#,
+            "procedure F(A: Integer) R: Boolean begin exit(A = 1); end;",
+            "procedure F(A: Integer): Boolean begin exit; end;",
+            "procedure F() R: Text begin exit; end;",
+            "procedure F() R: Integer begin R := 1.5; end;",
+            "procedure F() R: Integer begin R := 2147483648; end;",
+            "procedure F() R: Decimal begin R := 2147483647 + 1; end;",
+            "procedure F() R: Integer begin exit(1, 2); end;",
+            "procedure F(A: Decimal) Round: Decimal begin exit(Round(A, 0.1)); end;",
+            "procedure F(A: Decimal) Abs: Decimal begin exit(Magnitude(A)); end;
+             local procedure Magnitude(A: Decimal): Decimal begin exit(Abs(A)); end;",
+        ] {
+            let unit = format!("codeunit 50100 Probe {{ {proc} }}");
+            assert!(
+                compile_unit(&unit, &mut ProcedureCounts::default(), true).is_err(),
+                "{proc}"
+            );
+        }
+        for count in [MAX_SLOTS - 1, MAX_SLOTS] {
+            let vars = (0..count)
+                .map(|i| format!("V{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let proc = format!(
+                "procedure F() R: Integer var {vars}: Integer; begin R := 2147483647; end;"
+            );
+            check(&proc, |block, source| {
+                assert_eq!(Program::build(block, source).is_some(), count < MAX_SLOTS);
+            });
+        }
     }
 
     #[test]
