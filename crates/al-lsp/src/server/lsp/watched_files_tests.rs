@@ -41,3 +41,152 @@ async fn watched_batch_preserves_percent_encoded_open_buffer() {
     assert!(index.holds_text(&closed, other));
     assert!(index.holds_text(&opened, buffer));
 }
+
+#[tokio::test]
+async fn watched_sibling_sources_follow_scan_scope_and_preserve_open_buffers() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let manifest = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Test","publisher":"Test","version":"1.0.0.0"}"#;
+    for folder in [
+        "A",
+        "B",
+        ".hidden",
+        "node_modules",
+        "other/nested",
+        "broken",
+        "loose",
+    ] {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        match folder {
+            "loose" => (),
+            "broken" => std::fs::write(dir.join("app.json"), "{").unwrap(),
+            _ => std::fs::write(dir.join("app.json"), manifest).unwrap(),
+        }
+    }
+    let (service, mut socket) = LspService::new(AlLsp::new);
+    tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+    let server = service.inner();
+    let uri = Url::from_directory_path(&root).unwrap();
+    *server.root_uri.write().await = Some(uri.clone());
+    // Discovery uses directory order. Always exercise the non-selected app.
+    let selected = al_project::project::find_project(&root).unwrap().root;
+    let sibling = if selected == root.join("A") {
+        root.join("B")
+    } else {
+        root.join("A")
+    };
+    let saved = sibling.join("Saved.al");
+    let opened = sibling.join("Open.al");
+    let added = sibling.join("New.AL");
+    let old = "codeunit 50100 Original { }";
+    let new = "codeunit 50100 Changed { }";
+    let dirty = "codeunit 50101 Unsaved { }";
+    std::fs::write(&saved, old).unwrap();
+    std::fs::write(&opened, "codeunit 50101 Disk { }").unwrap();
+    workspace::initialize_workspace(
+        Arc::clone(&server.workspace),
+        server.client.clone(),
+        Some(uri),
+        Some(server.workspace_init_state.clone()),
+        None,
+        &server.init_controls,
+    )
+    .await
+    .unwrap();
+    let index = &server.workspace.file_index;
+    assert!(index.holds_text(&saved, old));
+    server
+        .did_open(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem::new(
+                Url::from_file_path(&opened).unwrap(),
+                "al".into(),
+                2,
+                dirty.into(),
+            ),
+        })
+        .await;
+
+    let event =
+        |path: &std::path::Path, typ| FileEvent::new(Url::from_file_path(path).unwrap(), typ);
+    std::fs::write(&saved, new).unwrap();
+    std::fs::write(&added, "codeunit 50102 Added { }").unwrap();
+    let mut changes = vec![
+        event(&saved, FileChangeType::CHANGED),
+        event(&opened, FileChangeType::CHANGED),
+        event(&added, FileChangeType::CREATED),
+    ];
+    let ignored = [
+        root.join("Loose.al"),
+        root.join("loose/File.al"),
+        root.join("other/nested/File.al"),
+        root.join("broken/File.al"),
+        root.join(".hidden/File.al"),
+        root.join("node_modules/File.al"),
+        sibling.join(".alpackages/File.al"),
+        sibling.join("node_modules/File.al"),
+    ];
+    for path in &ignored {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "codeunit 50200 Ignored { }").unwrap();
+        changes.push(event(path, FileChangeType::CREATED));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&sibling, root.join("Alias")).unwrap();
+        changes.push(event(&root.join("Alias/Saved.al"), FileChangeType::CHANGED));
+    }
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams { changes })
+        .await;
+    assert!(index.holds_text(&saved, new));
+    assert!(index.holds_text(&opened, dirty));
+    assert!(index.holds_text(&added, "codeunit 50102 Added { }"));
+    assert_eq!(index.len(), 3);
+    std::fs::remove_file(&saved).unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![
+                event(&saved, FileChangeType::DELETED),
+                event(&opened, FileChangeType::DELETED),
+            ],
+        })
+        .await;
+    assert!(index.cached_parse_entry(&saved).is_none());
+    assert!(index.holds_text(&opened, dirty));
+
+    // A manifest alone can remove or restore an entire tree of sources.
+    let app = sibling.join("app.json");
+    std::fs::remove_file(&app).unwrap();
+    let removal = DidChangeWatchedFilesParams {
+        changes: vec![event(&app, FileChangeType::DELETED)],
+    };
+    let pause = crate::server::cancel::test_pause::pause_workspace(&server.workspace);
+    tokio::select! {
+        () = server.did_change_watched_files(removal.clone()) => panic!("batch did not pause"),
+        () = async {
+            while pause.arrived() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {},
+        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("watcher did not reach staging"),
+    }
+    drop(pause);
+    assert!(server.watched.lock().unwrap().1.is_empty());
+    assert!(index.holds_text(&added, "codeunit 50102 Added { }"));
+    server.did_change_watched_files(removal).await;
+    assert!(index.cached_parse_entry(&added).is_none());
+    assert!(index.holds_text(&opened, dirty));
+    std::fs::write(&app, manifest).unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![event(&app, FileChangeType::CREATED)],
+        })
+        .await;
+    assert!(index.holds_text(&added, "codeunit 50102 Added { }"));
+    assert!(index.holds_text(&opened, dirty));
+    assert_eq!(
+        server.workspace.project.read().await.as_ref().unwrap().root,
+        selected
+    );
+}

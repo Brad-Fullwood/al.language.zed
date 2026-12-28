@@ -10,6 +10,7 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
 mod restores;
+mod watched_files;
 
 use super::commands;
 use super::completions;
@@ -1742,13 +1743,22 @@ impl LanguageServer for AlLsp {
                 .await
                 .assembly_probing_paths
                 .clone();
-            if invalid_path
-                || crate::server::trust_cache::events_change_trust(
-                    root.as_deref(),
-                    &probing,
-                    events.iter().map(|(path, _)| path.as_path()),
-                )
-            {
+            let trust = tokio::task::spawn_blocking(move || {
+                let clear = invalid_path
+                    || crate::server::trust_cache::events_change_trust(
+                        root.as_deref(),
+                        &probing,
+                        events.iter().map(|(path, _)| path.as_path()),
+                    );
+                (events, clear)
+            })
+            .await;
+            let Ok((paths, clear)) = trust else {
+                self.trust_cache.clear();
+                return;
+            };
+            events = paths;
+            if clear {
                 self.trust_cache.clear();
             }
         }
@@ -1767,37 +1777,19 @@ impl LanguageServer for AlLsp {
                 return;
             }
         }
-        // The root the startup scan indexed: the project, or without one the
-        // editor's workspace folder.
         let project_root = self
             .workspace
             .project
             .read()
             .await
             .as_ref()
-            .map(|project| project.root.clone());
-        if let Some(root) = project_root.as_deref() {
-            if params.changes.iter().any(|event| {
-                !event.uri.path().ends_with(".al") && is_project_file(root, &event.uri)
-            }) {
-                let publication = self.workspace.generation_lock.write().await;
-                al_workspace::refresh_manifest_files(&self.workspace).await;
-                drop(publication);
-            }
-        }
-        let scan_root = match project_root {
-            Some(root) => root,
-            None => match self
-                .root_uri
-                .read()
-                .await
-                .as_ref()
-                .and_then(|uri| uri.to_file_path().ok())
-            {
-                Some(root) => root,
-                None => return,
-            },
-        };
+            .map(|p| p.root.clone());
+        let workspace_root = self
+            .root_uri
+            .read()
+            .await
+            .as_ref()
+            .and_then(|uri| uri.to_file_path().ok());
         if events.is_empty() {
             return;
         }
@@ -1805,22 +1797,42 @@ impl LanguageServer for AlLsp {
         // go on meanwhile. The lock is held only to publish what was read.
         let staging = Arc::clone(&self.workspace);
         let started = std::time::Instant::now();
-        let staged = match tokio::task::spawn_blocking(move || {
-            events.retain(|(path, _)| {
-                al_source::file_index::is_scanned_path(&scan_root, path)
-                    || al_source::file_index::is_scanned_manifest(&scan_root, path)
-            });
+        let (staged, membership) = match tokio::task::spawn_blocking(move || {
+            if let Some(root) = project_root.as_deref() {
+                if params.changes.iter().any(|event| {
+                    !event.uri.path().ends_with(".al") && is_project_file(root, &event.uri)
+                }) {
+                    let _publication = staging.generation_lock.blocking_write();
+                    tokio::runtime::Handle::current()
+                        .block_on(al_workspace::refresh_manifest_files(&staging));
+                }
+            }
+            let membership = watched_files::filter(
+                &staging.file_index,
+                project_root.as_deref(),
+                workspace_root.as_deref(),
+                &mut events,
+            )?;
             let staged = al_workspace::stage_disk_changes(&staging, events);
             #[cfg(test)]
             if let Some(pause) = crate::server::cancel::test_pause::pause_for_workspace(&staging) {
                 pause.note(staged.len());
                 pause.wait();
             }
-            staged
+            Ok::<_, al_source::file_index::ScanError>((staged, membership))
         })
         .await
         {
-            Ok(staged) => staged,
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                self.client
+                    .show_message(
+                        MessageType::ERROR,
+                        format!("AL watched files could not be indexed: {error}"),
+                    )
+                    .await;
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "watched file worker failed");
                 return;
@@ -1837,13 +1849,13 @@ impl LanguageServer for AlLsp {
             let lock_wait_ms = waited.elapsed().as_secs_f64() * 1000.0;
             let applying = std::time::Instant::now();
             let mut staged = staged;
-            {
-                let watched = server
+            let reindex = {
+                let mut watched = server
                     .watched
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                staged.retain(|change| watched.1.get(&change.path) == Some(&batch.number));
-            }
+                membership.retain_current(&mut staged, workspace, &mut watched.1, batch.number)
+            };
             // Rebuilding a URL from a path can lose the client's percent
             // encoding (e.g. Part%281%29.al). Compare paths under the same
             // generation lock so buffers opened during staging also win.
@@ -1857,12 +1869,13 @@ impl LanguageServer for AlLsp {
             let count = al_workspace::apply_staged_disk_changes(workspace, staged);
             (
                 count,
+                reindex,
                 lock_wait_ms,
                 applying.elapsed().as_secs_f64() * 1000.0,
             )
         })
         .await;
-        let (count, lock_wait_ms, apply_ms) = match applied {
+        let (count, reindex, lock_wait_ms, apply_ms) = match applied {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(%error, "watched file worker failed");
@@ -1876,6 +1889,10 @@ impl LanguageServer for AlLsp {
             apply_ms,
             "watched files staged and published"
         );
+        if reindex {
+            commands::reindex(&self.0).await;
+            return;
+        }
         if count == 0 {
             return;
         }
