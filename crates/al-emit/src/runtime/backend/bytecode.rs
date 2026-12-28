@@ -33,6 +33,7 @@ enum Op {
     RoundUp,
     ReturnTrue,
     ReturnFalse,
+    Abs,
 }
 
 use Op::*;
@@ -195,6 +196,9 @@ impl<'a> Program<'a> {
         p.frame_slots = p.slots.len();
         p.statement(block, 0)?;
         p.helpers.clear();
+        if !strict && p.uses_abs() {
+            return None;
+        }
         if !allow_round
             && p.code
                 .iter()
@@ -213,6 +217,10 @@ impl<'a> Program<'a> {
         Some(p)
     }
 
+    pub(super) fn uses_abs(&self) -> bool {
+        self.code.iter().any(|&(op, _)| op == Abs)
+    }
+
     fn call(&mut self, node: Node<'_>, depth: usize) -> Option<Number> {
         let name = only(node.named_child(0)?)?;
         let suffix = node.named_child(1)?;
@@ -222,7 +230,21 @@ impl<'a> Program<'a> {
         if self.number == Number::Decimal && self.text(name).eq_ignore_ascii_case("Round") {
             return self.round_call(suffix, depth);
         }
-        let helper = Rc::clone(self.helpers.get(&reference_key(self.text(name))?)?);
+        let key = reference_key(self.text(name))?;
+        // Explicitly resolved local helpers keep their own semantics. Never
+        // widen an Integer Abs to Decimal (the minimum Integer overflows).
+        if self.number == Number::Decimal
+            && self.text(name).eq_ignore_ascii_case("Abs")
+            && !self.helpers.contains_key(&key)
+        {
+            let arg = only(only(suffix.child_by_field_name("call")?)?)?;
+            if self.expression(&[arg], depth)? != Number::Decimal {
+                return None;
+            }
+            self.code.push((Abs, 0));
+            return Some(Number::Decimal);
+        }
+        let helper = Rc::clone(self.helpers.get(&key)?);
         if helper.predicate || helper.number != self.number {
             return None;
         }
@@ -677,6 +699,7 @@ pub(super) fn emit(
         RoundUp,
         ReturnTrue,
         ReturnFalse,
+        Abs,
     ] {
         if !program.code.iter().any(|&(used, _)| used == op) {
             continue;
@@ -686,6 +709,7 @@ pub(super) fn emit(
             Load => format!("{sp} := {sp} + 1; {top} := {cells}[{arg}];"),
             Store => format!("{cells}[{arg}] := {top}; {sp} := {sp} - 1;"),
             Neg => format!("{top} := -{top};"),
+            Abs => format!("{top} := Abs({top});"),
             Jump => format!("{pc} := {arg};"),
             Return => format!("exit({top});"),
             ReturnTrue => "exit(true);".into(),
@@ -902,6 +926,17 @@ mod tests {
             let reason = compile_unit(&unit, &mut ProcedureCounts::default(), true).unwrap_err();
             assert!(reason.contains("inspectable"), "{proc}: {reason}");
         }
+    }
+
+    #[test]
+    fn decimal_abs_evaluates_the_delta_once() {
+        check(
+            "procedure Delta(Amount: Decimal; Expected: Decimal): Decimal begin exit(Abs(Amount - Expected)); end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.code, [(Load, 1), (Load, 2), (Sub, 0), (Abs, 0), (Return, 0)]);
+            },
+        );
     }
 
     #[test]

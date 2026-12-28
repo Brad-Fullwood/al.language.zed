@@ -5,7 +5,10 @@ use al_syntax::{binding, traversal::walk_with_ancestors, IdentifierText};
 use std::{collections::HashMap, rc::Rc};
 use tree_sitter::Node;
 
-type Links = HashMap<String, usize>;
+pub(super) struct Links {
+    calls: HashMap<String, usize>,
+    allow_abs: bool,
+}
 
 // The syntax tree represents Boolean literals as names. Classify the raw
 // spelling before unquoting so renaming and numeric binding agree.
@@ -99,7 +102,10 @@ pub(super) fn resolve(root: Node, source: &str, blocks: &[Node]) -> Option<Vec<L
             let proc = block.parent()?;
             let object = binding::ancestors(block).find(|n| n.kind() == "object_declaration")?;
             let codeunit = key(object.child_by_field_name("kind")?) == "codeunit";
-            let mut calls = Links::new();
+            let allow_abs = ![proc, object]
+                .iter()
+                .any(|scope| names.contains_key(&(scope.id(), "abs".into())));
+            let mut calls = HashMap::new();
             al_syntax::walk_tree_until(block, &mut |n| {
                 if n.kind() != "name" || !binding::is_call(n) {
                     return true;
@@ -107,6 +113,9 @@ pub(super) fn resolve(root: Node, source: &str, blocks: &[Node]) -> Option<Vec<L
                 let Some(name) = reference_key(&source[n.byte_range()]) else {
                     return false;
                 };
+                if name == "abs" && allow_abs {
+                    return true;
+                }
                 if name == "round" {
                     return true; // Existing built-in shadow and precision checks apply.
                 }
@@ -119,7 +128,7 @@ pub(super) fn resolve(root: Node, source: &str, blocks: &[Node]) -> Option<Vec<L
                 calls.insert(name, target);
                 true
             })
-            .then_some(calls)
+            .then_some(Links { calls, allow_abs })
         })
         .collect()
 }
@@ -137,7 +146,8 @@ pub(super) fn prepare<'a>(
     let mut programs = vec![None; blocks.len()];
     for _ in 0..=8 {
         let mut ready = Vec::new();
-        for (i, calls) in links.iter().enumerate() {
+        for (i, link) in links.iter().enumerate() {
+            let calls = &link.calls;
             if programs[i].is_some() || calls.values().any(|&j| programs[j].is_none()) {
                 continue;
             }
@@ -146,6 +156,10 @@ pub(super) fn prepare<'a>(
                 .map(|(name, &j)| Some((name.clone(), Rc::clone(programs[j].as_ref()?))))
                 .collect::<Option<_>>()?;
             let program = Program::lower(blocks[i], source, allow_round[i], helpers)?;
+            // Inlining can move a native call into a caller that shadows Abs.
+            if !link.allow_abs && program.uses_abs() {
+                return None;
+            }
             remaining = remaining.checked_sub(program.inlined_instructions)?;
             ready.push((i, Rc::new(program)));
         }
@@ -165,6 +179,54 @@ mod tests {
 
     fn strict(unit: &str) -> Result<String, String> {
         compile_unit(unit, &mut ProcedureCounts::default(), true)
+    }
+
+    #[test]
+    fn decimal_abs_requires_an_unambiguous_numeric_argument() {
+        for call in [
+            "Abs()",
+            "Abs(A, A)",
+            "Abs(Unknown)",
+            "Abs(true)",
+            "Abs('1')",
+            "Abs(Missing(A))",
+            "Abs(Random(10))",
+            "Other.Abs(A)",
+            "\"Abs\"(A)",
+            "Abs(-2147483648)",
+            "Abs(2147483647 + 1)",
+            "Abs(0.123456789012345678)",
+            "Abs(Round(A))",
+        ] {
+            let unit = format!("codeunit 50100 Probe {{ procedure Score(A: Decimal): Decimal begin exit({call}); end; }}");
+            assert!(strict(&unit).is_err(), "{call}");
+        }
+        for body in [
+            "procedure Score(A: Integer): Integer begin exit(Abs(A)); end;",
+            "procedure Score(A: Decimal; Abs: Decimal): Decimal begin exit(Abs(A)); end;",
+            "procedure Score(A: Decimal): Decimal var \"aBs\": Decimal; begin exit(Abs(A)); end;",
+            "var Abs: Decimal; procedure Score(A: Decimal): Decimal begin exit(Abs(A)); end;",
+            "procedure Score(Abs: Decimal): Decimal begin exit(Magnitude(Abs)); end;
+             local procedure Magnitude(A: Decimal): Decimal begin exit(Abs(A)); end;",
+            "procedure Score(A: Decimal): Decimal begin exit(Abs(Change(A))); end;
+             local procedure Change(var A: Decimal): Decimal begin A := 0; exit(A); end;",
+        ] {
+            assert!(
+                strict(&format!("codeunit 50100 Probe {{ {body} }}")).is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_abs_preserves_explicit_local_helper_binding() {
+        let unit = r#"codeunit 50100 Probe {
+            procedure Score(A: Decimal): Decimal begin exit(Abs(A) + "Abs"(A)); end;
+            local procedure "aBs"(A: Decimal): Decimal begin exit(A - 1); end;
+        }"#;
+        let generated = strict(unit).unwrap();
+        assert!(!generated.contains(":= Abs("));
+        assert!(generated.contains(" - "));
     }
 
     #[test]
