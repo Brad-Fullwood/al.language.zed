@@ -685,6 +685,32 @@ mod tests {
     }
 
     #[test]
+    fn call_evaluates_even_unused_arguments_once_in_source_order() {
+        check(
+            "local procedure Twice(A: Integer; Unused: Integer): Integer begin exit(A + A); end;",
+            |helper, source| {
+                let twice = Rc::new(Program::build(helper, source).unwrap());
+                check(
+                    "procedure Score(X: Integer): Integer begin exit(7 - Twice(X + 1, 9 div X)); end;",
+                    |block, caller| {
+                        let helpers = HashMap::from([("twice".to_owned(), twice)]);
+                        let p = Program::lower(block, caller, true, helpers).unwrap();
+                        assert_eq!(p.code, [
+                            (Push, 7),
+                            (Load, 1), (Push, 1), (Add, 0),
+                            (Push, 9), (Load, 1), (Div, 0),
+                            (Store, 3), (Store, 2),
+                            (Load, 2), (Load, 2), (Add, 0),
+                            (Jump, 15), (Push, 0),
+                            (Sub, 0), (Return, 0)
+                        ]);
+                    },
+                );
+            },
+        );
+    }
+
+    #[test]
     fn score_has_balanced_branch_targets_and_reparsable_evaluator() {
         let signature = "procedure Score(Input: Integer): Integer var Total, I: Integer;";
         check(

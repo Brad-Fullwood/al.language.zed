@@ -456,3 +456,83 @@ fn no_validation_server_or_shell_options() {
     assert!(String::from_utf8_lossy(&offline.stdout).contains("offline"));
     assert!(!scratch.path().join("output").exists());
 }
+
+#[test]
+fn strict_local_pricing_artifacts_are_repeatable_and_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = include_str!("../../al-emit/tests/fixtures/strict-pricing/Probe.al");
+    let file = root.join("Probe.al");
+    fs::write(
+        root.join("app.json"),
+        include_str!("../../al-emit/tests/fixtures/strict-pricing/app.json"),
+    )
+    .unwrap();
+    let args = ["pack-compiled", "--require-bytecode", "--json"];
+    for invalid in [
+        source.replace("local procedure Net", "procedure Net"),
+        source.replace("Tax(Amount: Decimal)", "Tax(var Amount: Decimal)"),
+        source.replace("Tax(Net(PrivateSubtotal, Discount))", "Tax()"),
+        source.replace("Amount *= 0.175", "Amount := Tax(Amount)"),
+    ] {
+        fs::write(&file, invalid).unwrap();
+        let reason = failure(root, &args, "compiledEmissionFailed");
+        assert!(!reason.contains("PrivateSubtotal"));
+        assert!(!root.join("output").exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+    fs::write(&file, source).unwrap();
+    let build = |name: &str| {
+        let output = run(root, &[args[0], args[1], args[2], "--out", name]);
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["bytecodeProcedures"], 3);
+        assert_eq!(report["typedProcedures"], 0);
+        let bytes = fs::read(root.join(name)).unwrap();
+        let app = al_symbols::app_reader::read_app_bytes(&bytes).unwrap();
+        assert!(
+            app.objects
+                .iter()
+                .any(|obj| obj.name == "Probe" && obj.methods.iter().any(|m| m.name == "Score"))
+        );
+        let mut generated = Vec::new();
+        for entry in al_symbols::app_inspect::list_app_entries(&bytes)
+            .unwrap()
+            .entries
+        {
+            assert!(!entry.name.ends_with("Probe.al"));
+            let data = al_symbols::app_inspect::read_app_entry(&bytes, &entry.name).unwrap();
+            let text = String::from_utf8_lossy(&data);
+            let compact = text
+                .split_whitespace()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            for marker in [
+                "syntheticarithmetic",
+                "privatesubtotal",
+                "quantity*unitprice",
+                "discount/100",
+                "amount*=0.175",
+                "tax(net(",
+            ] {
+                assert!(!compact.contains(marker), "{marker} in {}", entry.name);
+            }
+            if entry.name.ends_with(".al") {
+                assert_eq!(compact.matches("while").count(), 3);
+                assert_eq!(compact.matches("net(").count(), 1);
+                assert_eq!(compact.matches("tax(").count(), 1);
+                generated.push((entry.name, data));
+            }
+        }
+        assert_eq!(generated.len(), 1);
+        generated
+    };
+    // NAVX package IDs and build timestamps vary by design.
+    assert_eq!(build("first.app"), build("second.app"));
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
+    let mixed = run(root, &["pack-compiled", "--json"]);
+    assert!(mixed.status.success(), "{mixed:?}");
+    let report: Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    assert_eq!(report["bytecodeProcedures"], 2);
+    assert_eq!(report["typedProcedures"], 1);
+}
