@@ -182,7 +182,7 @@ fn validate_entry_surface(label: &str, entry: &SymbolEntry) -> Result<(), String
     }
 
     let mut methods = BTreeSet::new();
-    for method in entry.methods.iter().filter(|method| !method.is_local) {
+    for method in public_methods(entry) {
         let signature = (
             method.name.identifier_key(),
             method
@@ -574,9 +574,16 @@ fn control_names(controls: &[al_symbols::ControlSymbol]) -> BTreeMap<String, Str
     names
 }
 
+fn public_methods(object: &SymbolEntry) -> impl Iterator<Item = &MethodSymbol> {
+    object
+        .methods
+        .iter()
+        .filter(|method| !method.is_local && !method.is_internal)
+}
+
 fn public_overloads(object: &SymbolEntry) -> BTreeMap<String, Vec<&MethodSymbol>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for method in object.methods.iter().filter(|method| !method.is_local) {
+    for method in public_methods(object) {
         groups
             .entry(method.name.identifier_key())
             .or_default()
@@ -828,6 +835,7 @@ mod tests {
             return_type: ret,
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         }
     }
 
@@ -990,6 +998,7 @@ mod tests {
                 return_type: None,
                 attributes: vec![],
                 is_local: true,
+                is_internal: false,
             }],
         );
         let new_cu = make_codeunit("My CU", vec![]);
@@ -1543,6 +1552,53 @@ mod tests {
         };
         analyze_breaking_changes_checked(&[indirect], &[])
             .expect("an indirect permission bit is a valid mask");
+    }
+
+    #[test]
+    fn internal_method_does_not_duplicate_a_public_contract() {
+        let public = make_method("RunBatch", vec![], None);
+        let mut internal = public.clone();
+        internal.is_internal = true;
+        let app = [make_codeunit("Batch", vec![public, internal])];
+        assert!(analyze_breaking_changes_checked(&app, &app)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn emitted_internal_overloads_do_not_form_public_contracts() {
+        let app = |methods: &str| emitted_symbols(&format!("codeunit 50101 Batch {{ {methods} }}"));
+        let integer = "procedure RunBatch(Item: Integer) begin end;";
+        let text = "procedure RunBatch(Item: Text) begin end;";
+        let mixed = app(&format!("internal {integer} {text}"));
+        let public = app(&format!("{text} {integer}"));
+        let sibling = app(text);
+        assert_eq!(mixed[0].methods.len(), 2);
+        assert!(mixed[0].methods.iter().all(|method| !method.is_local));
+        assert_eq!(mixed[0].methods.iter().filter(|m| m.is_internal).count(), 1);
+
+        for current in [
+            &sibling,
+            &public,
+            &app(&format!(
+                "{text} internal {}",
+                integer.replace("Integer", "Date")
+            )),
+        ] {
+            assert!(analyze_breaking_changes_checked(&mixed, current)
+                .unwrap()
+                .is_empty());
+        }
+        for (baseline, current, missing) in [
+            (&public, &mixed, "Integer"),
+            (&mixed, &app(&format!("internal {integer}")), "Text"),
+        ] {
+            let changes = analyze_breaking_changes_checked(baseline, current).unwrap();
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].kind, BreakingChangeKind::ProcedureRemoved);
+            assert!(changes[0].is_breaking);
+            assert!(changes[0].description.contains(missing));
+        }
     }
 
     fn emitted_symbols(text: &str) -> Vec<SymbolEntry> {

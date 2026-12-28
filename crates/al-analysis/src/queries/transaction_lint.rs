@@ -5,6 +5,7 @@
 //! event, trigger, interface, and dependency graph. A file-local token scan
 //! cannot see the transaction stack that gives either operation its meaning.
 
+use crate::resolution::calls::{parameter_counts, CallSyntax};
 use al_syntax::IdentifierText;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -77,6 +78,8 @@ pub fn transaction_lint_rules() -> &'static [WorkspaceLintRuleInfo] {
 #[derive(Debug, Clone)]
 struct ProcedureEffects<'a> {
     node: NodeId,
+    ambiguous_caller: bool,
+    ignored_commit_edge: Option<NodeId>,
     file: Cow<'a, Path>,
     declaration_range: Range,
     reportable: bool,
@@ -126,7 +129,12 @@ fn compute_transaction_lints(
     if stop() {
         return Err(al_insight::calls::SourceGraphError::Cancelled.into());
     }
-    if sites.iter().all(|file| file.is_empty()) {
+    if !sites
+        .iter()
+        .flat_map(|file| file.iter())
+        .flat_map(|object| &object.procedures)
+        .any(|procedure| is_diagnostic_anchor(&procedure.sites))
+    {
         return Ok(Vec::new());
     }
 
@@ -174,7 +182,8 @@ fn compute_transaction_lints(
                     Cow::Borrowed(&file.path),
                     &object.name,
                     object.kind,
-                    Cow::Borrowed(procedure),
+                    Cow::Borrowed(&procedure.sites),
+                    procedure.calls,
                     &insight,
                     true,
                 ));
@@ -191,7 +200,18 @@ fn compute_transaction_lints(
 pub(super) struct ObjectSites {
     name: String,
     kind: ObjectKind,
-    procedures: Vec<ProcedureEffectSites>,
+    procedures: Vec<LocalSites>,
+}
+
+struct LocalSites {
+    sites: ProcedureEffectSites,
+    calls: CallEvidence,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CallEvidence {
+    ambiguous_caller: bool,
+    ignore_local_commit: bool,
 }
 
 fn is_try_function(sites: &ProcedureEffectSites) -> bool {
@@ -199,6 +219,83 @@ fn is_try_function(sites: &ProcedureEffectSites) -> bool {
         .attributes
         .iter()
         .any(|(attr, _)| attr.eq_ignore_ascii_case("TryFunction"))
+}
+
+fn is_diagnostic_anchor(sites: &ProcedureEffectSites) -> bool {
+    !sites.writes.is_empty() || !sites.commits.is_empty() || is_try_function(sites)
+}
+
+// The effect collector records bare calls by spelling. Only a zero-argument
+// call without a matching declaration on this object can be the built-in.
+fn object_sites(
+    scope: tree_sitter::Node<'_>,
+    tree: &tree_sitter::Tree,
+    source: &str,
+) -> Vec<LocalSites> {
+    let procedures = al_insight::calls::node_effect_sites(scope, tree, source);
+    let mut counts = HashMap::new();
+    for sites in &procedures {
+        *counts.entry(sites.name.identifier_key()).or_insert(0usize) += 1;
+    }
+    let mut local_arities = Vec::new();
+    if counts.contains_key("commit") {
+        super::definition::visit_procedure_headers(scope, |decl, name| {
+            if al_syntax::node_text_clean(name, source.as_bytes())
+                .is_some_and(|n| n.is_identifier("Commit"))
+            {
+                local_arities.push(parameter_counts(decl));
+            }
+        });
+    }
+    let shadowed = local_arities
+        .iter()
+        .any(|arity| arity.as_ref().is_none_or(|range| range.contains(&0)));
+    let mut local = Vec::new();
+    for mut sites in procedures {
+        // Caller bodies are pooled by name before the graph chooses a
+        // subscriber, event or procedure node. Count across all three roles.
+        let ambiguous_caller = counts[&sites.name.identifier_key()] > 1;
+        let mut ignore_local_commit = false;
+        if !sites.commits.is_empty() {
+            let mut commits = std::mem::take(&mut sites.commits).into_vec();
+            // Bare calls add a name-only edge to the object's Commit procedure.
+            // Keep it only if a call in this body fits the local declaration.
+            ignore_local_commit = !local_arities.is_empty();
+            commits.retain(|site| {
+                let Some(CallSyntax::Explicit(Some(count))) = scope
+                    .descendant_for_byte_range(site.byte_start, site.byte_start + 1)
+                    .map(CallSyntax::at)
+                else {
+                    return false;
+                };
+                if local_arities
+                    .iter()
+                    .flatten()
+                    .any(|range| range.contains(&count))
+                {
+                    ignore_local_commit = false;
+                }
+                count == 0 && !shadowed
+            });
+            sites.commits = commits.into_boxed_slice();
+        }
+        if is_diagnostic_anchor(&sites)
+            || ambiguous_caller
+            || ignore_local_commit
+            || sites.attributes.iter().any(|(name, _)| {
+                name.eq_ignore_ascii_case(al_insight::attr_names::EVENT_SUBSCRIBER)
+            })
+        {
+            local.push(LocalSites {
+                sites,
+                calls: CallEvidence {
+                    ambiguous_caller,
+                    ignore_local_commit,
+                },
+            });
+        }
+    }
+    local
 }
 
 fn file_sites(
@@ -210,10 +307,7 @@ fn file_sites(
         let kind = al_insight::calls::declared_object_kind(&file.path, &object.kind)?;
         al_insight::calls::declared_object_id(&file.path, object.id, kind)?;
         let scope = al_insight::calls::object_node(tree, object);
-        let mut procedures = al_insight::calls::node_effect_sites(scope, tree, source);
-        procedures.retain(|sites| {
-            !sites.writes.is_empty() || !sites.commits.is_empty() || is_try_function(sites)
-        });
+        let procedures = object_sites(scope, tree, source);
         if !procedures.is_empty() {
             objects.push(ObjectSites {
                 name: object.name.clone(),
@@ -280,7 +374,7 @@ fn lint_commits(
                 format!("{} occurs earlier in this procedure", write.label)
             } else if let Some(path) = upstream_path {
                 format!(
-                    "a database-writing caller reaches this commit on transaction path {}",
+                    "a caller can reach this commit after a database change on transaction path {}",
                     format_path(graph, &path)
                 )
             } else if let Some((object, event)) = &effect.subscriber_target {
@@ -387,14 +481,24 @@ fn push_once(
     }
 }
 
-/// Search callers of `start` until a workspace procedure with a direct write
-/// is found. `EventSubscription` is metadata (`subscriber -> event`), not a
+/// Search callers of `start` for a write or a resolved post-write subscriber.
+/// `EventSubscription` is metadata (`subscriber -> event`), not a
 /// runtime call direction, so it is excluded from transaction traversal.
 fn find_upstream_write_path(
     start: NodeId,
     effects: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
 ) -> Option<Vec<NodeId>> {
+    // Edges carry no overload identity. A call to one declaration cannot
+    // establish that a different declaration's commit or callees ran.
+    let ambiguous = |node| {
+        effects.get(&node).is_some_and(|group| {
+            group.len() > 1 || group.iter().any(|effect| effect.ambiguous_caller)
+        })
+    };
+    if ambiguous(start) {
+        return None;
+    }
     let mut queue = VecDeque::from([(start, vec![start])]);
     let mut visited = HashSet::from([start]);
     while let Some((node, reverse_path)) = queue.pop_front() {
@@ -403,15 +507,25 @@ fn find_upstream_write_path(
             .iter()
             .filter(|edge| edge.kind != EdgeKind::EventSubscription)
         {
-            if !visited.insert(edge.from) {
+            if edge.kind == EdgeKind::DirectCall
+                && effects.get(&edge.from).is_some_and(|group| {
+                    group
+                        .iter()
+                        .any(|effect| effect.ignored_commit_edge == Some(node))
+                })
+            {
+                continue;
+            }
+            if !visited.insert(edge.from) || ambiguous(edge.from) {
                 continue;
             }
             let mut next = reverse_path.clone();
             next.push(edge.from);
-            if effects
-                .get(&edge.from)
-                .is_some_and(|group| group.iter().any(|effect| !effect.writes.is_empty()))
-            {
+            if effects.get(&edge.from).is_some_and(|group| {
+                group
+                    .iter()
+                    .any(|effect| !effect.writes.is_empty() || effect.subscriber_target.is_some())
+            }) {
                 next.reverse();
                 return Some(next);
             }
@@ -474,12 +588,13 @@ fn collect_effects(
         })?;
         let (source, tree) = (entry.0.as_str(), &entry.1);
         let scope = al_insight::calls::object_node(tree, &object);
-        for sites in al_insight::calls::node_effect_sites(scope, tree, source) {
+        for LocalSites { sites, calls } in object_sites(scope, tree, source) {
             effects.extend(procedure_effects(
                 Cow::Owned(path.clone()),
                 &object.name,
                 object_kind,
                 Cow::Owned(sites),
+                calls,
                 insight,
                 reportable,
             ));
@@ -509,6 +624,7 @@ fn collect_summary_effects<'a>(
                 &object.name,
                 object_kind,
                 Cow::Borrowed(sites),
+                CallEvidence::default(),
                 insight,
                 reportable,
             ));
@@ -524,6 +640,7 @@ fn procedure_effects<'a>(
     object_name: &str,
     object_kind: ObjectKind,
     sites: Cow<'a, ProcedureEffectSites>,
+    calls: CallEvidence,
     insight: &InsightGraph,
     reportable: bool,
 ) -> Option<ProcedureEffects<'a>> {
@@ -534,17 +651,16 @@ fn procedure_effects<'a>(
     let is_try_function = is_try_function(&sites);
     // Only table triggers imply a database write. A codeunit can publish an
     // event with exactly the same name, or share the table's object name.
-    let subscriber_target =
-        if !sites.commits.is_empty() && matches!(node_key, NodeKey::Subscriber(..)) {
-            insight
-                .subscribed_event(index)
-                .and_then(|(kind, object, event)| {
-                    (kind == ObjectKind::Table && is_post_database_event(event))
-                        .then(|| (object.to_owned(), event.to_owned()))
-                })
-        } else {
-            None
-        };
+    let subscriber_target = if matches!(node_key, NodeKey::Subscriber(..)) {
+        insight
+            .subscribed_event(index)
+            .and_then(|(kind, object, event)| {
+                (kind == ObjectKind::Table && is_post_database_event(event))
+                    .then(|| (object.to_owned(), event.to_owned()))
+            })
+    } else {
+        None
+    };
 
     let declaration_range = lsp_range(sites.declaration_range);
     let (writes, commits) = match sites {
@@ -557,8 +673,18 @@ fn procedure_effects<'a>(
             Cow::Owned(sites.commits.into_vec()),
         ),
     };
+    let ignored_commit_edge = if calls.ignore_local_commit {
+        CallGraph::node_id_for(
+            insight,
+            &NodeKey::Procedure(object_kind, object_name.identifier_key(), "commit".into()),
+        )
+    } else {
+        None
+    };
     Some(ProcedureEffects {
         node,
+        ambiguous_caller: calls.ambiguous_caller,
+        ignored_commit_edge,
         file: path,
         declaration_range,
         reportable,
@@ -597,10 +723,12 @@ fn callable_key(
 }
 
 fn is_post_database_event(event: &str) -> bool {
-    let lower = event.to_ascii_lowercase();
-    ["insert", "modify", "delete", "rename"]
-        .iter()
-        .any(|op| lower == format!("onafter{op}event") || lower == format!("onafter{op}"))
+    // Only the platform events imply a write. A table can declare its own
+    // integration event named OnAfterModify without touching the database.
+    matches!(
+        event.to_ascii_lowercase().as_str(),
+        "onafterinsertevent" | "onaftermodifyevent" | "onafterdeleteevent" | "onafterrenameevent"
+    )
 }
 
 fn capitalize(text: &str) -> String {
@@ -1114,6 +1242,171 @@ codeunit 50100 "Local"
     }
 
     #[test]
+    fn post_write_subscriber_propagates_to_a_delegated_commit() {
+        let ws = workspace(&[
+            (
+                "Entry.al",
+                "table 50101 Entry { fields { field(1; Id; Integer) { } } }",
+            ),
+            (
+                "Namesake.al",
+                "codeunit 50102 Namesake { procedure Commit() begin end; }",
+            ),
+            (
+                "Listeners.al",
+                r#"codeunit 50100 Listeners
+{
+    [EventSubscriber(ObjectType::Table, Database::Entry, 'OnAfterModifyEvent', '', false, false)]
+    local procedure AfterChange()
+    begin
+        Relay();
+    end;
+
+    local procedure Relay()
+    begin
+        Finish();
+    end;
+
+    local procedure Finish()
+    var
+        Helper: Codeunit Namesake;
+    begin
+        Helper.Commit();
+        Message('COMMIT();');
+        // Commit();
+        /* Commit(); */
+        COMMIT();
+    end;
+
+    [EventSubscriber(ObjectType::Table, Database::Entry, 'OnBeforeModifyEvent', '', false, false)]
+    local procedure BeforeChange()
+    begin
+        Early();
+    end;
+
+    local procedure Early()
+    begin
+        Commit();
+    end;
+}"#,
+            ),
+        ]);
+        let diagnostics = transaction_lints(&ws).unwrap();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        let warning = &diagnostics[0];
+        assert_eq!(warning.code, COMMIT_AFTER_DATABASE_CHANGE);
+        assert_eq!(warning.range.start.line, 21);
+        assert!(warning
+            .message
+            .contains("Listeners::AfterChange -> Listeners::Relay -> Listeners::Finish"));
+    }
+
+    #[test]
+    fn delegated_commit_requires_an_unambiguous_path_and_a_platform_event() {
+        let ws = workspace(&[
+            (
+                "Entry.al",
+                r#"table 50101 Entry
+{
+    fields { field(1; Id; Integer) { } }
+    [IntegrationEvent(false, false)]
+    local procedure OnAfterModify() begin end;
+}"#,
+            ),
+            (
+                "Listeners.al",
+                r#"codeunit 50100 Listeners
+{
+    [EventSubscriber(ObjectType::Table, Database::Entry, 'OnAfterModifyEvent', '', false, false)]
+    local procedure AfterChange()
+    begin
+        Finish();
+        Relay();
+        Commit(1);
+        RealFinish();
+    end;
+
+    local procedure Finish() begin end;
+    local procedure Finish(N: Integer) begin Commit(); end;
+    local procedure Relay() begin end;
+    local procedure Relay(N: Integer) begin Uncalled(); end;
+    local procedure Uncalled() begin Commit(); end;
+    local procedure Commit(N: Integer) begin end;
+    local procedure RealFinish() begin COMMIT(); end;
+
+    [EventSubscriber(ObjectType::Table, Database::Entry, 'OnAfterModify', '', false, false)]
+    local procedure CustomChange() begin CustomFinish(); end;
+    local procedure CustomFinish() begin Commit(); end;
+}"#,
+            ),
+        ]);
+        let diagnostics = transaction_lints(&ws).unwrap();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, COMMIT_AFTER_DATABASE_CHANGE);
+        assert_eq!(diagnostics[0].range.start.line, 17);
+        assert!(diagnostics[0].message.contains("Listeners::RealFinish"));
+    }
+
+    #[test]
+    fn subscriber_overloads_and_builtin_commits_do_not_invent_calls() {
+        let listeners = r#"codeunit 50100 Listeners
+{
+    [EventSubscriber(ObjectType::Table, Database::Entry, 'OnAfterModifyEvent', '', false, false)]
+    local procedure AfterChange() begin end;
+    local procedure AfterChange(N: Integer) begin Finish(); end;
+    local procedure Finish() begin Commit(); end;
+
+    [EventSubscriber(ObjectType::Table, Database::Entry, 'OnAfterInsertEvent', '', false, false)]
+    local procedure AfterInsert() begin RealFinish(); end;
+    local procedure RealFinish() begin COMMIT(); end;
+    local procedure Commit(N: Integer) begin Uncalled(); end;
+    local procedure Uncalled() begin Commit(); end;
+}"#;
+        for (source, expected) in [
+            (listeners.to_owned(), vec![9]),
+            (
+                listeners.replace("COMMIT();", "Commit(1); COMMIT();"),
+                vec![9, 11],
+            ),
+        ] {
+            let ws = workspace(&[
+                (
+                    "Entry.al",
+                    "table 50101 Entry { fields { field(1; Id; Integer) { } } }",
+                ),
+                ("Listeners.al", &source),
+            ]);
+            let diagnostics = transaction_lints(&ws).unwrap();
+            let lines: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == COMMIT_AFTER_DATABASE_CHANGE)
+                .map(|d| d.range.start.line)
+                .collect();
+            assert_eq!(lines, expected, "{diagnostics:#?}");
+        }
+    }
+
+    #[test]
+    fn a_zero_argument_local_commit_shadows_the_builtin_only_in_its_object() {
+        let ws = workspace(&[(
+            "Both.al",
+            r#"codeunit 50100 Shadowed
+{
+    procedure Post() var Row: RecordRef; begin Row.Insert(); Commit(); end;
+    local procedure Commit() begin end;
+}
+codeunit 50101 Real
+{
+    procedure Post() var Row: RecordRef; begin Row.Insert(); Commit(/* empty */); end;
+}"#,
+        )]);
+        let diagnostics = transaction_lints(&ws).unwrap();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, COMMIT_AFTER_DATABASE_CHANGE);
+        assert_eq!(diagnostics[0].range.start.line, 7);
+    }
+
+    #[test]
     fn dependency_post_write_event_marks_subscriber_commit() {
         let ws = workspace(&[(
             "Subscriber.al",
@@ -1344,6 +1637,14 @@ codeunit 50100 "Local"
     fn no_effect_sites_skip_the_graph_until_an_edit_makes_a_warning_possible() {
         let ws = Workspace::new();
         let uri = url::Url::parse("file:///project/Billing.al").unwrap();
+        let subscriber = r#"codeunit 50102 Billing {
+            [EventSubscriber(ObjectType::Table, Database::Customer, 'OnAfterModifyEvent', '', false, false)]
+            local procedure AfterChange() begin Message('Commit()'); end;
+        }"#;
+        open_and_index(&ws, &uri, subscriber);
+        assert!(transaction_lints(&ws).unwrap().is_empty());
+        assert_eq!(ws.call_graph_build_count(), 0);
+
         let plain = "codeunit 50102 Billing { procedure Fee() begin Message('Commit()'); end; }";
         open_and_index(&ws, &uri, plain);
         assert!(transaction_lints(&ws).unwrap().is_empty());
@@ -1395,6 +1696,8 @@ codeunit 50100 "Local"
     fn two_effects_on_one_node_are_kept() {
         let effect = |is_try_function: bool, line: u32, label: &str| ProcedureEffects {
             node: NodeId(7),
+            ambiguous_caller: false,
+            ignored_commit_edge: None,
             file: Cow::Owned(PathBuf::from("Try.al")),
             declaration_range: Range::default(),
             reportable: true,

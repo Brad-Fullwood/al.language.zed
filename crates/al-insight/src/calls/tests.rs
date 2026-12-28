@@ -95,6 +95,15 @@ fn call_edge_population_rejects_unregistered_callable_nodes() {
 }
 
 #[test]
+fn internal_source_method_stays_available_to_its_app() {
+    let source = "codeunit 50101 Batch { InTeRnAl procedure RunBatch() begin end; }";
+    let result = al_syntax::AlParser::parse_quick(source);
+    let methods = extract_methods_from_tree(result.tree.root_node(), source.as_bytes());
+    assert_eq!(methods.len(), 1);
+    assert!(methods[0].is_internal && !methods[0].is_local);
+}
+
+#[test]
 fn extract_methods_captures_preceding_sibling_attributes() {
     let source = r#"codeunit 50101 "Test Event Publisher"
 {
@@ -254,6 +263,7 @@ fn integration_event(name: &str) -> MethodSymbol {
         parameters: vec![],
         return_type: None,
         is_local: false,
+        is_internal: false,
         attributes: vec![AttributeSymbol {
             name: "IntegrationEvent".to_string(),
             arguments: vec!["false".to_string(), "false".to_string()],
@@ -267,6 +277,7 @@ fn regular_method(name: &str) -> MethodSymbol {
         parameters: vec![],
         return_type: None,
         is_local: false,
+        is_internal: false,
         attributes: vec![],
     }
 }

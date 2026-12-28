@@ -141,6 +141,7 @@ fn build_test_index() -> SymbolIndex {
                     return_type: Some("Decimal".to_string()),
                     attributes: vec![],
                     is_local: false,
+                    is_internal: false,
                 },
                 MethodSymbol {
                     name: "SetFilter".to_string(),
@@ -159,6 +160,7 @@ fn build_test_index() -> SymbolIndex {
                     return_type: None,
                     attributes: vec![],
                     is_local: false,
+                    is_internal: false,
                 },
             ],
             fields: vec![
@@ -198,6 +200,7 @@ fn build_test_index() -> SymbolIndex {
                 return_type: None,
                 attributes: vec![],
                 is_local: false,
+                is_internal: false,
             }],
             ..Default::default()
         },
@@ -1321,6 +1324,7 @@ fn suggest_event_integration_procedure_query() {
                 return_type: None,
                 attributes: vec![],
                 is_local: false,
+                is_internal: false,
             },
             al_symbols::MethodSymbol {
                 name: "OnAfterPostSalesDoc".to_string(),
@@ -1335,6 +1339,7 @@ fn suggest_event_integration_procedure_query() {
                     arguments: vec!["false".into(), "false".into()],
                 }],
                 is_local: false,
+                is_internal: false,
             },
         ],
         ..Default::default()

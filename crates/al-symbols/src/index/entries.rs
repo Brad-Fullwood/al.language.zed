@@ -178,6 +178,7 @@ mod tests {
             return_type: Some("Boolean".to_string()),
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         }];
         index.add_entries(&[entry]);
 

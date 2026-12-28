@@ -2760,6 +2760,7 @@ codeunit 50101 Listeners {
             methods: vec![al_symbols::MethodSymbol {
                 name: "OnOld".into(),
                 is_local: true,
+                is_internal: false,
                 parameters: vec![],
                 return_type: None,
                 attributes: vec![al_symbols::AttributeSymbol {

@@ -2264,6 +2264,7 @@ pub(super) mod tests {
                 arguments: vec!["'Package gone'".to_string(), "'24.0'".to_string()],
             }],
             is_local: false,
+            is_internal: false,
         };
         ws.symbols.add_entries(&[
             al_symbols::model::SymbolEntry {

@@ -1088,6 +1088,7 @@ page 50112 "Order Picker"
             return_type: None,
             attributes: vec![],
             is_local: false,
+            is_internal: false,
         }];
         index.add_entries(&[base_entry(ObjectKind::Table, 36, "Sales Header"), check]);
         let expected = |variable| {
@@ -1333,6 +1334,7 @@ page 50112 "Order Picker"
             return_type: None,
             attributes: vec![],
             is_local: false,
+            is_internal: false,
         }];
 
         index.add_entries(&[customer, utility_cu]);
@@ -1566,6 +1568,7 @@ page 50112 "Order Picker"
                 ],
             }],
             is_local: false,
+            is_internal: false,
         }];
 
         index.add_entries(&[customer, cu]);

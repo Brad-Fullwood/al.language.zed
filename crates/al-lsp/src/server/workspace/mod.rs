@@ -518,7 +518,7 @@ pub(crate) async fn initialize_workspace(
         if diagnostic_state.session.is_cancelled() {
             return Ok(());
         }
-        diagnostic_state.semantic_cache.lock().await.clear();
+        reset_index_diagnostics(&workspace, diagnostic_state).await;
         if let Some((start, restored)) = &mut diagnostic_state.startup {
             start.ready.send_replace(Some(true));
             start.prepare_initial_publish(restored).await;
@@ -536,28 +536,54 @@ pub(crate) async fn initialize_workspace(
                 return Ok(());
             }
             if let Some(diagnostic_state) = &diagnostic_state {
-                publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
-                // A second send asks the server for one more compiler pass,
-                // which reads the new packages.
-                if let Some((start, _)) = &diagnostic_state.startup {
-                    start.ready.send_replace(Some(true));
-                }
+                publish_after_symbol_refresh(&workspace, &client, diagnostic_state).await;
             }
         }
     }
     Ok(())
 }
 
-/// Send the native diagnostics of every workspace file when the scope is
-/// the project.
+async fn reset_index_diagnostics(
+    workspace: &Workspace,
+    state: &diagnostics::DiagnosticPublicationState,
+) {
+    // A blocked send still has to register its URI. Wait for that send
+    // before clearing the cache so the native fallback can withdraw it.
+    let _publication = workspace.diagnostic_publication.lock().await;
+    state.semantic_cache.lock().await.clear();
+}
+
+async fn publish_after_symbol_refresh(
+    workspace: &Arc<Workspace>,
+    client: &Client,
+    state: &diagnostics::DiagnosticPublicationState,
+) {
+    reset_index_diagnostics(workspace, state).await;
+    publish_project_diagnostics(workspace, client, state).await;
+    // A second send asks the startup compiler pass to read the new packages.
+    if let Some((start, _)) = &state.startup {
+        start.ready.send_replace(Some(true));
+    }
+}
+
+/// Publish each complete generation before waiting for any download prompt.
+/// Startup already has a reserved compiler pass. Reindex needs to request one.
 async fn publish_project_diagnostics(
     workspace: &Arc<Workspace>,
     client: &Client,
     diagnostic_state: &diagnostics::DiagnosticPublicationState,
 ) {
-    if workspace.config.read().await.diagnostics_scope
-        != al_project::config::DiagnosticsScope::Project
-    {
+    let config = workspace.config.read().await;
+    if config.diagnostics_scope != al_project::config::DiagnosticsScope::Project {
+        return;
+    }
+    let reindex = diagnostic_state
+        .reindex
+        .upgrade()
+        .filter(|_| diagnostics::project_analysis_enabled(&config));
+    drop(config);
+    if let Some(server) = reindex {
+        server.recheck_after_reindex().await;
         return;
     }
     let published = diagnostics::publish_workspace_diagnostics_parts(
@@ -751,6 +777,13 @@ async fn publish_complete_generation(
     workspace.symbols.replace_with(staged_symbols);
     *published_project = project;
     set_package_info(workspace, packages, failures);
+    finish_index_publication(workspace);
+}
+
+fn finish_index_publication(workspace: &Workspace) {
+    // A rescan can discover changes the watcher missed. Invalidate the
+    // compiler's disk view together with the new files and packages.
+    al_semantic::bridge::note_disk_change();
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace
@@ -835,11 +868,7 @@ pub(crate) async fn refresh_current_symbol_generation(
         workspace.symbols.replace_with(&symbols);
         *published_project = Some(project);
         set_package_info(workspace, &loaded, failures.clone());
-        workspace.invalidate_insight_graph();
-        workspace.mark_package_generation_changed();
-        workspace
-            .generation_revision
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        finish_index_publication(workspace);
         let counts = (loaded.len(), workspace.symbols.len(), failures);
         drop(publication);
         return Ok(counts);

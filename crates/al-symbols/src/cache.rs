@@ -28,7 +28,8 @@ use super::model::SymbolPackage;
 /// ImplementedInterfaces list, absent from previously cached codeunits.
 /// Version 5 retains array dimensions and collection type arguments on
 /// variables, parameters and results, previously reduced to bare names.
-const CACHE_SCHEMA_VERSION: u32 = 5;
+/// Version 6 preserves internal method visibility, previously read as public.
+const CACHE_SCHEMA_VERSION: u32 = 6;
 /// A cache serializes the already-capped (200 MB) SymbolReference payload plus
 /// a small header. Refuse pathological/corrupt files before allocating them.
 const MAX_CACHE_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -536,6 +537,40 @@ mod tests {
         assert_eq!(loaded.objects[0].fields.len(), 1);
     }
 
+    fn set_cached_schema(cache: &SymbolCache, path: &Path, version: u32) {
+        let cache_path = cache.cache_path_for(path);
+        let data = fs::read(&cache_path).unwrap();
+        let (mut header, objects) = decode_cache(&data).unwrap();
+        header.schema_version = version;
+        let json = serde_json::to_vec(&header).unwrap();
+        let mut old = (json.len() as u32).to_le_bytes().to_vec();
+        old.extend(json);
+        old.extend_from_slice(objects);
+        fs::write(cache_path, old).unwrap();
+    }
+
+    #[test]
+    fn cache_with_lost_internal_visibility_is_rebuilt() {
+        let dir = TempDir::new().unwrap();
+        let cache = SymbolCache::at(dir.path().join("cache"));
+        let symbols = r#"{"Codeunits":[{"Id":50111,"Name":"Dispatch","Methods":[
+            {"Name":"Hidden","IsInternal":true},{"Name":"Public"}
+        ]}]}"#;
+        let path = write_test_app(dir.path(), "Dispatch", symbols);
+        let mut legacy = crate::read_app_file(&path).unwrap();
+        legacy.objects[0].methods[0].is_internal = false;
+        cache.save(&path, &legacy).unwrap();
+        set_cached_schema(&cache, &path, 5);
+        assert!(cache.load(&path).is_none());
+
+        let package = crate::read_app_file(&path).unwrap();
+        cache.save(&path, &package).unwrap();
+        let loaded = cache.load(&path).unwrap();
+        let methods = &loaded.objects[0].methods;
+        assert!(methods[0].is_internal && !methods[0].is_local);
+        assert!(!methods[1].is_internal);
+    }
+
     #[test]
     fn cache_with_erased_array_shapes_is_rebuilt() {
         let dir = TempDir::new().unwrap();
@@ -548,16 +583,7 @@ mod tests {
         legacy.objects[0].methods[0].return_type = Some("Code[20]".into());
         cache.save(&path, &legacy).unwrap();
 
-        // Same package fingerprint, but the old reader retained only the element.
-        let cache_path = cache.cache_path_for(&path);
-        let data = fs::read(&cache_path).unwrap();
-        let (mut header, objects) = decode_cache(&data).unwrap();
-        header.schema_version = 4;
-        let json = serde_json::to_vec(&header).unwrap();
-        let mut old = (json.len() as u32).to_le_bytes().to_vec();
-        old.extend(json);
-        old.extend_from_slice(objects);
-        fs::write(cache_path, old).unwrap();
+        set_cached_schema(&cache, &path, 4);
         assert!(cache.load(&path).is_none());
 
         let package = crate::read_app_file(&path).unwrap();

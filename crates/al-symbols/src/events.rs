@@ -318,6 +318,7 @@ mod tests {
                             arguments: vec!["false".to_string(), "false".to_string()],
                         }],
                         is_local: false,
+                        is_internal: false,
                     },
                     MethodSymbol {
                         name: "OnBeforeRelease".to_string(),
@@ -328,6 +329,7 @@ mod tests {
                             arguments: vec!["false".to_string()],
                         }],
                         is_local: false,
+                        is_internal: false,
                     },
                     MethodSymbol {
                         name: "RegularMethod".to_string(),
@@ -335,6 +337,7 @@ mod tests {
                         return_type: None,
                         attributes: Vec::new(),
                         is_local: false,
+                        is_internal: false,
                     },
                 ],
                 ..Default::default()
@@ -360,6 +363,7 @@ mod tests {
                         ],
                     }],
                     is_local: false,
+                    is_internal: false,
                 }],
                 ..Default::default()
             },
@@ -468,6 +472,7 @@ mod tests {
                         arguments: vec!["false".to_string(), "false".to_string()],
                     }],
                     is_local: false,
+                    is_internal: false,
                 },
                 MethodSymbol {
                     name: "OnUppercaseBusiness".to_string(),
@@ -478,6 +483,7 @@ mod tests {
                         arguments: vec!["false".to_string()],
                     }],
                     is_local: false,
+                    is_internal: false,
                 },
                 MethodSymbol {
                     name: "HandleMixedCase".to_string(),
@@ -492,6 +498,7 @@ mod tests {
                         ],
                     }],
                     is_local: false,
+                    is_internal: false,
                 },
             ],
             ..Default::default()

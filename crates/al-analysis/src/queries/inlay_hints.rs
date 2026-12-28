@@ -978,6 +978,7 @@ mod tests {
                 return_type: None,
                 attributes: vec![],
                 is_local: false,
+                is_internal: false,
             }],
             ..Default::default()
         };

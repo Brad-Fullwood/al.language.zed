@@ -448,11 +448,12 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
                     };
                     page_controls = nodes("layout");
                     page_actions = nodes("actions");
+                    let methods = extract_methods(page, src);
                     request_page = RequestPage {
                         properties: extract_object_properties(page, src),
                         variables: extract_global_variables(page, src),
-                        methods: extract_methods(page, src),
-                        internal_methods: internal_procedures(page, src),
+                        internal_methods: methods.iter().map(|method| method.is_internal).collect(),
+                        methods,
                     };
                 }
                 report_layouts = extract_report_layouts(body, src);
@@ -498,7 +499,11 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
         if entry.variables.is_empty() {
             entry.variables = extract_global_variables(body, src);
         }
-        internal_methods = internal_procedures(body, src);
+        internal_methods = entry
+            .methods
+            .iter()
+            .map(|method| method.is_internal)
+            .collect();
         let mut cursor = body.walk();
         add_in_events = body
             .children(&mut cursor)
@@ -1050,13 +1055,6 @@ pub(crate) fn procedures(body: Node) -> Vec<Node> {
         .collect()
 }
 
-fn internal_procedures(body: Node, src: &[u8]) -> Vec<bool> {
-    procedures(body)
-        .into_iter()
-        .map(|procedure| has_modifier(procedure, src, "internal"))
-        .collect()
-}
-
 fn extract_methods(body: Node, src: &[u8]) -> Vec<MethodSymbol> {
     procedures(body)
         .into_iter()
@@ -1083,6 +1081,7 @@ pub(crate) fn extract_procedure(node: Node, src: &[u8]) -> MethodSymbol {
         return_type,
         attributes,
         is_local: has_modifier(node, src, "local"),
+        is_internal: has_modifier(node, src, "internal"),
     }
 }
 

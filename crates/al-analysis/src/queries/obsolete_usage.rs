@@ -1,10 +1,10 @@
 //! Conservative native diagnostics for calls to obsolete procedures.
 //!
 //! AL permits overloads and identical procedure names across objects. A call
-//! on a variable whose declared type names a package object (`Crypto:
+//! on a variable whose declared type names an indexed object (`Crypto:
 //! Codeunit "Rijndael Cryptography"; Crypto.SetEncryptionData(...)`) is judged
-//! against that object's overloads: the ones taking the call's argument count,
-//! narrowed to the ones whose parameter types match the arguments whose types
+//! against that object's overloads, including extension methods, first by
+//! argument count and then by the types of the arguments whose types
 //! are known. Any other call is reported only when every indexed
 //! workspace/package definition with its name is obsolete; ambiguous names
 //! with an active candidate are left to the exact Microsoft semantic bridge.
@@ -58,12 +58,24 @@ pub fn obsolete_usages_in(
     if names.1.is_empty() {
         return Ok(Vec::new());
     }
+    // Neither shared version changes when only a namespace changes. Read
+    // headers once per snapshot and keep the method index across body edits.
+    let owners = super::native_facts::memo(
+        workspace,
+        "obsolete method owners",
+        super::pass_rows::Same(facts.files.clone()),
+        true,
+        || method_owners(&facts),
+    );
     let workspace_methods = super::native_facts::memo(
         workspace,
         "workspace methods",
-        facts.obsolete_version,
+        (
+            facts.obsolete_version,
+            super::pass_rows::Equal(owners.clone()),
+        ),
         true,
-        || workspace_methods(&facts),
+        || workspace_methods(&facts, owners.clone()),
     );
 
     let files: Vec<al_workspace::IndexedFile> = facts
@@ -300,53 +312,138 @@ enum Binding {
     Active,
 }
 
-/// The methods of each workspace object, by kind and lowercase name, from
-/// the current facts.
+type Owner = (al_symbols::ObjectKind, String, String);
+type Owners = Vec<Option<Owner>>;
+
+// Aligned with FileFacts::object_methods in path and declaration order.
+// ObjectRecord.extends contains only the final identifier, so consult
+// the original header to distinguish A.Twin from B.Twin.
+fn method_owners(facts: &super::native_facts::Facts) -> Owners {
+    let mut owners = Vec::new();
+    let mut bases: HashMap<_, Vec<String>> = HashMap::new();
+    let mut short_targets = Vec::new();
+    for file in facts.files.values() {
+        let root = file.tree().root_node();
+        let source = file.text().as_bytes();
+        let mut cursor = root.walk();
+        let namespace = root
+            .named_children(&mut cursor)
+            .find(|node| {
+                node.kind() == "namespace_or_using_declaration"
+                    && node
+                        .child_by_field_name("keyword")
+                        .and_then(|n| n.utf8_text(source).ok())
+                        .is_some_and(|word| word.eq_ignore_ascii_case("namespace"))
+            })
+            .and_then(|node| node.child_by_field_name("name")?.utf8_text(source).ok())
+            .unwrap_or_default()
+            .identifier_key();
+        for (kind, name, _) in &file.object_methods {
+            let owner = if let Some(base) = kind.base_kind() {
+                file.objects
+                    .as_ref()
+                    .and_then(|objects| {
+                        objects
+                            .iter()
+                            .find(|obj| obj.kind == *kind && obj.info.name.is_identifier(name))
+                    })
+                    .and_then(|obj| al_syntax::extension_target(obj.node(file.tree()), source))
+                    .map(|target| {
+                        if target.namespace.is_empty() {
+                            short_targets.push((owners.len(), namespace.clone()));
+                        }
+                        (
+                            base,
+                            al_syntax::clean_identifier(target.name).identifier_key(),
+                            target.namespace.identifier_key(),
+                        )
+                    })
+            } else {
+                bases
+                    .entry((*kind, name.clone()))
+                    .or_default()
+                    .push(namespace.clone());
+                Some((*kind, name.clone(), namespace.clone()))
+            };
+            owners.push(owner);
+        }
+    }
+    // A short target can still extend a qualified receiver. Prefer a
+    // declaration in the extension's namespace, then a unique base.
+    for (index, current) in short_targets {
+        if let Some((kind, name, namespace)) = &mut owners[index] {
+            if let Some(available) = bases.get(&(*kind, name.clone())) {
+                if available.contains(&current) {
+                    *namespace = current;
+                } else if let [only] = available.as_slice() {
+                    namespace.clone_from(only);
+                }
+            }
+        }
+    }
+    owners
+}
+
+type MethodsByNamespace = HashMap<String, Vec<al_symbols::MethodSymbol>>;
+
 pub(crate) struct WorkspaceMethods {
-    by_object: HashMap<(al_symbols::ObjectKind, String), Vec<al_symbols::MethodSymbol>>,
-    /// The methods JSON of each file that declares methods, in path order,
-    /// to tell two values apart: `MethodSymbol` has no `PartialEq`.
+    by_object: HashMap<(al_symbols::ObjectKind, String), MethodsByNamespace>,
     files: Vec<(PathBuf, String)>,
+    owners: std::sync::Arc<Owners>,
 }
 
 impl PartialEq for WorkspaceMethods {
     fn eq(&self, other: &Self) -> bool {
-        self.files == other.files
+        self.files == other.files && self.owners == other.owners
     }
 }
 
-impl WorkspaceMethods {
-    fn get(
-        &self,
-        key: &(al_symbols::ObjectKind, String),
-    ) -> Option<&Vec<al_symbols::MethodSymbol>> {
-        self.by_object.get(key)
-    }
-}
-
-fn workspace_methods(facts: &super::native_facts::Facts) -> WorkspaceMethods {
-    let mut by_object: HashMap<_, Vec<al_symbols::MethodSymbol>> = HashMap::new();
+fn workspace_methods(
+    facts: &super::native_facts::Facts,
+    owners: std::sync::Arc<Owners>,
+) -> WorkspaceMethods {
+    let mut by_object: HashMap<_, MethodsByNamespace> = HashMap::new();
     let mut files = Vec::new();
+    let mut headers = owners.iter();
     for (path, file) in facts.files.iter() {
         if !file.object_methods.is_empty() {
             files.push((path.clone(), file.methods_json().to_string()));
         }
-        for (kind, name, object_methods) in &file.object_methods {
+        for (kind, _, methods) in &file.object_methods {
+            let Some(Some((base, name, namespace))) = headers.next() else {
+                continue;
+            };
             by_object
-                .entry((*kind, name.clone()))
+                .entry((*base, name.clone()))
                 .or_default()
-                .extend(object_methods.iter().cloned());
+                .entry(namespace.clone())
+                .or_default()
+                .extend(
+                    methods
+                        .iter()
+                        .filter(|method| kind == base || !method.is_local)
+                        .cloned(),
+                );
         }
     }
-    WorkspaceMethods { by_object, files }
+    WorkspaceMethods {
+        by_object,
+        files,
+        owners,
+    }
+}
+
+// Section heads such as field(Result; Rec.Extra()) have flat tokens
+// instead of a member_call_suffix. Stay within this one expression.
+fn previous_token(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    std::iter::successors(node.prev_sibling(), |n| n.prev_sibling()).find(|n| !n.is_extra())
 }
 
 /// Binds a call on a typed receiver to the overloads of the receiver's
 /// object: a package object's from the symbol index, a workspace object's
 /// from the current facts. The index's own `workspace` entries change only
 /// on a call graph build, so after an edit they kept a removed `[Obsolete]`.
-/// `None` when the receiver is not a plain variable of a known object that
-/// has a method of this name.
+/// Only fall back to the global name when we cannot identify the receiver.
 fn bound_call(
     workspace: &Workspace,
     workspace_methods: &WorkspaceMethods,
@@ -360,31 +457,87 @@ fn bound_call(
     let member = tree
         .root_node()
         .descendant_for_byte_range(range.start_byte, range.end_byte)?;
-    let suffix = std::iter::successors(Some(member), |node| node.parent())
-        .find(|node| node.kind() == "member_call_suffix")?;
-    let receiver = suffix.prev_named_sibling()?;
-    if receiver.kind() != "primary_expression" || receiver.named_child_count() != 1 {
-        return None;
-    }
+    let callee = al_syntax::binding::outermost_name(member);
+    let suffix = callee.parent()?;
+    let receiver = match suffix.kind() {
+        "member_call_suffix" if suffix.child_by_field_name("member") == Some(callee) => {
+            let receiver = previous_token(suffix)?;
+            if receiver.kind() != "primary_expression" || receiver.named_child_count() != 1 {
+                return None;
+            }
+            receiver
+        }
+        "parenthesized_block" | "bracketed_block" => {
+            let dot = previous_token(callee)?;
+            let receiver = previous_token(dot)?;
+            if dot.utf8_text(source).ok()? != "."
+                || !al_syntax::binding::is_identifier_occurrence(receiver)
+                || previous_token(receiver)
+                    .is_some_and(|node| matches!(node.utf8_text(source), Ok("." | "::")))
+            {
+                return None;
+            }
+            receiver
+        }
+        _ => return None,
+    };
     let receiver_name = receiver.utf8_text(source).ok()?.unquote_identifier();
     let position = al_syntax::ts_range_to_syntax(&receiver.range(), source).start;
     let declared = resolver.resolve_type(&receiver_name, position)?;
-    let object_kind = object_kind_of(&declared.type_name)?;
-    let object_name = declared.type_subtype.as_deref()?;
+    let Some(object_kind) = object_kind_of(declared.type_keyword()) else {
+        // A built-in type's methods cannot bind to an AL object procedure.
+        return Some(Binding::Active);
+    };
+    let subtype = declared.type_subtype.as_deref()?;
+    let qualified = declared.subtype_is_qualified
+        || (matches!(declared.scope, al_syntax::VariableScope::TriggerImplicit)
+            && (receiver_name.is_identifier("Rec") || receiver_name.is_identifier("xRec"))
+            && !workspace_methods
+                .by_object
+                .contains_key(&(object_kind, subtype.identifier_key())));
+    let split = qualified
+        .then(|| crate::resolution::type_text::split_last(subtype, "."))
+        .flatten();
+    let namespace = split.map(|(ns, _)| ns.trim());
+    let short = split.map(|(_, name)| name.unquote_identifier());
+    let object_name = short.as_deref().unwrap_or(subtype);
+    let matches_namespace = |ns: &str| namespace.is_none_or(|expected| expected.is_identifier(ns));
 
-    let arguments: Vec<Option<String>> = suffix
-        .child_by_field_name("call")
-        .and_then(|call| call.named_child(0))
-        .map(|list| {
-            let mut cursor = list.walk();
-            list.named_children(&mut cursor)
-                .filter(|child| child.kind() == "expression")
-                .map(|argument| argument_type(resolver, argument, source))
+    let arguments: Vec<Option<String>> = if suffix.kind() == "member_call_suffix" {
+        suffix
+            .child_by_field_name("call")
+            .and_then(|call| call.named_child(0))
+            .map(|list| {
+                let mut cursor = list.walk();
+                list.named_children(&mut cursor)
+                    .filter(|child| child.kind() == "expression")
+                    .map(|argument| argument_type(resolver, argument, source))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        // Nested blocks are single tokens. Only top-level commas separate
+        // arguments, and a flat argument need not be a single literal.
+        let block = al_syntax::binding::next_non_comment(callee)?;
+        let mut cursor = block.walk();
+        let tokens: Vec<_> = block
+            .named_children(&mut cursor)
+            .filter(|n| !n.is_extra())
+            .collect();
+        if tokens.is_empty() {
+            Vec::new()
+        } else {
+            tokens
+                .split(|token| token.kind() == "comma")
+                .map(|arg| match arg {
+                    [token] => argument_type(resolver, *token, source),
+                    _ => None,
+                })
                 .collect()
-        })
-        .unwrap_or_default();
+        }
+    };
 
-    let package_methods: Vec<al_symbols::MethodSymbol> = workspace
+    let package_objects: Vec<_> = workspace
         .symbols
         .get_by_name(object_name)
         .into_iter()
@@ -392,24 +545,89 @@ fn bound_call(
             entry.kind == object_kind
                 && !al_symbols::source_availability::is_workspace_package(&entry.package)
         })
-        .flat_map(|entry| entry.methods.clone())
         .collect();
-    let overloads: Vec<al_symbols::MethodSymbol> = package_methods
+    let mut extensions = workspace.symbols.get_extensions_of(object_name);
+    let mut rejected_target = false;
+    if let Some(expected) = namespace {
+        extensions.retain(|entry| {
+            entry.kind.base_kind() == Some(object_kind)
+                && !al_symbols::source_availability::is_workspace_package(&entry.package)
+                && entry
+                    .methods
+                    .iter()
+                    .any(|method| !method.is_local && method.name.is_identifier(name))
+        });
+        let candidates = extensions.len();
+        // A dependency cannot extend a workspace table. For a short target
+        // use its package bases, never the extension's own namespace. The
+        // symbol index's composition also checks an explicit target app id.
+        extensions.retain(|extension| {
+            let mut found = false;
+            for base in &package_objects {
+                if extension.extends_app_id.is_some()
+                    && !al_symbols::composition::get_composed_for_base(
+                        &workspace.symbols,
+                        base.clone(),
+                    )
+                    .is_some_and(|object| {
+                        object
+                            .extensions
+                            .iter()
+                            .any(|candidate| std::sync::Arc::ptr_eq(candidate, extension))
+                    })
+                {
+                    continue;
+                }
+                if !base.namespace.is_identifier(expected) {
+                    return false;
+                }
+                found = true;
+            }
+            found
+        });
+        rejected_target = candidates != extensions.len();
+        extensions.extend(workspace.symbols.get_extensions_of(subtype));
+    }
+    let local = workspace_methods
+        .by_object
+        .get(&(object_kind, object_name.identifier_key()));
+    let overloads: Vec<_> = package_objects
         .iter()
+        .filter(|entry| matches_namespace(&entry.namespace))
+        .flat_map(|entry| &entry.methods)
         .chain(
-            workspace_methods
-                .get(&(object_kind, object_name.identifier_key()))
+            extensions
+                .iter()
+                .filter(|entry| {
+                    entry.kind.base_kind() == Some(object_kind)
+                        && !al_symbols::source_availability::is_workspace_package(&entry.package)
+                })
+                .flat_map(|entry| &entry.methods)
+                .filter(|method| !method.is_local),
+        )
+        .chain(
+            local
                 .into_iter()
-                .flatten(),
+                .flatten()
+                .filter(|(ns, _)| matches_namespace(ns))
+                .flat_map(|(_, methods)| methods),
         )
         .filter(|method| method.name.is_identifier(name))
-        .cloned()
         .collect();
     if overloads.is_empty() {
-        return None;
+        // A known receiver's missing member (e.g. Record.Reset) cannot
+        // refer to a procedure on an unrelated object. Keep the name-only
+        // fallback for missing dependencies.
+        return (local.is_some()
+            || !package_objects.is_empty()
+            || rejected_target
+            || (object_kind == al_symbols::ObjectKind::Table
+                && al_syntax::language_data::is_record_method(name)))
+        .then_some(Binding::Active);
     }
     let same_arity: Vec<_> = overloads
         .iter()
+        .copied()
         .filter(|method| method.parameters.len() == arguments.len())
         .collect();
     let exact: Vec<_> = same_arity
@@ -432,7 +650,7 @@ fn bound_call(
     } else if !same_arity.is_empty() {
         same_arity
     } else {
-        overloads.iter().collect()
+        overloads
     };
     let mut summary = DefinitionSummary::default();
     for method in candidates {
@@ -609,6 +827,7 @@ mod tests {
                 Vec::new()
             },
             is_local: false,
+            is_internal: false,
         }
     }
 
@@ -763,6 +982,252 @@ mod tests {
     }
 
     #[test]
+    fn pending_table_and_its_extension_bind_by_receiver_even_after_retargeting() {
+        let workspace = Workspace::new();
+        let caller = PathBuf::from("/proj/Caller.al");
+        workspace.file_index.add_file(
+            caller.clone(),
+            r#"table 50100 Twin
+{
+    ObsoleteState = Pending;
+    fields { field(1; Id; Integer) {} }
+    procedure CheckRec()
+    begin
+        Rec.Extra();
+    end;
+}
+table 50101 Other { fields { field(1; Id; Integer) {} } }
+codeunit 50102 Twin
+{
+    procedure Extra() begin end;
+    [Obsolete('Codeunit only', '25.0')]
+    procedure Reset() begin end;
+    procedure CheckRecord(Item: Record Twin)
+    begin
+        Item /* a */ . /* b */ Extra();
+        Item.Reset();
+        // Item.Extra();
+        Message('Item.Extra()');
+    end;
+    procedure CheckObject(Item: Codeunit Twin)
+    begin
+        Item.Extra();
+        Item.Reset();
+    end;
+}"#
+            .into(),
+        );
+        let retarget = |target: &str| {
+            workspace.file_index.add_file(PathBuf::from("/proj/More.al"), format!(
+                "tableextension 50103 More extends {target} {{ [Obsolete('Extension', '26.0')] procedure Extra() begin end; }}"
+            ));
+            let findings = obsolete_usages(&workspace).unwrap();
+            findings
+                .into_iter()
+                .map(|finding| {
+                    assert_eq!(finding.file, caller);
+                    let range = finding.range;
+                    assert_eq!(range.start.line, range.end.line);
+                    assert_eq!(range.end.character, range.start.character + 5);
+                    (range.start.line, range.start.character, finding.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let extra = "Call to obsolete procedure `Extra`. Reason: Extension. Obsolete tag: 26.0.";
+        let reset =
+            "Call to obsolete procedure `Reset`. Reason: Codeunit only. Obsolete tag: 25.0.";
+        assert_eq!(
+            retarget("Twin"),
+            vec![
+                (6, 12, extra.to_owned()),
+                (17, 31, extra.to_owned()),
+                (25, 13, reset.to_owned())
+            ]
+        );
+        assert_eq!(retarget("Other"), vec![(25, 13, reset.to_owned())]);
+    }
+
+    #[test]
+    fn qualified_receivers_follow_namespace_only_edits_to_bases_and_extensions() {
+        let ws = Workspace::new();
+        ws.file_index.add_file(
+            PathBuf::from("/proj/Use.al"),
+            r#"codeunit 50100 Caller {
+    procedure Test(T: Record A.Twin; U: Record B.Twin)
+    begin
+        T.Extra();
+        U.Extra();
+        T.Previous();
+        U.Previous();
+    end;
+}"#
+            .into(),
+        );
+        let set_owners = |old: &str, active: &str, old_target: &str, active_target: &str| {
+            for (id, ns, target, attribute) in [
+                (50101, old, old_target, "[Obsolete('Old', '26.0')]"),
+                (50102, active, active_target, ""),
+            ] {
+                ws.file_index.add_file(PathBuf::from(format!("/proj/Base{id}.al")), format!(
+                    "namespace {ns}; table {id} Twin {{ fields {{ field(1; Id; Integer) {{}} }} {attribute} procedure Extra() begin end; }}"
+                ));
+                ws.file_index.add_file(PathBuf::from(format!("/proj/Ext{id}.al")), format!(
+                    "tableextension {id} More{id} extends {target}.Twin {{ {attribute} procedure Previous() begin end; }}"
+                ));
+            }
+            obsolete_usages(&ws)
+                .unwrap()
+                .into_iter()
+                .map(|finding| {
+                    assert!(finding.file.ends_with("Use.al"));
+                    let range = finding.range;
+                    assert_eq!(range.start.character, 10);
+                    assert_eq!(range.start.line, range.end.line);
+                    (range.start.line, range.end.character)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(set_owners("A", "B", "A", "B"), [(3, 15), (5, 18)]);
+        assert_eq!(set_owners("A", "B", "B", "A"), [(3, 15), (6, 18)]);
+        assert_eq!(set_owners("B", "A", "B", "A"), [(4, 15), (6, 18)]);
+    }
+
+    #[test]
+    fn flat_page_source_calls_bind_to_the_page_record() {
+        let ws = Workspace::new();
+        ws.file_index.add_file(
+            PathBuf::from("/proj/Page.al"),
+            r#"table 50100 Example { fields { field(1; Id; Integer) {} } }
+tableextension 50101 More extends Example {
+    [Obsolete('Page source', '28.0')]
+    procedure Legacy(): Integer begin exit(1); end;
+}
+codeunit 50102 Example { procedure Legacy(): Integer begin exit(2); end; }
+page 50103 CardExample {
+    SourceTable = Example;
+    layout { area(Content) {
+        field(Result; Rec.Legacy()) { }
+        field(Other; Api.Legacy()) { }
+    } }
+    var Api: Codeunit Example;
+}"#
+            .into(),
+        );
+        let findings = obsolete_usages(&ws).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let range = &findings[0].range;
+        assert_eq!((range.start.line, range.start.character), (9, 26));
+        assert_eq!((range.end.line, range.end.character), (9, 32));
+        assert_eq!(
+            findings[0].message,
+            "Call to obsolete procedure `Legacy`. Reason: Page source. Obsolete tag: 28.0."
+        );
+    }
+
+    #[test]
+    fn package_extensions_only_contribute_to_their_own_base_kind() {
+        let workspace = Workspace::new();
+        let extension = |kind, id, obsolete| SymbolEntry {
+            kind,
+            id,
+            name: format!("More{id}"),
+            package: "Demo".into(),
+            extends: Some("Twin".into()),
+            methods: vec![method("Extra", &[], obsolete)],
+            ..SymbolEntry::default()
+        };
+        workspace.symbols.add_entries_owned(vec![
+            extension(ObjectKind::TableExtension, 1, true),
+            extension(ObjectKind::PageExtension, 2, false),
+        ]);
+        let source = "codeunit 50100 Caller { procedure Test(T: Record Twin; P: Page Twin) begin T.Extra(); P.Extra(); end; }";
+        workspace
+            .file_index
+            .add_file(PathBuf::from("/proj/Caller.al"), source.into());
+        let findings = obsolete_usages(&workspace).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(
+            findings[0].range.start.character as usize,
+            source.find("Extra").unwrap()
+        );
+        assert!(findings[0].message.contains("Use SecretText"));
+    }
+
+    #[test]
+    fn short_package_target_uses_the_base_namespace_not_the_extension_namespace() {
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            PathBuf::from("/proj/A.al"),
+            r#"namespace A;
+table 50110 Twin {
+    fields { field(1; Id; Integer) {} }
+    [Obsolete('Workspace', '26.0')]
+    procedure Extra() begin end;
+    procedure Previous() begin end;
+}"#
+            .into(),
+        );
+        workspace.file_index.add_file(
+            PathBuf::from("/proj/Use.al"),
+            r#"codeunit 50111 Caller {
+    procedure Test(T: Record A.Twin; U: Record B.Twin)
+    begin
+        T.Extra();
+        U.Extra();
+        T.Previous();
+        U.Previous();
+    end;
+}"#
+            .into(),
+        );
+        workspace.symbols.add_entries_owned(vec![SymbolEntry {
+            kind: ObjectKind::TableExtension,
+            id: 50201,
+            name: "More".into(),
+            namespace: "Tools".into(),
+            package: "Library".into(),
+            extends: Some("Twin".into()),
+            methods: vec![method("Extra", &[], false), method("Previous", &[], true)],
+            ..SymbolEntry::default()
+        }]);
+        let calls = || {
+            obsolete_usages(&workspace)
+                .unwrap()
+                .into_iter()
+                .map(|finding| {
+                    assert!(finding.file.ends_with("Use.al"));
+                    let range = finding.range;
+                    assert_eq!(range.start.character, 10);
+                    assert_eq!(range.end.line, range.start.line);
+                    (range.start.line, range.end.character, finding.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let old = (
+            3,
+            15,
+            "Call to obsolete procedure `Extra`. Reason: Workspace. Obsolete tag: 26.0.".to_owned(),
+        );
+        // No base yet: the short target proves neither A nor B.
+        assert_eq!(calls().as_slice(), std::slice::from_ref(&old));
+        let base = |id, ns: &str| SymbolEntry {
+            kind: ObjectKind::Table,
+            id,
+            name: "Twin".into(),
+            namespace: ns.into(),
+            package: "Library".into(),
+            ..SymbolEntry::default()
+        };
+        workspace.symbols.add_entries_owned(vec![base(50200, "B")]);
+        let previous =
+            "Call to obsolete procedure `Previous`. Reason: Use SecretText. Obsolete tag: 24.0.";
+        assert_eq!(calls(), [old.clone(), (6, 18, previous.to_owned())]);
+        // Two possible dependency namespaces: do not guess a target.
+        workspace.symbols.add_entries_owned(vec![base(50202, "C")]);
+        assert_eq!(calls(), [old]);
+    }
+
+    #[test]
     fn flags_unambiguous_obsolete_package_method() {
         let workspace = Workspace::new();
         workspace.symbols.add_entries_owned(vec![SymbolEntry {
@@ -779,6 +1244,7 @@ mod tests {
                     arguments: vec!["'Use NewApi'".to_string(), "'26.0'".to_string()],
                 }],
                 is_local: false,
+                is_internal: false,
             }],
             ..SymbolEntry::default()
         }]);

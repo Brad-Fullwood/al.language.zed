@@ -249,6 +249,32 @@ fn invalid_code_is_reported_only_in_the_active_branch() {
         .any(|d| d.file == "src/B.al" && d.line == 4));
 }
 
+#[test]
+fn source_methods_keep_visibility_before_emission() {
+    let source =
+        include_str!("fixtures/package/project/src/For Review/Probe #1 (100%).Codeunit.al");
+    let objects = al_emit::extract_objects(source, "Probe.al");
+    let methods = &objects[0].entry.methods;
+    let method = |name: &str| methods.iter().find(|m| m.name == name).unwrap();
+    assert!(method("Hidden").is_internal && !method("Hidden").is_local);
+    assert!(method("Mine").is_local && !method("Mine").is_internal);
+    assert!(!method("GetLabel").is_internal);
+}
+
+#[test]
+fn compiler_package_preserves_internal_methods() {
+    let package = al_symbols::read_app_bytes(include_bytes!("fixtures/package/alc.app")).unwrap();
+    let mut internal: Vec<_> = package
+        .objects
+        .iter()
+        .flat_map(|object| &object.methods)
+        .filter(|method| method.is_internal && !method.is_local)
+        .map(|method| method.name.as_str())
+        .collect();
+    internal.sort_unstable();
+    assert_eq!(internal, ["Hidden", "P3"]);
+}
+
 /// `fixtures/package/project` covers documentation comments, translations,
 /// temporary records, profiles, request pages and entry names that need
 /// encoding. `fixtures/package/alc.app` is what alc 18.0.43.1464 writes for it.

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use super::{AlSymbolKind, Range};
 use al_source::file_index::CachedObjectInfo;
+use al_syntax::identifier_key;
 use al_workspace::Workspace;
 
 /// A single workspace-file search result.
@@ -35,21 +36,19 @@ enum MatchRank {
 ///
 /// An empty query matches everything at [`MatchRank::Substring`].
 ///
-/// Both sides are folded with `str::to_lowercase`. A per-byte ASCII fold left
-/// `Ü` (`0xC3 0x9C`) alone while lowercasing the query to `ü` (`0xC3 0xBC`), so
-/// searching `MÜNCHEN` found nothing in Nordic and German projects while
-/// `München` did.
-fn ranked_name(name: &str, query_lower: &str) -> Option<(MatchRank, String)> {
+/// Use AL's character-wise key on both sides. `str::to_lowercase` turns the
+/// last Σ in ΔΟΣ into ς but the same letter in ΔΟΣΗ into σ, losing the prefix.
+fn ranked_name(name: &str, query_key: &str) -> Option<(MatchRank, String)> {
     // Keep the folded spelling for sorting. Computing it in the comparator
     // allocated two new strings per comparison for a broad symbol query.
-    let folded = name.to_lowercase();
-    let rank = if query_lower.is_empty() {
+    let folded = identifier_key(name);
+    let rank = if query_key.is_empty() {
         MatchRank::Substring
-    } else if folded == query_lower {
+    } else if folded == query_key {
         MatchRank::Exact
-    } else if folded.starts_with(query_lower) {
+    } else if folded.starts_with(query_key) {
         MatchRank::Prefix
-    } else if folded.contains(query_lower) {
+    } else if folded.contains(query_key) {
         MatchRank::Substring
     } else {
         return None;
@@ -74,7 +73,7 @@ pub fn workspace_search(
     if limit == 0 {
         return Vec::new();
     }
-    let query_lower = query.to_lowercase();
+    let query_key = identifier_key(query);
     let mut ranked = Vec::new();
 
     // Match every object in multi-object files. While a shard is borrowed,
@@ -84,7 +83,7 @@ pub fn workspace_search(
             return Vec::new();
         }
         for info in entry.value() {
-            let Some(rank) = ranked_name(&info.name, &query_lower) else {
+            let Some(rank) = ranked_name(&info.name, &query_key) else {
                 continue;
             };
             ranked.push((
@@ -145,7 +144,7 @@ pub fn workspace_search_children(
     if limit == 0 {
         return Vec::new();
     }
-    let query_lower = query.to_lowercase();
+    let query_key = identifier_key(query);
     let mut ranked = Vec::new();
 
     let paths: Vec<PathBuf> = workspace
@@ -163,7 +162,7 @@ pub fn workspace_search_children(
         };
         for sym in symbols.iter() {
             for child in sym.children.iter().flatten() {
-                let Some(rank) = ranked_name(&child.name, &query_lower) else {
+                let Some(rank) = ranked_name(&child.name, &query_key) else {
                     continue;
                 };
                 ranked.push((
@@ -207,7 +206,34 @@ mod tests {
     use std::path::PathBuf;
 
     fn match_rank(name: &str, query: &str) -> Option<MatchRank> {
-        ranked_name(name, query).map(|(rank, _)| rank)
+        ranked_name(name, &identifier_key(query)).map(|(rank, _)| rank)
+    }
+
+    #[test]
+    fn sigma_at_query_boundary_matches_objects_and_members_in_both_apps() {
+        let ws = Workspace::new();
+        let paths = [PathBuf::from("/B/Test.al"), PathBuf::from("/A/Test.al")];
+        for (id, path) in [50101, 50100].into_iter().zip(&paths) {
+            ws.file_index.add_file(
+                path.clone(),
+                format!(
+                    r#"codeunit {id} "ΔΟΣΗ München" {{ procedure "ΕΣΟΔΑ Entry"() begin end; }}"#
+                ),
+            );
+        }
+
+        let objects = workspace_search(&ws, "ΔΟΣ", 2);
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0].file_path, paths[1]);
+        assert_eq!(objects[1].file_path, paths[0]);
+        assert_eq!(workspace_search(&ws, "ΟΣ", 1).len(), 1);
+
+        let members = workspace_search_children(&ws, "ΕΣ", 2);
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].file_path, paths[1]);
+        assert_eq!(members[1].file_path, paths[0]);
+        assert_eq!(members[0].name, "ΕΣΟΔΑ Entry");
+        assert_eq!(members[0].container_name, "ΔΟΣΗ München");
     }
 
     #[test]
@@ -256,17 +282,14 @@ mod tests {
     #[test]
     fn match_rank_folds_non_ascii_names() {
         assert_eq!(
-            match_rank("München Setup", &"MÜNCHEN".to_lowercase()),
+            match_rank("München Setup", "MÜNCHEN"),
             Some(MatchRank::Prefix)
         );
         assert_eq!(
-            match_rank("Ørnamental Entry", &"ØRNAMENTAL".to_lowercase()),
+            match_rank("Ørnamental Entry", "ØRNAMENTAL"),
             Some(MatchRank::Prefix)
         );
-        assert_eq!(
-            match_rank("Æble Setup", &"ÆBLE".to_lowercase()),
-            Some(MatchRank::Prefix)
-        );
+        assert_eq!(match_rank("Æble Setup", "ÆBLE"), Some(MatchRank::Prefix));
     }
 
     fn ws_with_objects() -> Workspace {

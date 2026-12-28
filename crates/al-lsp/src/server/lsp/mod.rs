@@ -343,6 +343,15 @@ impl AlLsp {
 }
 
 impl AlServer {
+    /// Use the same saved-buffer queue and native fallback as a disk change.
+    /// A concurrent save keeps its pending files and a running pass can finish.
+    pub(super) async fn recheck_after_reindex(self: Arc<Self>) {
+        self.cancel_workspace_diagnostics().await;
+        AlLsp(self)
+            .queue_project_check(std::time::Duration::ZERO, ProjectChange::Disk)
+            .await;
+    }
+
     /// True if no native fallback is needed. One compiler call can run
     /// while the next burst accumulates behind its permit.
     async fn run_queued_project_check(&self) -> bool {
@@ -650,6 +659,7 @@ impl AlServer {
             session: self.session.clone(),
             initial_pass: self.initial_pass.get().cloned().unwrap_or_default(),
             startup: None,
+            reindex: std::sync::Weak::new(),
         }
     }
 
@@ -1752,7 +1762,7 @@ impl LanguageServer for AlLsp {
                     WorkspaceInitState::Failed(_)
                 );
                 if failed {
-                    commands::reindex(self).await;
+                    commands::reindex(&self.0).await;
                 }
                 return;
             }
@@ -3401,7 +3411,7 @@ impl LanguageServer for AlLsp {
                 commands::get_status(self).await.map_err(internal_error)?,
             )),
             "al.reindex" => {
-                commands::reindex(self).await;
+                commands::reindex(&self.0).await;
                 Ok(None)
             }
             "al.compile" => {
