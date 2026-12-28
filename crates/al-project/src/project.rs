@@ -903,6 +903,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn find_project_reports_dangling_root_manifest_before_valid_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("app.json");
+        std::os::unix::fs::symlink("missing.json", &manifest).unwrap();
+        write_valid_manifest(&tmp.path().join("child"), "Child");
+
+        assert!(matches!(
+            find_project(tmp.path()),
+            Err(DiscoveryError::InvalidAppJson { path, .. }) if path == manifest
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn find_project_reports_a_stale_manifest_link_unless_a_valid_sibling_exists() {
         let tmp = tempfile::tempdir().unwrap();
         let start = tmp.path();
