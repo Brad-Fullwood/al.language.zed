@@ -159,6 +159,8 @@ dependencies = [
  "al-emit",
  "al-project",
  "al-protocol",
+ "al-runtime",
+ "al-source",
  "al-symbols",
  "al-syntax",
  "al-types",
