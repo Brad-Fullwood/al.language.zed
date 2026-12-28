@@ -8,7 +8,9 @@
 //! declaration-name cursor as its own canonical site and only deferring to
 //! go-to-definition for genuine usages.
 
+use crate::resolution::calls::CallSyntax;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 use al_syntax::IdentifierText;
 use url::Url;
@@ -20,6 +22,82 @@ use al_workspace::{Workspace, WorkspaceStateError};
 /// A location identity: `(uri_string, line, character)`. Two positions bind to
 /// the same symbol iff their [`decl_loc`] values are equal.
 pub(crate) type BindKey = (String, u32, u32);
+
+/// Use the same symbol source as the original parse. Closed indexed files
+/// may have app symbols even when the document store has none for this URI.
+pub(super) fn binding_source(
+    workspace: &Workspace,
+    uri: &Url,
+) -> Option<(Arc<String>, tree_sitter::Tree)> {
+    if let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) {
+        let tree = recover_scopes(workspace, uri, &text, tree);
+        return Some((text, tree));
+    }
+    let path = uri.to_file_path().ok()?;
+    let (text, tree) = workspace.file_index.get_cached_parse(&path)?;
+    let tree = recover_with_symbols(&text, tree, || {
+        workspace.file_index.preprocessor_symbols_for(&path)
+    });
+    Some((text.into(), tree))
+}
+
+pub(super) fn recover_scopes(
+    workspace: &Workspace,
+    uri: &Url,
+    text: &str,
+    tree: tree_sitter::Tree,
+) -> tree_sitter::Tree {
+    recover_with_symbols(text, tree, || workspace.documents.preprocessor_symbols(uri))
+}
+
+/// Tree-sitter can read the block terminator after a dangling dot as the
+/// member `end`, folding the next procedure into the current local scope.
+/// Terminate the receiver in a private parse only. The equal-width edit
+/// preserves every original range and leaves diagnostics on the cached tree.
+fn recover_with_symbols(
+    text: &str,
+    tree: tree_sitter::Tree,
+    symbols: impl FnOnce() -> Arc<[String]>,
+) -> tree_sitter::Tree {
+    if !tree.root_node().has_error() {
+        return tree;
+    }
+    let mut repaired = None;
+    // Skip intact procedures and batch all repairs into one incremental parse.
+    al_syntax::traversal::walk_with_ancestors(tree.root_node(), |node, _| {
+        match node.kind() {
+            "procedure_declaration"
+            | "trigger_declaration"
+            | "event_procedure_declaration"
+            | "object_declaration" => return node.has_error(),
+            "member_suffix" => {}
+            _ => return true,
+        }
+        let Some(member) = node.child_by_field_name("member") else {
+            return false;
+        };
+        if member.start_position().row > node.start_position().row
+            && member
+                .utf8_text(text.as_bytes())
+                .is_ok_and(|name| name.eq_ignore_ascii_case("end"))
+            && text.as_bytes().get(node.start_byte()) == Some(&b'.')
+        {
+            let source = repaired.get_or_insert_with(|| text.to_owned());
+            source.replace_range(node.start_byte()..node.start_byte() + 1, ";");
+        }
+        false
+    });
+    let Some(repaired) = repaired else {
+        return tree;
+    };
+    let recovered =
+        al_syntax::AlParser::parse_editor_tree(&repaired, &symbols(), Some((text, tree.clone())));
+    if recovered.root_node().has_error() {
+        tree
+    } else {
+        recovered
+    }
+}
 
 /// The canonical declaration a position binds to.
 ///
@@ -39,7 +117,8 @@ pub(crate) fn decl_loc(
         .unwrap_or_else(|| (uri.to_string(), pos.line, pos.character)))
 }
 
-/// A call with no unique overload cannot start a rename or reference search.
+/// An ambiguous call or unresolved type cannot start a rename or reference
+/// search. A type is never a declaration of its same-named parameter.
 /// Retain the isolated location for other names (e.g. an unused enum value)
 /// and for subscriber strings that the caller binds to their publisher.
 pub(super) fn cursor_decl_loc(
@@ -54,9 +133,15 @@ pub(super) fn cursor_decl_loc(
         && (is_member_access(name)
             || is_call(name)
             || crate::resolution::calls::is_recovered_call(name)
-            || name
-                .parent()
-                .is_some_and(|parent| parent.kind() == "primary_expression"))
+            || name.parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    "primary_expression"
+                        | "type_reference"
+                        | "qualified_name"
+                        | "namespace_or_using_declaration"
+                )
+            }))
     {
         resolved_decl_loc(workspace, uri, pos)
     } else {
@@ -72,7 +157,7 @@ fn resolved_decl_loc(
     if let Some(key) = enclosing_declaration_name(workspace, uri, pos) {
         return Ok(Some(key));
     }
-    Ok(super::definition::definition(workspace, uri, pos)?.and_then(first_location))
+    Ok(super::definition::binding_definition(workspace, uri, pos)?.and_then(first_location))
 }
 
 fn first_location(locations: Vec<crate::queries::Location>) -> Option<BindKey> {
@@ -87,10 +172,10 @@ fn first_location(locations: Vec<crate::queries::Location>) -> Option<BindKey> {
 /// candidate occurrence in every workspace file, which makes them
 /// O(occurrences × definition-query) on a common identifier. Within one file,
 /// two occurrences that share (enclosing declaration, syntactic role,
-/// qualifier or type keyword, spelling, argument count) bind to the same
+/// qualifier or type keyword, spelling, call syntax and arity) bind to the same
 /// declaration when the overload is unambiguous. AL has no
-/// shadowing inside a procedure body — so the binder only has to run once per
-/// distinct group.
+/// new variable declarations within a procedure body, but a with block
+/// changes which record fields have priority over them.
 ///
 /// The *role* component (parent node kind + field name) keeps a declaration's
 /// own name distinct from a usage that happens to be spelled the same, e.g.
@@ -101,8 +186,8 @@ pub(crate) struct DeclLocCache {
     entries: std::collections::HashMap<CacheKey, Option<BindKey>>,
 }
 
-/// URI, enclosing declaration, syntactic role, qualifier, name and call arity.
-type CacheKey = (String, usize, String, String, String, Option<usize>);
+/// URI, enclosing declaration, syntactic role, qualifier, name and call syntax.
+type CacheKey = (String, usize, String, String, String, CallSyntax);
 
 impl DeclLocCache {
     pub(crate) fn new() -> Self {
@@ -133,14 +218,22 @@ impl DeclLocCache {
             name.and_then(|name| crate::resolution::access_path::member_receiver(name, text))
                 .map(IdentifierText::identifier_key)
                 .or_else(|| {
-                    super::definition::type_reference_subtype_keyword(node?, text.as_bytes())
-                        .map(|keyword| keyword.to_ascii_lowercase())
+                    // A field argument is a bare name in the syntax tree.
+                    // Separate it from value arguments and from the same
+                    // spelling on another record in this procedure.
+                    let field = al_syntax::binding::field_argument(name?, text.as_bytes())?;
+                    let receiver = field.receiver_text(text.as_bytes()).unwrap_or_default();
+                    Some(format!("field:{}", receiver.identifier_key()))
+                })
+                .or_else(|| {
+                    super::definition::type_reference_at(node?, text.as_bytes())
+                        .map(|reference| reference.binding_qualifier())
                 })
                 .unwrap_or_else(|| qualifier_before(text, reference.start_byte)),
             text.get(reference.start_byte..reference.end_byte)
                 .unwrap_or_default()
                 .identifier_key(),
-            name.and_then(crate::resolution::calls::argument_count),
+            name.map_or(CallSyntax::Other, CallSyntax::at),
         );
         let binding = match self.entries.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -169,7 +262,26 @@ impl DeclLocCache {
 /// Start byte of the procedure/trigger that contains `node`, or of the object
 /// for object-level positions.
 fn enclosing_declaration_start(mut node: Option<tree_sitter::Node>) -> usize {
+    let occurrence = node.map_or(usize::MAX, |n| n.start_byte());
     while let Some(current) = node {
+        // Flat section heads have no grammar fields to distinguish the
+        // declaration from its source, e.g. column(Amount; Amount).
+        if current.kind() == "parenthesized_block"
+            && current
+                .parent()
+                .is_some_and(|p| p.kind() == "object_section")
+        {
+            return occurrence;
+        }
+        // Only the body is in the new record scope. The expression in
+        // "with Entry do" is still evaluated against the outer bindings.
+        if current.kind() == "with_statement"
+            && current
+                .child_by_field_name("value")
+                .is_some_and(|value| value.end_byte() <= occurrence)
+        {
+            return current.start_byte();
+        }
         if matches!(
             current.kind(),
             "procedure_declaration"
@@ -350,7 +462,10 @@ fn section_header_name(section: tree_sitter::Node<'_>) -> Option<tree_sitter::No
         .find(|n| n.kind() == "parenthesized_block")?;
     let mut header_cursor = header.walk();
     let mut seen_id = false;
-    for child in header.named_children(&mut header_cursor) {
+    for child in header
+        .named_children(&mut header_cursor)
+        .filter(|n| !n.is_extra())
+    {
         match child.kind() {
             "integer" if !seen_id => seen_id = true,
             "semicolon" | "comma" if seen_id => {}
@@ -373,13 +488,7 @@ pub(crate) fn enclosing_declaration_name(
     uri: &Url,
     pos: Position,
 ) -> Option<BindKey> {
-    let (text, tree) =
-        al_source::parsing::get_or_parse(&workspace.documents, uri).or_else(|| {
-            uri.to_file_path()
-                .ok()
-                .and_then(|path| workspace.file_index.get_cached_parse(&path))
-                .map(|(text, tree)| (text.into(), tree))
-        })?;
+    let (text, tree) = binding_source(workspace, uri)?;
     let node = al_syntax::find_node_at_position(&tree, &text, pos.into())?;
     declaration_name_at(uri, &text, node)
 }
@@ -484,6 +593,134 @@ mod tests {
     }
 
     #[test]
+    fn dangling_member_uses_the_symbols_of_the_parsed_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("app.json"),
+            r#"{"id":"00000000-0000-0000-0000-000000000012","name":"Test","publisher":"Test","version":"1.0.0.0","preprocessorSymbols":["FEATURE"]}"#,
+        )
+        .unwrap();
+        let path = directory.path().join("Caller.al");
+        let uri = Url::from_file_path(&path).unwrap();
+        // Both dots change, forcing the incremental parse across the directive.
+        let source = r#"codeunit 50103 Caller
+{
+    procedure First()
+    begin
+        S.
+    end;
+    procedure Other()
+    var
+#if FEATURE
+        Selected: Integer;
+#else
+        Selected: Text;
+#endif
+    begin
+        Selected := 1;
+        S.
+    end;
+    procedure Last() begin end;
+}"#;
+        let workspace = Workspace::new();
+        workspace
+            .file_index
+            .add_file(path.clone(), source.to_owned());
+        assert_eq!(
+            &*workspace.file_index.preprocessor_symbols_for(&path),
+            ["FEATURE"]
+        );
+        assert!(workspace.documents.preprocessor_symbols(&uri).is_empty());
+        let check = |line| {
+            let usage = Position {
+                line: 14,
+                character: 10,
+            };
+            let decl = Position { line, character: 8 };
+            let locations = crate::queries::definition::definition(&workspace, &uri, usage)
+                .unwrap()
+                .unwrap();
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].range.start, decl);
+            assert_eq!(
+                enclosing_declaration_name(&workspace, &uri, decl),
+                Some((uri.to_string(), line, 8))
+            );
+        };
+        check(9);
+        // An open buffer with an empty symbol set overrides the indexed app.
+        workspace
+            .documents
+            .open(uri.clone(), source.to_owned())
+            .unwrap();
+        check(11);
+    }
+
+    #[test]
+    fn dangling_member_keeps_adjacent_locals_separate() {
+        use crate::queries::{definition::definition, references::references, rename::rename};
+
+        let uri = Url::parse("file:///test/adjacent.al").unwrap();
+        let source = r#"codeunit 50103 Caller
+{
+    procedure Test()
+    var
+        S: Record Data;
+        "Old Value": Integer;
+    begin
+        "Old Value" := 1;
+        S."Old Value" := 2;
+        S.
+    end;
+    procedure Other()
+    var
+        "Old Value": Integer;
+        TakenHere: Integer;
+    begin
+        /*😀*/ "Old Value" := 5;
+    end;
+}"#;
+        let workspace = Workspace::new();
+        let range = |line, character| Range {
+            start: Position { line, character },
+            end: Position {
+                line,
+                character: character + 11,
+            },
+        };
+        for text in [source.to_owned(), source.replace("S.\n", "S.Init();\n")] {
+            workspace.documents.open(uri.clone(), text).unwrap();
+            for [decl, usage] in [[range(5, 8), range(7, 8)], [range(13, 8), range(16, 15)]] {
+                let locations = definition(&workspace, &uri, usage.start).unwrap().unwrap();
+                assert_eq!(locations.len(), 1);
+                assert_eq!(locations[0].range, decl);
+                for cursor in [decl.start, usage.start] {
+                    let refs = references(&workspace, &uri, cursor, true).unwrap();
+                    assert_eq!(
+                        refs.iter().map(|r| r.range).collect::<Vec<_>>(),
+                        [decl, usage]
+                    );
+                    let change = rename(&workspace, &uri, cursor, "Fresh").unwrap().unwrap();
+                    assert_eq!(change.changes.len(), 1);
+                    let (file, edits) = &change.changes[0];
+                    assert_eq!(file, &uri);
+                    assert_eq!(
+                        edits.iter().map(|e| e.range).collect::<Vec<_>>(),
+                        [decl, usage]
+                    );
+                }
+            }
+            assert!(rename(&workspace, &uri, range(7, 8).start, "TakenHere")
+                .unwrap()
+                .is_some());
+            assert!(matches!(
+                rename(&workspace, &uri, range(16, 15).start, "TakenHere"),
+                Err(crate::queries::rename::RenameError::Collision { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn var_parameter_and_receiver_uses_share_one_binding() {
         let uri = Url::parse("file:///test/parameter_binding.al").unwrap();
         let source = r#"codeunit 50100 "Refs"
@@ -531,6 +768,116 @@ mod tests {
     /// The memo must not merge two occurrences that only *look* alike: a
     /// parameter named after its own type binds to the parameter, the type
     /// reference binds to the table.
+    // The Microsoft compiler accepts a value and a method sharing a name.
+    // In particular, the bare read and the explicit zero-argument call have
+    // the same arity and scope but must never share a cached declaration.
+    fn check_call_binding(header: &str, local: &str, args: &str, parameters: &str) {
+        use crate::queries::{code_lens, definition, hover, references, rename};
+        let src = format!(
+            r#"codeunit 50100 CheckOrder
+{{
+    procedure Check{header}
+    {local}
+    begin
+        if Allowed then
+            if Allowed /* 📦 */ ({args}) = 10 then
+                Message('Yes');
+    end;
+    local procedure Allowed({parameters}): Integer begin exit(10); end;
+    procedure ReadAmount(): Integer begin exit(Allowed({args})); end;
+}}"#
+        );
+        let uri = Url::parse("file:///test/CheckOrder.al").unwrap();
+        let ws = Workspace::new();
+        crate::queries::transaction_lint::tests::open_and_index(&ws, &uri, &src);
+        let at = |line: u32| Position {
+            line,
+            character: src
+                .lines()
+                .nth(line as usize)
+                .unwrap()
+                .find("Allowed")
+                .unwrap() as u32
+                + 1,
+        };
+        for (use_at, decl, expected) in [
+            (5, if local.is_empty() { 2 } else { 3 }, "Allowed: Boolean"),
+            (6, 9, "procedure Allowed("),
+        ] {
+            let pos = at(use_at);
+            let locations = definition::definition(&ws, &uri, pos).unwrap().unwrap();
+            assert_eq!(locations[0].range.start.line, decl, "{src}");
+            let details = hover::hover_native(&ws, &uri, pos).unwrap().unwrap();
+            assert!(details.contents.contains(expected), "{}", details.contents);
+            let mut hits: Vec<_> = references::references(&ws, &uri, pos, true)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.range.start.line)
+                .collect();
+            hits.sort_unstable();
+            let want = if use_at == 5 {
+                vec![decl, 5]
+            } else {
+                vec![6, 9, 10]
+            };
+            assert_eq!(hits, want, "{src}");
+            for start in [pos, at(decl)] {
+                let edit = rename::rename(&ws, &uri, start, "CanPost")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(edit.changes.len(), 1);
+                let mut lines: Vec<_> = edit.changes[0]
+                    .1
+                    .iter()
+                    .map(|e| e.range.start.line)
+                    .collect();
+                lines.sort_unstable();
+                assert_eq!(lines, want, "{src}");
+            }
+        }
+        let lenses = code_lens::code_lens(&ws, &uri).unwrap();
+        assert!(lenses
+            .iter()
+            .any(|lens| lens.range.start.line == 9
+                && lens.kind == code_lens::CodeLensKind::Reference(2)));
+    }
+
+    #[test]
+    fn local_and_explicit_zero_argument_call_have_distinct_bindings() {
+        check_call_binding("()", "var Allowed: Boolean;", "", "");
+    }
+
+    #[test]
+    fn parameter_and_explicit_call_have_distinct_bindings() {
+        check_call_binding("(Allowed: Boolean)", "", "10", "Amount: Integer");
+    }
+
+    #[test]
+    fn named_return_and_explicit_call_have_distinct_bindings() {
+        check_call_binding("() Allowed: Boolean;", "", "10", "Amount: Integer");
+    }
+
+    #[test]
+    fn implicit_and_explicit_table_calls_bind_to_the_method_before_its_namesake_field() {
+        let src = r#"table 50101 Example {
+    fields { field(1; Ready; Boolean) {} }
+    procedure Check()
+    begin
+        if Ready = 10 then
+            if Ready() = 10 then
+                Message('Yes');
+    end;
+    procedure Ready(): Integer begin exit(10); end;
+}"#;
+        let uri = Url::parse("file:///test/Example.al").unwrap();
+        let ws = Workspace::new();
+        crate::queries::transaction_lint::tests::open_and_index(&ws, &uri, src);
+        let key = |line, character| decl_loc(&ws, &uri, Position { line, character });
+        assert_eq!(key(4, 12), key(8, 15));
+        assert_eq!(key(5, 16), key(8, 15));
+        assert_ne!(key(1, 23), key(8, 15));
+    }
+
     #[test]
     fn decl_loc_cache_keeps_same_spelled_declaration_and_type_apart() {
         let uri = Url::parse("file:///test/binder_cache.al").unwrap();
@@ -626,6 +973,69 @@ codeunit 50101 Second
                 );
             }
         }
+    }
+
+    #[test]
+    fn nested_columns_keep_their_names_distinct_from_each_source_table() {
+        let workspace = Workspace::new();
+        let report = Url::parse("file:///test/report.al").unwrap();
+        let first = Url::parse("file:///test/header.al").unwrap();
+        let second = Url::parse("file:///test/line.al").unwrap();
+        use crate::queries::transaction_lint::tests::open_and_index;
+        open_and_index(
+            &workspace,
+            &first,
+            r#"namespace Demo;
+table 50100 Header { fields { field(1; Amount; Decimal) {} } }"#,
+        );
+        open_and_index(
+            &workspace,
+            &second,
+            r#"namespace Demo;
+table 50101 Line { fields { field(1; Amount; Integer) {} } }"#,
+        );
+        let source = r#"report 50102 Breakdown
+{
+    dataset
+    {
+        dataitem(H; Demo.Header)
+        {
+            column(Amount; Amount) { }
+            dataitem(L; Demo.Line)
+            {
+                column(LineAmount; /* source */ Amount) { }
+            }
+            column(HeaderAmount; Amount) { }
+        }
+    }
+}"#;
+        open_and_index(&workspace, &report, source);
+        let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, &report).unwrap();
+        let mut file = crate::queries::definition::DefinitionSource::batch(&tree, &text);
+        let mut cache = super::DeclLocCache::new();
+        let mut targets = Vec::new();
+        for span in al_syntax::find_variable_references(&tree, &text, "Amount") {
+            let range: crate::queries::Range =
+                al_syntax::ts_range_to_syntax(&span, text.as_bytes()).into();
+            let key = cache
+                .bind_in(&workspace, &report, &mut file, &span)
+                .unwrap();
+            assert_eq!(key, decl_loc(&workspace, &report, range.start), "{span:?}");
+            targets.push((span.start_byte, key.0));
+        }
+        targets.sort();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|(_, url)| url.as_str())
+                .collect::<Vec<_>>(),
+            [
+                report.as_str(),
+                first.as_str(),
+                second.as_str(),
+                first.as_str()
+            ]
+        );
     }
 
     #[test]

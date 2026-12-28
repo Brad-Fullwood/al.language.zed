@@ -3,12 +3,13 @@
 //! In AL, events are declared via method attributes:
 //! - `[IntegrationEvent]` — publisher, can be subscribed to across apps
 //! - `[BusinessEvent]` — publisher, semantically "business logic happened"
+//! - `[InternalEvent]` — publisher restricted to its own app
 //! - `[EventSubscriber]` — subscriber, with arguments specifying the target
 
 use std::sync::Arc;
 
 use super::index::SymbolIndex;
-use super::model::{MethodSymbol, SymbolEntry};
+use super::model::{MethodSymbol, ObjectKind, SymbolEntry};
 
 #[derive(Debug, Clone)]
 pub struct EventPublisher {
@@ -26,18 +27,49 @@ pub struct EventSubscriber {
     pub target_event_name: String,
 }
 
+/// AL attribute identifiers used by the BC event system.
+///
+/// These are runtime-ABI strings emitted into `.app` symbol JSON by
+/// Microsoft's compiler. They are NOT AL language keywords / built-in
+/// functions or object types. They are stable identifiers in the event system that
+/// have not been renamed since BC's introduction. Centralised here so any
+/// future rename happens in one place and a `grep` for usage is easy.
+pub mod attr_names {
+    pub const INTEGRATION_EVENT: &str = "IntegrationEvent";
+    pub const BUSINESS_EVENT: &str = "BusinessEvent";
+    pub const INTERNAL_EVENT: &str = "InternalEvent";
+    pub const EVENT_SUBSCRIBER: &str = "EventSubscriber";
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventType {
     Integration,
     Business,
+    Internal,
+}
+
+impl EventType {
+    /// Source declarations and compiled symbols preserve the spelling used in AL.
+    pub fn from_attribute(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case(attr_names::INTEGRATION_EVENT) {
+            Some(Self::Integration)
+        } else if name.eq_ignore_ascii_case(attr_names::BUSINESS_EVENT) {
+            Some(Self::Business)
+        } else if name.eq_ignore_ascii_case(attr_names::INTERNAL_EVENT) {
+            Some(Self::Internal)
+        } else {
+            None
+        }
+    }
 }
 
 impl std::fmt::Display for EventType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EventType::Integration => write!(f, "IntegrationEvent"),
-            EventType::Business => write!(f, "BusinessEvent"),
-        }
+        f.write_str(match self {
+            Self::Integration => attr_names::INTEGRATION_EVENT,
+            Self::Business => attr_names::BUSINESS_EVENT,
+            Self::Internal => attr_names::INTERNAL_EVENT,
+        })
     }
 }
 
@@ -85,29 +117,35 @@ pub(crate) fn build_event_catalog(index: &SymbolIndex) -> EventCatalog {
     for entry in index.all_entries() {
         for (method_index, method) in entry.methods.iter().enumerate() {
             for attr in &method.attributes {
-                if attr.name.eq_ignore_ascii_case("IntegrationEvent") {
+                if let Some(event_type) = EventType::from_attribute(&attr.name) {
                     catalog.publishers.push(PublisherRef {
                         object: Arc::clone(&entry),
                         method_index,
-                        event_type: EventType::Integration,
+                        event_type,
                     });
-                } else if attr.name.eq_ignore_ascii_case("BusinessEvent") {
-                    catalog.publishers.push(PublisherRef {
-                        object: Arc::clone(&entry),
-                        method_index,
-                        event_type: EventType::Business,
-                    });
-                } else if attr.name.eq_ignore_ascii_case("EventSubscriber") {
-                    let (target_type, target_name, target_event) =
-                        parse_subscriber_args(&attr.arguments);
-                    let target_name = publisher_name_for_id(index, &target_type, &target_name)
-                        .unwrap_or(target_name);
+                } else if attr.name.eq_ignore_ascii_case(attr_names::EVENT_SUBSCRIBER) {
+                    let target = SubscriberTarget::from_arguments(&attr.arguments);
+                    let target_type = attr
+                        .arguments
+                        .first()
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default();
+                    let target_name = target
+                        .kind
+                        .zip(target.id)
+                        .and_then(|(kind, id)| {
+                            index
+                                .get_by_id(kind, id)
+                                .first()
+                                .map(|object| object.name.clone())
+                        })
+                        .unwrap_or(target.object);
                     catalog.subscribers.push(SubscriberRef {
                         object: Arc::clone(&entry),
                         method_index,
                         target_type,
                         target_name,
-                        target_event,
+                        target_event: target.event,
                     });
                 }
             }
@@ -214,63 +252,48 @@ fn matches_subscriber_query(
         || target_event.to_lowercase().contains(query_lower)
 }
 
-/// Parse EventSubscriber attribute arguments.
-///
-/// The attribute format is:
-/// `[EventSubscriber(ObjectType::Codeunit, Codeunit::"My Codeunit", 'OnAfterDoSomething', '', false, false)]`
-///
-/// In SymbolReference.json the arguments array typically has:
-/// [0] = object type (e.g., "ObjectType::Codeunit")
-/// [1] = object reference (e.g., "Codeunit::\"My Codeunit\"")
-/// [2] = event name (e.g., "'OnAfterDoSomething'")
-fn parse_subscriber_args(arguments: &[String]) -> (String, String, String) {
-    let target_type = arguments
-        .first()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let target_name = arguments
-        .get(1)
-        .map(|s| {
-            let cleaned = s.trim().to_string();
-            if let Some(pos) = cleaned.find("::") {
-                clean_quotes(&cleaned[pos + 2..])
-            } else {
-                clean_quotes(&cleaned)
-            }
-        })
-        .unwrap_or_default();
-    let target_event = arguments
-        .get(2)
-        .map(|s| clean_quotes(s.trim()))
-        .unwrap_or_default();
-
-    (target_type, target_name, target_event)
+/// The parts of EventSubscriber needed to bind a handler to a publisher.
+/// Keep the bare ID separate. Codeunit::"80" is a name even when codeunit 80 exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubscriberTarget {
+    pub kind: Option<ObjectKind>,
+    pub id: Option<i32>,
+    pub object: String,
+    pub event: String,
 }
 
-/// The name of the publisher a subscriber names by bare object ID
-/// (`[EventSubscriber(ObjectType::Codeunit, 50100, ...)]`), when the index
-/// holds an object of that kind and ID.
-fn publisher_name_for_id(index: &SymbolIndex, target_type: &str, target: &str) -> Option<String> {
-    let id = target.trim().parse::<i32>().ok()?;
-    let kind = target_type
-        .rsplit_once("::")
-        .map_or(target_type, |(_, kind)| kind)
-        .trim()
-        .parse::<super::model::ObjectKind>()
-        .ok()?;
-    index
-        .get_by_id(kind, id)
-        .first()
-        .map(|entry| entry.name.clone())
+impl SubscriberTarget {
+    /// SymbolReference.json gives arguments as separate strings, including
+    /// the scope operator and quotes where the producer preserved them.
+    pub fn from_arguments(arguments: &[String]) -> Self {
+        let name = |index| {
+            arguments
+                .get(index)
+                .map(|s: &String| al_syntax::clean_attr_arg(s))
+                .unwrap_or_default()
+        };
+        Self {
+            kind: name(0).parse().ok(),
+            id: arguments.get(1).and_then(|raw| raw.trim().parse().ok()),
+            object: name(1),
+            event: name(2),
+        }
+    }
 }
 
-fn clean_quotes(s: &str) -> String {
-    let s = s.trim();
-    let s = s.strip_prefix('"').unwrap_or(s);
-    let s = s.strip_suffix('"').unwrap_or(s);
-    let s = s.strip_prefix('\'').unwrap_or(s);
-    let s = s.strip_suffix('\'').unwrap_or(s);
-    s.to_string()
+impl From<al_syntax::EventSubscriberAttribute> for SubscriberTarget {
+    fn from(attr: al_syntax::EventSubscriberAttribute) -> Self {
+        Self {
+            kind: attr.object_type.parse().ok(),
+            id: attr
+                .object
+                .as_ref()
+                .and_then(|arg| arg.numeric_id)
+                .and_then(|id| id.try_into().ok()),
+            object: attr.object.map(|arg| arg.name).unwrap_or_default(),
+            event: attr.event.map(|arg| arg.name).unwrap_or_default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +385,19 @@ mod tests {
         let results = get_events(&index, "Release");
         assert_eq!(results.publishers.len(), 1);
         assert_eq!(results.publishers[0].event_type, EventType::Business);
+    }
+
+    #[test]
+    fn internal_event_keeps_its_type_in_the_catalog() {
+        let index = SymbolIndex::new();
+        let mut objects = make_codeunit_with_events();
+        let attr = &mut objects[0].methods[1].attributes[0];
+        attr.name = "iNtErNaLEvent".to_string();
+        index.add_entries(&objects);
+
+        let events = get_events(&index, "Release");
+        assert_eq!(events.publishers.len(), 1);
+        assert_eq!(events.publishers[0].event_type.to_string(), "InternalEvent");
     }
 
     #[test]
@@ -506,15 +542,29 @@ mod tests {
     }
 
     #[test]
+    fn subscriber_catalog_preserves_quoted_numbers_and_escaped_names() {
+        let index = SymbolIndex::new();
+        let mut entries = make_codeunit_with_events();
+        let args = &mut entries[1].methods[0].attributes[0].arguments;
+        args[1] = r#"Codeunit::Harvest.Test."50100""#.into();
+        args[2] = "'On Year''s End'".into();
+        index.add_entries(&entries);
+        let results = get_events(&index, "On Year's End");
+        assert_eq!(results.subscribers.len(), 1);
+        assert_eq!(results.subscribers[0].target_object_name, "50100");
+    }
+
+    #[test]
     fn parse_subscriber_arguments() {
         let args = vec![
             "ObjectType::Codeunit".to_string(),
             "Codeunit::\"My Codeunit\"".to_string(),
             "'OnAfterPost'".to_string(),
         ];
-        let (typ, name, event) = parse_subscriber_args(&args);
-        assert_eq!(typ, "ObjectType::Codeunit");
-        assert_eq!(name, "My Codeunit");
-        assert_eq!(event, "OnAfterPost");
+        let target = SubscriberTarget::from_arguments(&args);
+        assert_eq!(target.kind, Some(ObjectKind::Codeunit));
+        assert_eq!(target.object, "My Codeunit");
+        assert_eq!(target.id, None);
+        assert_eq!(target.event, "OnAfterPost");
     }
 }

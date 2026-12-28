@@ -13,10 +13,7 @@ use serde::Serialize;
 
 use al_symbols::{ObjectKind, SymbolEntry};
 
-/// AL object kinds that can publish events. A subscriber's parsed attribute
-/// names the publisher object but not its kind, so event resolution searches
-/// these kinds in order. Shared by both the package-scoped and workspace-scoped
-/// resolution paths so they can never desync.
+/// Fallback order when an attribute omits the publisher kind.
 const EVENT_PUBLISHER_KINDS: [ObjectKind; 10] = [
     ObjectKind::Codeunit,
     ObjectKind::Table,
@@ -107,6 +104,9 @@ pub enum InsightNode {
         /// The publisher's kind, from the attribute's `ObjectType::` argument.
         #[serde(skip_serializing_if = "Option::is_none")]
         target_kind: Option<ObjectKind>,
+        /// Only a bare ID awaits name resolution. Numeric object names are legal.
+        #[serde(skip)]
+        target_id: Option<i32>,
         /// The publisher's name. An attribute may name it by ID (`Codeunit,
         /// 80`), and Microsoft's packages always do; the ID is replaced by the
         /// name once every object is known (`resolve_subscriber_edges`).
@@ -115,10 +115,21 @@ pub enum InsightNode {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum EventNodeType {
     Integration,
     Business,
+    Internal,
+}
+
+impl From<al_symbols::EventType> for EventNodeType {
+    fn from(event: al_symbols::EventType) -> Self {
+        match event {
+            al_symbols::EventType::Integration => Self::Integration,
+            al_symbols::EventType::Business => Self::Business,
+            al_symbols::EventType::Internal => Self::Internal,
+        }
+    }
 }
 
 /// The spelling that reaches the `al subscribers` JSON, so renaming a variant
@@ -129,6 +140,7 @@ impl std::fmt::Display for EventNodeType {
         f.write_str(match self {
             Self::Integration => "Integration",
             Self::Business => "Business",
+            Self::Internal => "Internal",
         })
     }
 }
@@ -360,18 +372,30 @@ impl InsightGraph {
         }
     }
 
+    /// Follow the association used by trace and discovery. An object name and
+    /// event name alone do not identify the publisher across object kinds.
+    pub fn subscribed_event(&self, subscriber: NodeIndex) -> Option<(ObjectKind, &str, &str)> {
+        self.graph.edges(subscriber).find_map(|edge| {
+            if *edge.weight() != InsightEdge::SubscribesTo {
+                return None;
+            }
+            match &self.graph[edge.target()] {
+                InsightNode::Event {
+                    object_kind,
+                    object_name,
+                    name,
+                    ..
+                } => Some((*object_kind, object_name.as_str(), name.as_str())),
+                _ => None,
+            }
+        })
+    }
+
     /// Connect every Subscriber node in the graph to its target Event
     /// node(s) with a `SubscribesTo` edge.
     ///
-    /// Subscriber nodes added by the workspace-enrichment pass
-    /// (`insight::calls::register_workspace_nodes`) stored their target on
-    /// the node but never got an edge — only `build()`'s
-    /// `resolve_relationships` created edges, and that pass only sees
-    /// package entries (which don't carry `EventSubscriber` attributes in
-    /// Microsoft symbol packages at all). Net effect: `trace` could never
-    /// descend from an event to its subscribers.
-    ///
-    /// Must run after ALL nodes are registered (packages + workspace).
+    /// Run this pass after registering package, source and workspace nodes.
+    /// Later enrichments may supply a publisher that was missing in the index.
     /// Idempotent: `add_edge` dedups, so re-running after a rebuild is safe.
     ///
     /// When the target event has no declared Event node, the target object
@@ -387,6 +411,7 @@ impl InsightGraph {
             .filter_map(|idx| {
                 if let InsightNode::Subscriber {
                     target_kind,
+                    target_id: None,
                     target_object,
                     target_event,
                     ..
@@ -407,28 +432,35 @@ impl InsightGraph {
             })
             .collect();
 
-        // Same kind rule as `resolve_relationships`: the attribute's
-        // `ObjectType::` names the publisher kind. Without it, search every
-        // kind that can publish events.
         for (sub_idx, target_kind, obj_lower, evt_lower) in subscribers {
             let kinds: &[ObjectKind] = match &target_kind {
                 Some(kind) => std::slice::from_ref(kind),
                 None => &EVENT_PUBLISHER_KINDS,
             };
-            let mut connected = false;
+            let mut declared = false;
             for &kind in kinds {
                 let key = NodeKey::Event(kind, obj_lower.clone(), evt_lower.clone());
                 let event_indices: Vec<NodeIndex> = self.get_nodes(&key).to_vec();
                 if event_indices.is_empty() {
                     continue;
                 }
+                declared = true;
                 for event_idx in event_indices {
+                    if matches!(
+                        self.graph[event_idx],
+                        InsightNode::Event {
+                            event_type: EventNodeType::Internal,
+                            ..
+                        }
+                    ) && !self.same_app(sub_idx, event_idx)
+                    {
+                        continue;
+                    }
                     self.add_edge(sub_idx, event_idx, InsightEdge::SubscribesTo);
                 }
-                connected = true;
                 break;
             }
-            if connected {
+            if declared {
                 continue;
             }
             // No declared event. Synthesize a platform trigger event under the
@@ -468,6 +500,27 @@ impl InsightGraph {
         }
     }
 
+    // The app belongs to the declaring object. A member may have more
+    // than one owner when two dependencies reuse an object name.
+    fn owner_packages(&self, member: NodeIndex) -> impl Iterator<Item = &str> {
+        self.graph
+            .edges_directed(member, petgraph::Incoming)
+            .filter_map(|edge| match &self.graph[edge.source()] {
+                InsightNode::Object { package, .. } => Some(package.as_str()),
+                _ => None,
+            })
+    }
+
+    fn same_app(&self, subscriber: NodeIndex, publisher: NodeIndex) -> bool {
+        use al_symbols::source_availability::is_workspace_package;
+        self.owner_packages(subscriber).any(|listener| {
+            self.owner_packages(publisher).any(|owner| {
+                listener.eq_ignore_ascii_case(owner)
+                    || (is_workspace_package(listener) && is_workspace_package(owner))
+            })
+        })
+    }
+
     /// Replace a subscriber target given by object ID with the object's name.
     ///
     /// `[EventSubscriber(ObjectType::Codeunit, 80, ...)]` is valid AL, and
@@ -476,30 +529,53 @@ impl InsightGraph {
     /// called live subscribers orphaned and `trace` showed no package
     /// subscriber at all.
     fn name_numeric_subscriber_targets(&mut self) {
-        let mut names: HashMap<(ObjectKind, i32), String> = HashMap::new();
+        // Most resolution passes have no pending IDs. Only build the name
+        // lookup when necessary, and never scan a resolved name as an ID.
+        let pending: Vec<_> = self
+            .graph
+            .node_indices()
+            .filter_map(|idx| match self.graph[idx] {
+                InsightNode::Subscriber {
+                    target_id: Some(id),
+                    target_kind,
+                    ..
+                } => Some((idx, target_kind, id)),
+                _ => None,
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let mut names = HashMap::new();
         for node in self.graph.node_weights() {
             if let InsightNode::Object { kind, id, name, .. } = node {
-                names.entry((*kind, *id)).or_insert_with(|| name.clone());
+                names.entry((*kind, *id)).or_insert(name);
             }
         }
-        let indices: Vec<NodeIndex> = self.graph.node_indices().collect();
-        for idx in indices {
+        let resolved: Vec<_> = pending
+            .into_iter()
+            .filter_map(|(idx, kind, id)| {
+                let kinds = kind.as_slice();
+                let kinds = if kinds.is_empty() {
+                    &EVENT_PUBLISHER_KINDS[..]
+                } else {
+                    kinds
+                };
+                kinds
+                    .iter()
+                    .find_map(|kind| names.get(&(*kind, id)))
+                    .map(|name| (idx, (*name).clone()))
+            })
+            .collect();
+        for (idx, name) in resolved {
             if let InsightNode::Subscriber {
-                target_kind,
                 target_object,
+                target_id,
                 ..
             } = &mut self.graph[idx]
             {
-                let Ok(id) = target_object.trim().parse::<i32>() else {
-                    continue;
-                };
-                let kinds: &[ObjectKind] = match target_kind {
-                    Some(kind) => std::slice::from_ref(kind),
-                    None => &EVENT_PUBLISHER_KINDS,
-                };
-                if let Some(name) = kinds.iter().find_map(|kind| names.get(&(*kind, id))) {
-                    *target_object = name.clone();
-                }
+                *target_object = name;
+                *target_id = None;
             }
         }
     }
@@ -576,8 +652,9 @@ impl InsightGraph {
         }
 
         for entry in &all_entries {
-            self.resolve_relationships(entry, symbols);
+            self.resolve_relationships(entry);
         }
+        self.resolve_subscriber_edges();
 
         let elapsed = started.elapsed();
         tracing::debug!(
@@ -606,26 +683,12 @@ impl InsightGraph {
             // `SymbolEntry` attributes preserve the source casing — a source
             // `[eventsubscriber(...)]` must not be mis-classified as a plain
             // procedure.
-            let is_event = method.attributes.iter().any(|a| {
-                is_attr(a, super::attr_names::INTEGRATION_EVENT)
-                    || is_attr(a, super::attr_names::BUSINESS_EVENT)
-            });
-            let is_subscriber = method
+            if let Some(event_type) = method
                 .attributes
                 .iter()
-                .any(|a| is_attr(a, super::attr_names::EVENT_SUBSCRIBER));
-
-            if is_event {
-                let event_type = if method
-                    .attributes
-                    .iter()
-                    .any(|a| is_attr(a, super::attr_names::BUSINESS_EVENT))
-                {
-                    EventNodeType::Business
-                } else {
-                    EventNodeType::Integration
-                };
-
+                .find_map(|attr| al_symbols::EventType::from_attribute(&attr.name))
+            {
+                let event_type = event_type.into();
                 let key = NodeKey::Event(
                     entry.kind,
                     entry.name.identifier_key(),
@@ -641,10 +704,12 @@ impl InsightGraph {
                     },
                 );
                 self.add_edge(obj_idx, event_idx, InsightEdge::Publishes);
-            } else if is_subscriber {
-                let (target_kind, target_object, target_event) =
-                    parse_subscriber_target_full(&method.attributes);
-
+            } else if let Some(attr) = method
+                .attributes
+                .iter()
+                .find(|a| is_attr(a, super::attr_names::EVENT_SUBSCRIBER))
+            {
+                let target = al_symbols::events::SubscriberTarget::from_arguments(&attr.arguments);
                 let key = NodeKey::Subscriber(
                     entry.kind,
                     entry.name.identifier_key(),
@@ -656,9 +721,10 @@ impl InsightGraph {
                         object_kind: entry.kind,
                         object_name: entry.name.clone(),
                         name: method.name.clone(),
-                        target_kind,
-                        target_object,
-                        target_event,
+                        target_kind: target.kind,
+                        target_id: target.id,
+                        target_object: target.object,
+                        target_event: target.event,
                     },
                 );
                 self.add_edge(obj_idx, sub_idx, InsightEdge::Contains);
@@ -682,12 +748,8 @@ impl InsightGraph {
         }
     }
 
-    /// Resolve cross-object relationships (Extends, SubscribesTo).
-    fn resolve_relationships(
-        &mut self,
-        entry: &Arc<SymbolEntry>,
-        _symbols: &al_symbols::SymbolIndex,
-    ) {
+    /// Resolve extensions and field relationships across objects.
+    fn resolve_relationships(&mut self, entry: &Arc<SymbolEntry>) {
         if let Some(ref extends_name) = entry.extends {
             if let Some(base_kind) = entry.kind.base_kind() {
                 let ext_key = NodeKey::Object(entry.kind, entry.name.identifier_key());
@@ -701,55 +763,6 @@ impl InsightGraph {
                     self.get_node_in_package(&base_key, &entry.package),
                 ) {
                     self.add_edge(ext_idx, base_idx, InsightEdge::Extends);
-                }
-            }
-        }
-
-        for method in &entry.methods {
-            if method
-                .attributes
-                .iter()
-                .any(|a| is_attr(a, super::attr_names::EVENT_SUBSCRIBER))
-            {
-                let (target_kind, target_object, target_event) =
-                    parse_subscriber_target_full(&method.attributes);
-
-                let sub_key = NodeKey::Subscriber(
-                    entry.kind,
-                    entry.name.identifier_key(),
-                    method.name.identifier_key(),
-                );
-
-                let target_obj_lower = target_object.identifier_key();
-                let target_event_lower = target_event.identifier_key();
-
-                // When the attribute encodes the publisher object type, use it directly.
-                // Otherwise fall back to searching all known object kinds.
-                let kinds_to_try: Vec<ObjectKind> = if let Some(k) = target_kind {
-                    vec![k]
-                } else {
-                    EVENT_PUBLISHER_KINDS.to_vec()
-                };
-
-                let sub_idx = self.get_node(&sub_key);
-                for kind in &kinds_to_try {
-                    let event_key =
-                        NodeKey::Event(*kind, target_obj_lower.clone(), target_event_lower.clone());
-                    // Connect subscriber to ALL matching event nodes across packages,
-                    // but only within the first kind that has matches. Cross-kind
-                    // events that happen to share a name are semantically distinct;
-                    // linking to both would create false-positive subscriptions.
-                    // A missing ObjectType searches every publisher kind.
-                    let event_indices: Vec<NodeIndex> = self.get_nodes(&event_key).to_vec();
-                    if event_indices.is_empty() {
-                        continue;
-                    }
-                    for event_idx in event_indices {
-                        if let Some(sub) = sub_idx {
-                            self.add_edge(sub, event_idx, InsightEdge::SubscribesTo);
-                        }
-                    }
-                    break;
                 }
             }
         }
@@ -838,59 +851,6 @@ fn same_node_identity(existing: &InsightNode, incoming: &InsightNode) -> bool {
         (InsightNode::Object { .. }, _) | (_, InsightNode::Object { .. }) => false,
         _ => std::mem::discriminant(existing) == std::mem::discriminant(incoming),
     }
-}
-
-/// Parse EventSubscriber attribute to extract target object kind (if determinable),
-/// target object name, and target event name.
-///
-/// Returns `(target_kind, target_object_name, target_event_name)` where `target_kind`
-/// is `None` when the object type cannot be determined from arg[0].
-fn parse_subscriber_target_full(
-    attributes: &[al_symbols::AttributeSymbol],
-) -> (Option<ObjectKind>, String, String) {
-    for attr in attributes {
-        if is_attr(attr, super::attr_names::EVENT_SUBSCRIBER) {
-            // arg[0]: "ObjectType::Codeunit" — extract the type name
-            let kind = attr.arguments.first().and_then(|s| {
-                let s = s.trim();
-                let type_str = if let Some(pos) = s.find("::") {
-                    &s[pos + 2..]
-                } else {
-                    s
-                };
-                type_str.parse::<ObjectKind>().ok()
-            });
-
-            let target_object = attr
-                .arguments
-                .get(1)
-                .map(|s| {
-                    let s = s.trim();
-                    if let Some(pos) = s.find("::") {
-                        clean_quotes(&s[pos + 2..])
-                    } else {
-                        clean_quotes(s)
-                    }
-                })
-                .unwrap_or_default();
-            let target_event = attr
-                .arguments
-                .get(2)
-                .map(|s| clean_quotes(s.trim()))
-                .unwrap_or_default();
-            return (kind, target_object, target_event);
-        }
-    }
-    (None, String::new(), String::new())
-}
-
-fn clean_quotes(s: &str) -> String {
-    let s = s.trim();
-    let s = s.strip_prefix('"').unwrap_or(s);
-    let s = s.strip_suffix('"').unwrap_or(s);
-    let s = s.strip_prefix('\'').unwrap_or(s);
-    let s = s.strip_suffix('\'').unwrap_or(s);
-    s.to_string()
 }
 
 #[cfg(test)]
@@ -1239,6 +1199,27 @@ mod tests {
             .edges(sub)
             .filter(|e| *e.weight() == InsightEdge::SubscribesTo)
             .count()
+    }
+
+    #[test]
+    fn internal_event_binds_only_handlers_in_its_own_app() {
+        let mut event = business_event("OnPlanned");
+        event.attributes[0].name = "InternalEvent".to_owned();
+        let mut entries = [
+            make_codeunit(50101, "Hub", vec![event, integration_event("OnSent")]),
+            make_codeunit(
+                50102,
+                "Listener",
+                vec![
+                    event_subscriber("Plan", "Codeunit", "Hub", "OnPlanned"),
+                    event_subscriber("Sent", "Codeunit", "Hub", "OnSent"),
+                ],
+            ),
+        ];
+        assert_eq!(subscribes_to_count(&entries, "Listener", "Plan"), 1);
+        entries[1].package = "Another app".to_owned();
+        assert_eq!(subscribes_to_count(&entries, "Listener", "Plan"), 0);
+        assert_eq!(subscribes_to_count(&entries, "Listener", "Sent"), 1);
     }
 
     #[test]

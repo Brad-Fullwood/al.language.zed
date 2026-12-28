@@ -12,6 +12,7 @@ use tower_lsp::lsp_types::{
     Position, Range, TextEdit, Url,
 };
 
+use super::cancel::editor_request;
 use super::lsp::AlServer;
 use super::{diagnostics, formatting, workspace};
 
@@ -93,13 +94,10 @@ async fn apply_edits(
     version: Option<i32>,
     label: &str,
 ) {
-    let response = server
-        .client
-        .apply_edit(super::handlers::versioned_workspace_edit(
-            server,
-            vec![(uri.clone(), edits, version)],
-        ))
-        .await;
+    let edit =
+        super::handlers::versioned_workspace_edit(server, vec![(uri.clone(), edits, version)]);
+    let client = server.client.clone();
+    let response = editor_request(async move { client.apply_edit(edit).await }).await;
     let reason = match response {
         Ok(response) if response.applied => return,
         Ok(response) => response
@@ -581,16 +579,7 @@ pub(super) async fn find_references(
     server: &AlServer,
     arguments: &[serde_json::Value],
 ) -> Result<serde_json::Value, String> {
-    let arg = arguments.first();
-    let uri = arg
-        .and_then(|v| v.get("uri"))
-        .and_then(|v| serde_json::from_value::<Url>(v.clone()).ok());
-    let position = arg
-        .and_then(|v| v.get("position"))
-        .and_then(|v| serde_json::from_value::<Position>(v.clone()).ok());
-    let (Some(uri), Some(position)) = (uri, position) else {
-        return Err("al.findReferences requires { uri, position } arguments".to_string());
-    };
+    let (uri, position) = lens_target(arguments, "al.findReferences")?;
     // Same workspace-wide walk as `textDocument/references`, so it gets the
     // same treatment: run it on the blocking pool instead of stalling the async
     // executor that drives every other request.
@@ -608,7 +597,10 @@ pub(super) async fn find_references(
 }
 
 /// The `{ uri, position }` argument a lens passes to its command.
-fn lens_target(arguments: &[serde_json::Value], command: &str) -> Result<(Url, Position), String> {
+pub(super) fn lens_target(
+    arguments: &[serde_json::Value],
+    command: &str,
+) -> Result<(Url, Position), String> {
     let arg = arguments.first();
     let uri = arg
         .and_then(|v| v.get("uri"))
@@ -630,18 +622,28 @@ pub(super) async fn show_subscribers(
 ) -> Result<serde_json::Value, String> {
     let (uri, position) = lens_target(arguments, "al.showSubscribers")?;
     let workspace = std::sync::Arc::clone(&server.workspace);
-    let locations = tokio::task::spawn_blocking(move || {
-        let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, &uri)
-            .ok_or_else(|| format!("{uri} is not open"))?;
-        match al_analysis::queries::events::event_role(&text, &tree, position.into()) {
-            Some(al_analysis::queries::events::EventRole::Publisher { object, event }) => Ok(
-                al_analysis::queries::events::subscriber_locations(&workspace, &object, &event),
-            ),
-            _ => Err("the lens is not on an event publisher".to_string()),
-        }
-    })
-    .await
-    .map_err(|error| format!("al.showSubscribers worker failed: {error}"))??;
+    let locations =
+        tokio::task::spawn_blocking(
+            move || match al_analysis::queries::events::workspace_event_role(
+                &workspace,
+                &uri,
+                position.into(),
+            ) {
+                Some(al_analysis::queries::events::EventRole::Publisher {
+                    object_type,
+                    object,
+                    event,
+                }) => al_analysis::queries::events::subscriber_locations(
+                    &workspace,
+                    &object_type,
+                    &object,
+                    &event,
+                ),
+                _ => Err("the lens is not on an event publisher".to_string()),
+            },
+        )
+        .await
+        .map_err(|error| format!("al.showSubscribers worker failed: {error}"))??;
     let lsp_locations: Vec<Location> = locations.into_iter().map(Into::into).collect();
     go_to(server, "subscriber", &lsp_locations).await;
     serde_json::to_value(lsp_locations)
@@ -860,10 +862,13 @@ async fn go_to(server: &AlServer, noun: &str, locations: &[Location]) {
                     properties: Default::default(),
                 })
                 .collect();
-            let choice = server
-                .client
-                .show_message_request(MessageType::INFO, message, Some(actions))
-                .await;
+            let client = server.client.clone();
+            let choice = editor_request(async move {
+                client
+                    .show_message_request(MessageType::INFO, message, Some(actions))
+                    .await
+            })
+            .await;
             if let Ok(Some(choice)) = choice {
                 if let Some(index) = labels.iter().position(|label| *label == choice.title) {
                     show_location(&server.client, &many[index]).await;
@@ -889,14 +894,14 @@ fn location_label(index: usize, location: &Location) -> String {
 }
 
 async fn show_location(client: &tower_lsp::Client, location: &Location) {
-    let shown = client
-        .show_document(tower_lsp::lsp_types::ShowDocumentParams {
-            uri: location.uri.clone(),
-            external: Some(false),
-            take_focus: Some(true),
-            selection: Some(location.range),
-        })
-        .await;
+    let params = tower_lsp::lsp_types::ShowDocumentParams {
+        uri: location.uri.clone(),
+        external: Some(false),
+        take_focus: Some(true),
+        selection: Some(location.range),
+    };
+    let client = client.clone();
+    let shown = editor_request(async move { client.show_document(params).await }).await;
     if let Err(error) = shown {
         tracing::warn!(%error, uri = %location.uri, "the editor did not open the location");
     }

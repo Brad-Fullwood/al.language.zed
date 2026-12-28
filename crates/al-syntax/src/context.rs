@@ -24,11 +24,19 @@ pub enum CompletionContext {
 /// literal and stays as it is. A prefix that ends in whitespace has no partial
 /// name, and a name inside a string literal or a comment is text.
 pub fn before_partial_member(prefix: &str) -> &str {
-    let stripped = match open_lexeme(prefix) {
-        OpenLexeme::Code => prefix.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_'),
-        OpenLexeme::QuotedIdentifier(start) => &prefix[..start],
-        OpenLexeme::Text(_) => return prefix,
+    before_partial_member_at(prefix, prefix.len())
+}
+
+/// Like `before_partial_member`, with the rest of the physical line available
+/// to distinguish an escaped quote under the caret from a closing quote.
+pub fn before_partial_member_at(line: &str, cursor: usize) -> &str {
+    let Some(prefix) = line.get(..cursor) else {
+        return line;
     };
+    let Some(name) = completion_identifier(line, cursor) else {
+        return prefix;
+    };
+    let stripped = &prefix[..name.range.start];
     if stripped.len() == prefix.len() {
         return prefix;
     }
@@ -48,41 +56,47 @@ pub fn before_partial_member(prefix: &str) -> &str {
     stripped
 }
 
-/// What the end of a line prefix is inside of.
+/// What the cursor is inside on this physical line.
 enum OpenLexeme {
     Code,
-    /// A `"` quoted identifier still open, with the offset of its quote.
-    QuotedIdentifier(usize),
+    /// Opening quote and the byte after the closing quote, if present.
+    QuotedIdentifier(usize, Option<usize>),
     /// A string literal or a comment still open.
     Text(usize),
 }
 
 /// Use the same scanner as the formatter so an escaped quote inside an AL
 /// identifier never becomes the start of a replacement.
-fn open_lexeme(line: &str) -> OpenLexeme {
+fn open_lexeme(line: &str, cursor: usize) -> OpenLexeme {
     use crate::lexical::{LineScanner, SpanKind};
+    if cursor == 0 {
+        return OpenLexeme::Code;
+    }
     let mut scanner = LineScanner::new(line, false);
-    let Some(last) = scanner.by_ref().last() else {
+    let Some(last) = scanner.by_ref().find(|s| s.start + s.text.len() >= cursor) else {
         return OpenLexeme::Code;
     };
+    let end = last.start + last.text.len();
     match last.kind {
-        SpanKind::String if !last.is_terminated() => {
+        SpanKind::String if cursor < end || !last.is_terminated() => {
             if last.text.starts_with('"') {
-                OpenLexeme::QuotedIdentifier(last.start)
+                OpenLexeme::QuotedIdentifier(last.start, last.is_terminated().then_some(end))
             } else {
                 OpenLexeme::Text(last.start)
             }
         }
         SpanKind::LineComment => OpenLexeme::Text(last.start),
-        SpanKind::BlockComment if scanner.ends_in_block_comment() => OpenLexeme::Text(last.start),
+        SpanKind::BlockComment if cursor < end || scanner.ends_in_block_comment() => {
+            OpenLexeme::Text(last.start)
+        }
         _ => OpenLexeme::Code,
     }
 }
 
 /// Byte offset of the opening quote of an unfinished AL name on this line.
 pub fn open_identifier_start(prefix: &str) -> Option<usize> {
-    match open_lexeme(prefix) {
-        OpenLexeme::QuotedIdentifier(start) => Some(start),
+    match open_lexeme(prefix, prefix.len()) {
+        OpenLexeme::QuotedIdentifier(start, _) => Some(start),
         _ => None,
     }
 }
@@ -92,6 +106,44 @@ pub fn open_identifier_start(prefix: &str) -> Option<usize> {
 pub fn identifier_closing_quote(quoted: &str) -> Option<usize> {
     let span = crate::lexical::LineScanner::new(quoted, false).next()?;
     (span.text.starts_with('"') && span.is_terminated()).then(|| span.text.len() - 1)
+}
+
+/// The identifier being replaced. The range is in bytes and includes both
+/// delimiters, even when the editor only needs to replace the text inside.
+pub struct CompletionIdentifier {
+    pub range: std::ops::Range<usize>,
+    pub inside_quotes: bool,
+    pub needs_closing_quote: bool,
+}
+
+/// Use the same token for deciding which values fit and for applying the edit.
+/// A word boundary alone would split a quoted AL name at punctuation or `""`.
+pub fn completion_identifier(line: &str, cursor: usize) -> Option<CompletionIdentifier> {
+    let before = line.get(..cursor)?;
+    let after = &line[cursor..];
+    let range = match open_lexeme(line, cursor) {
+        OpenLexeme::QuotedIdentifier(start, end) => {
+            return Some(CompletionIdentifier {
+                range: start..end.unwrap_or(cursor),
+                inside_quotes: true,
+                needs_closing_quote: end.is_none(),
+            });
+        }
+        OpenLexeme::Text(_) => cursor..cursor,
+        OpenLexeme::Code if after.starts_with('"') => {
+            cursor..cursor + identifier_closing_quote(after)? + 1
+        }
+        OpenLexeme::Code => {
+            let name_char = |c: char| c.is_alphanumeric() || c == '_';
+            before.trim_end_matches(name_char).len()
+                ..line.len() - after.trim_start_matches(name_char).len()
+        }
+    };
+    Some(CompletionIdentifier {
+        range,
+        inside_quotes: false,
+        needs_closing_quote: false,
+    })
 }
 
 pub fn detect_context(text: &str, position: Position) -> CompletionContext {
@@ -108,7 +160,7 @@ pub fn detect_context(text: &str, position: Position) -> CompletionContext {
         let byte_col = super::utf16_col_to_byte_offset(line, col);
         let prefix = &line[..byte_col];
 
-        let trimmed = before_partial_member(prefix).trim_end();
+        let trimmed = before_partial_member_at(line, byte_col).trim_end();
 
         if trimmed.ends_with("::") {
             return CompletionContext::EnumAccess;
@@ -207,6 +259,33 @@ pub fn prefix_at(text: &str, line: u32, character: u32) -> Option<&str> {
     Some(&text[..start + crate::utf16_col_to_byte_offset(physical, character as usize)])
 }
 
+/// The source from the next AL token, skipping whitespace and comments.
+/// A comment can separate a method name from its argument list.
+pub fn after_trivia(suffix: &str) -> &str {
+    use crate::lexical::{LineScanner, SpanKind};
+
+    let rest = suffix.trim_start();
+    if !rest.starts_with('/') {
+        return rest;
+    }
+    let mut block = false;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        let mut scanner = LineScanner::new(line, block);
+        for span in scanner.by_ref() {
+            if matches!(span.kind, SpanKind::BlockComment | SpanKind::LineComment) {
+                continue;
+            }
+            if !span.text.trim_start().is_empty() {
+                return rest[offset + span.start..].trim_start();
+            }
+        }
+        block = scanner.ends_in_block_comment();
+        offset += line.len();
+    }
+    ""
+}
+
 /// Return the source spelling of the last identifier, including any outer
 /// quotes. Only the trailing token is inspected, even in a large file.
 fn trailing_name(text: &str) -> &str {
@@ -243,16 +322,61 @@ pub struct CallSite<'a> {
     pub before_name: &'a str,
     pub name: &'a str,
     pub active_parameter: u32,
+    /// Byte ranges in the original prefix. Only finished arguments to the
+    /// left of the cursor constrain the choice of overload.
+    pub previous_arguments: Vec<std::ops::Range<usize>>,
     pub first_argument: &'a str,
     pub current_argument: &'a str,
+}
+
+/// Resolve the call head from the parsed argument list, before selecting
+/// an active parameter. Comments and line breaks can surround the dot,
+/// member or opening paren. A caller walking a whole file need not rescan
+/// every prefix to recover the same information.
+pub fn call_site_from_arguments<'a>(
+    args: tree_sitter::Node<'_>,
+    text: &'a str,
+) -> Option<CallSite<'a>> {
+    use crate::IdentifierText;
+    if args.kind() != "argument_list" {
+        return None;
+    }
+    let suffix = args.parent()?;
+    let name_node = match suffix.kind() {
+        "member_call_suffix" => suffix.child_by_field_name("member")?,
+        "call_suffix" => std::iter::successors(suffix.prev_named_sibling(), |node| {
+            node.prev_named_sibling()
+        })
+        .find(|node| !node.is_extra())?,
+        _ => return None,
+    };
+    let name = text.get(name_node.byte_range())?;
+    if name.unquote_identifier().is_empty() {
+        return None;
+    }
+    let before_name = if suffix.kind() == "member_call_suffix" {
+        let dot = suffix.child(0)?;
+        if dot.kind() != "." || dot.is_missing() {
+            return None;
+        }
+        text.get(..dot.end_byte())?
+    } else {
+        text.get(..name_node.start_byte())?.trim_end()
+    };
+    Some(CallSite {
+        before_name,
+        name,
+        active_parameter: 0,
+        previous_arguments: Vec::new(),
+        first_argument: "",
+        current_argument: "",
+    })
 }
 
 #[derive(Default)]
 struct OpenCall {
     open: usize,
-    first_comma: Option<usize>,
-    argument_start: usize,
-    active: u32,
+    comma_base: usize,
     brackets: u32,
 }
 
@@ -309,12 +433,123 @@ pub fn scan_signature<'a>(
     None
 }
 
+/// AL comments are whitespace around an argument. Preserve comments *inside*
+/// the expression so its range still addresses the same tree-sitter node.
+fn argument_range(prefix: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+    use crate::lexical::{LineScanner, SpanKind};
+    let argument = &prefix[start..end];
+    if !argument.contains('/') {
+        let trimmed = argument.trim_start();
+        let left = end - trimmed.len();
+        return left..left + trimmed.trim_end().len();
+    }
+    let mut first = None;
+    let mut last = end;
+    let mut block = false;
+    let mut offset = start;
+    for line in argument.split_inclusive('\n') {
+        let mut scanner = LineScanner::new(line, block);
+        for span in scanner.by_ref() {
+            if matches!(span.kind, SpanKind::BlockComment | SpanKind::LineComment) {
+                continue;
+            }
+            let trimmed = span.text.trim_start();
+            if !trimmed.is_empty() {
+                let at = offset + span.start + span.text.len() - trimmed.len();
+                first.get_or_insert(at);
+                last = at + trimmed.trim_end().len();
+            }
+        }
+        block = scanner.ends_in_block_comment();
+        offset += line.len();
+    }
+    first.unwrap_or(end)..last
+}
+
+/// An assignment or parameter constrains a value being entered from
+/// scratch. Once a second operand starts it needs its own type context.
+pub fn is_partial_value(value: &str) -> bool {
+    let mut value = value.trim_start();
+    if value.starts_with('/') {
+        value = &value[argument_range(value, 0, value.len())];
+    }
+    value.chars().all(|c| c.is_alphanumeric() || c == '_')
+        || (value.starts_with('"') && open_identifier_start(value) == Some(0))
+}
+
+/// Below 2 KiB, walking the tree costs more than a linear scan on typical
+/// Base Application files. Callers can skip looking up the parse altogether.
+pub const MIN_BLOCK_SCAN_BYTES: usize = 2 * 1024;
+
+/// The first real `begin` enclosing the cursor is a safe starting point
+/// for both completion scans. Calls, strings and comments cannot span that
+/// boundary. Recovery may omit the block or insert a missing keyword, in
+/// which case keep the full prefix. The tree must belong to this buffer.
+pub(crate) fn code_block_start(prefix: &str, tree: Option<&tree_sitter::Tree>) -> usize {
+    if prefix.len() < MIN_BLOCK_SCAN_BYTES {
+        return 0;
+    }
+    let Some(tree) = tree else { return 0 };
+    let byte = prefix.len() - 1;
+    let mut cursor = tree.walk();
+    loop {
+        if cursor.node().has_error() {
+            // An earlier unterminated literal can still govern this prefix,
+            // even when error recovery has found the next procedure. Errors
+            // inside the active block are fine: we scan that block anyway.
+            if cursor.node().is_error() || !cursor.goto_first_child() {
+                break;
+            }
+            while cursor.node().end_byte() <= byte {
+                if cursor.node().has_error() || !cursor.goto_next_sibling() {
+                    return 0;
+                }
+            }
+        } else if cursor.goto_first_child_for_byte(byte).is_none() {
+            break;
+        }
+        let node = cursor.node();
+        // Descent can jump to the following sibling in whitespace.
+        if node.start_byte() > byte {
+            break;
+        }
+        if node.kind() == "begin_end_block" {
+            // Just after `end` the surrounding declaration is active again.
+            if prefix.len() >= node.end_byte() {
+                break;
+            }
+            if let Some(begin) = node.child(0) {
+                if begin.kind() == "kw_begin"
+                    && !begin.is_missing()
+                    && begin.end_byte() <= prefix.len()
+                {
+                    return begin.start_byte();
+                }
+            }
+            break;
+        }
+    }
+    0
+}
+
 pub fn call_site(prefix: &str) -> Option<CallSite<'_>> {
+    call_site_with_tree(prefix, None)
+}
+
+/// Scan just the enclosing code block when the editor already has a parse.
+/// Argument ranges and receiver prefixes still refer to the whole buffer.
+pub fn call_site_with_tree<'a>(
+    prefix: &'a str,
+    tree: Option<&tree_sitter::Tree>,
+) -> Option<CallSite<'a>> {
     use crate::lexical::{LineScanner, SpanKind};
     let mut calls = Vec::<OpenCall>::new();
+    // Reuse the stack across completed calls. Building a Vec per '(' would
+    // allocate for every call above the cursor each time the user types.
+    let mut commas = Vec::new();
     let mut block = false;
-    let mut offset = 0;
-    for line in prefix.split_inclusive('\n') {
+    let mut offset = code_block_start(prefix, tree);
+    for line in prefix[offset..].split_inclusive('\n') {
         let mut scanner = LineScanner::new(line, block);
         for span in scanner.by_ref().filter(|span| span.kind == SpanKind::Code) {
             for (index, byte) in span.text.bytes().enumerate() {
@@ -322,13 +557,18 @@ pub fn call_site(prefix: &str) -> Option<CallSite<'_>> {
                 match byte {
                     b'(' => calls.push(OpenCall {
                         open: at,
-                        argument_start: at + 1,
+                        comma_base: commas.len(),
                         ..Default::default()
                     }),
                     b')' => {
-                        calls.pop();
+                        if let Some(call) = calls.pop() {
+                            commas.truncate(call.comma_base);
+                        }
                     }
-                    b';' | b'{' | b'}' => calls.clear(),
+                    b';' | b'{' | b'}' => {
+                        calls.clear();
+                        commas.clear();
+                    }
                     b',' | b'[' | b']' => {
                         let Some(call) = calls.last_mut() else {
                             continue;
@@ -336,11 +576,7 @@ pub fn call_site(prefix: &str) -> Option<CallSite<'_>> {
                         match byte {
                             b'[' => call.brackets += 1,
                             b']' => call.brackets = call.brackets.saturating_sub(1),
-                            _ if call.brackets == 0 => {
-                                call.first_comma.get_or_insert(at);
-                                call.active += 1;
-                                call.argument_start = at + 1;
-                            }
+                            _ if call.brackets == 0 => commas.push(at),
                             _ => {}
                         }
                     }
@@ -352,17 +588,45 @@ pub fn call_site(prefix: &str) -> Option<CallSite<'_>> {
         offset += line.len();
     }
     let call = calls.pop()?;
-    let before_paren = prefix[..call.open].trim_end();
-    let name = trailing_name(before_paren);
-    if name.is_empty() {
-        return None;
-    }
+    let parsed = tree.and_then(|tree| {
+        let open = tree
+            .root_node()
+            .descendant_for_byte_range(call.open, call.open + 1)?;
+        call_site_from_arguments(open.parent()?, prefix)
+    });
+    let (before_name, name) = if let Some(head) = parsed {
+        (head.before_name, head.name)
+    } else {
+        // Recovery may not yet have attached a call suffix during typing.
+        let before_paren = prefix[..call.open].trim_end();
+        let name = trailing_name(before_paren);
+        if name.is_empty() {
+            return None;
+        }
+        (
+            before_paren[..before_paren.len() - name.len()].trim_end(),
+            name,
+        )
+    };
+    let mut start = call.open + 1;
+    let previous_arguments: Vec<_> = commas[call.comma_base..]
+        .iter()
+        .map(|&end| {
+            let range = argument_range(prefix, start, end);
+            start = end + 1;
+            range
+        })
+        .collect();
+    let current_argument = &prefix[argument_range(prefix, start, prefix.len())];
     Some(CallSite {
-        before_name: before_paren[..before_paren.len() - name.len()].trim_end(),
+        before_name,
         name,
-        active_parameter: call.active,
-        first_argument: prefix[call.open + 1..call.first_comma.unwrap_or(prefix.len())].trim(),
-        current_argument: prefix[call.argument_start..].trim(),
+        active_parameter: previous_arguments.len() as u32,
+        first_argument: previous_arguments
+            .first()
+            .map_or(current_argument, |range| &prefix[range.clone()]),
+        previous_arguments,
+        current_argument,
     })
 }
 
@@ -376,8 +640,8 @@ pub fn find_call_context(prefix: &str) -> Option<(&str, u32)> {
 /// end: the code a cursor inside that literal is in. Anything after the
 /// quote (a `.`, a `(`) is text, not code.
 pub fn code_before_open_literal(prefix: &str) -> &str {
-    match open_lexeme(prefix) {
-        OpenLexeme::QuotedIdentifier(start) | OpenLexeme::Text(start) => &prefix[..start],
+    match open_lexeme(prefix, prefix.len()) {
+        OpenLexeme::QuotedIdentifier(start, _) | OpenLexeme::Text(start) => &prefix[..start],
         OpenLexeme::Code => prefix,
     }
 }
@@ -385,6 +649,67 @@ pub fn code_before_open_literal(prefix: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_block_scans_keep_full_document_positions_and_literal_boundaries() {
+        use crate::property_position::{completion_site, completion_site_with_tree};
+        let fixture = r#"codeunit 50100 "Fruit 📦"
+{
+    trigger OnRun()
+    begin
+        if HasStock then begin
+            /* begin
+               end; ( */ Deliver("Item, no.", 'L''été, )', More[1, 2],
+                                 Codeunit::"Ship Now");
+            // Test(Fake,
+            Message('unused, (');
+        end;
+    end;
+
+    procedure Order()
+    begin
+        Send("Ship, to", /* ( */ Other(A, B), Pending);
+    end;
+}"#;
+        let fixture = format!("//{}\n{fixture}", "x".repeat(MIN_BLOCK_SCAN_BYTES));
+        for text in [
+            fixture.clone(),
+            fixture.replace('\n', "\r\n"),
+            fixture.replace("Pending", ""),
+            fixture.replace("Pending);", "Pend"),
+            fixture.replace("Message('unused, (');", "Message('unused, ("),
+        ] {
+            let tree = crate::AlParser::parse_quick(&text).tree;
+            let start = text.find('\n').unwrap() + 1;
+            let mut line = 1;
+            let mut col = 0;
+            let mut shortened = 0;
+            for (at, ch) in text[start..].char_indices() {
+                let at = start + at;
+                let prefix = &text[..at];
+                if code_block_start(prefix, Some(&tree)) > 0 {
+                    shortened += 1;
+                }
+                assert_eq!(
+                    call_site_with_tree(prefix, Some(&tree)),
+                    call_site(prefix),
+                    "{prefix}"
+                );
+                assert_eq!(
+                    completion_site_with_tree(&text, line, col, Some(&tree)),
+                    completion_site(&text, line, col),
+                    "{prefix}"
+                );
+                if ch == '\n' {
+                    line += 1;
+                    col = 0;
+                } else {
+                    col += ch.len_utf16() as u32;
+                }
+            }
+            assert!(shortened > 100, "expected a real block, got {shortened}");
+        }
+    }
 
     #[test]
     fn a_multiline_call_tracks_the_receiver_and_the_current_argument() {
@@ -398,9 +723,32 @@ mod tests {
         assert_eq!(site.before_name, "R.");
         assert_eq!(site.active_parameter, 3);
         assert_eq!(site.first_argument, r#""No.,""#);
+        assert_eq!(
+            site.previous_arguments
+                .iter()
+                .map(|r| &text[r.clone()])
+                .collect::<Vec<_>>(),
+            [r#""No.,""#, "Other(A, B)", "Arr[i,j]"]
+        );
         assert_eq!(site.current_argument, "'😺,('");
         assert!(call_site("Old(42;\n  NewName").is_none());
         assert!(call_site("Done(1); // Bad(").is_none());
+    }
+
+    #[test]
+    fn completed_arguments_preserve_source_offsets_and_trim_only_edge_comments() {
+        let text = "Old(A, B); Outer(X, Inner(/* 😀 */ \"A//B\" /* end */, // note\r\n   Get(4, 2) / 2, , /* first\n next */ Fl";
+        let call = call_site(text).unwrap();
+        assert_eq!(call.name, "Inner");
+        assert_eq!(call.active_parameter, 3);
+        assert_eq!(call.first_argument, "\"A//B\"");
+        assert_eq!(&text[call.previous_arguments[1].clone()], "Get(4, 2) / 2");
+        assert!(call.previous_arguments[2].is_empty());
+        assert_eq!(call.current_argument, "Fl");
+        let call = call_site("Outer(Inner(X, Y), /* separator */ ").unwrap();
+        assert_eq!(call.first_argument, "Inner(X, Y)");
+        assert_eq!(call.active_parameter, 1);
+        assert_eq!(call.current_argument, "");
     }
 
     #[test]

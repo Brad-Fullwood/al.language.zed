@@ -957,13 +957,42 @@ fn payload_hash(diagnostics: &[Diagnostic], version: Option<i32>) -> Option<u64>
     Some(hasher.finish())
 }
 
+pub(super) async fn compiled_buffer_is_current(
+    server: &AlServer,
+    uri: &Url,
+    text: &Arc<String>,
+) -> bool {
+    server
+        .semantic_diagnostic_cache
+        .lock()
+        .await
+        .get(uri)
+        .and_then(|cached| cached.compiled_buffer.as_ref())
+        .is_some_and(|buffer| buffer.ptr_eq(&Arc::downgrade(text)))
+}
+
 pub(crate) async fn publish_diagnostics(
     server: &AlServer,
     uri: &Url,
     text: Arc<String>,
     expected_client_version: i32,
 ) {
-    publish_queued_diagnostics(server, uri, text, expected_client_version, false).await;
+    publish_queued_diagnostics(
+        server,
+        uri,
+        text,
+        expected_client_version,
+        FileTrigger::Change,
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum FileTrigger {
+    Open,
+    Change,
+    /// The project compiler will check this exact buffer with its callers.
+    ProjectSave,
 }
 
 pub(crate) async fn publish_queued_diagnostics(
@@ -971,7 +1000,7 @@ pub(crate) async fn publish_queued_diagnostics(
     uri: &Url,
     text: Arc<String>,
     expected_client_version: i32,
-    opening: bool,
+    trigger: FileTrigger,
 ) {
     if server.session.is_cancelled() {
         return;
@@ -1023,7 +1052,7 @@ pub(crate) async fn publish_queued_diagnostics(
         uri,
         &text,
         expected_client_version,
-        if opening {
+        if trigger == FileTrigger::Open {
             FilePass::Opened(diagnostics.clone())
         } else {
             FilePass::Native(diagnostics.clone())
@@ -1039,23 +1068,21 @@ pub(crate) async fn publish_queued_diagnostics(
         return;
     }
 
+    // The queued project pass already includes the transaction rules.
+    if trigger == FileTrigger::ProjectSave {
+        return;
+    }
     schedule_transaction_refresh(server, uri, &text, expected_client_version).await;
 
     // The compiler already sees all project files and open overlays. An
     // initial open should not queue a duplicate compile in front of that
     // pass. Always publish native results first and release every lock
     // before waiting. A failed pass or a later open still needs its own run.
-    if opening && project_scope(&server.workspace).await {
+    if trigger == FileTrigger::Open && project_scope(&server.workspace).await {
         drop(server.project_semantic_running.lock().await);
         if server.session.is_cancelled()
             || !document_snapshot_is_current(server, uri, &text, expected_client_version)
-            || server
-                .semantic_diagnostic_cache
-                .lock()
-                .await
-                .get(uri)
-                .and_then(|cached| cached.compiled_buffer.as_ref())
-                .is_some_and(|buffer| buffer.ptr_eq(&Arc::downgrade(&text)))
+            || compiled_buffer_is_current(server, uri, &text).await
         {
             return;
         }
@@ -1569,70 +1596,86 @@ async fn analyze_file(
     }
 }
 
-/// Work-done progress for the whole-project compiler pass, shown in the
-/// editor's status bar. The first pass on a project loads every dependency's
-/// symbols and takes seconds, and without progress nothing shows it running.
-struct ProjectProgress {
-    token: Option<NumberOrString>,
-}
+/// Progress is optional. Neither an unanswered client request nor a slow
+/// status bar may delay compiler findings, an edit or the next project pass.
+struct ProjectProgress(Option<oneshot::Sender<String>>);
 
 impl ProjectProgress {
-    async fn begin(server: &AlServer) -> Self {
+    fn begin(server: &AlServer) -> Self {
         if !server
             .work_done_progress
             .load(std::sync::atomic::Ordering::Relaxed)
+            || server.session.is_cancelled()
         {
-            return Self { token: None };
+            return Self(None);
         }
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let token = NumberOrString::String(format!(
-            "al-project-analysis-{}",
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        // A client can advertise progress yet leave create unanswered when
-        // a window is opening. Status reporting must never hold up results.
-        let created = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            server
-                .client
+
+        // tower-lsp 0.20 keeps the sender for a client request even if the
+        // waiting future is dropped. A late reply to a timed-out create then
+        // panics inside Pending::insert. Let one task own the entire exchange,
+        // independent of the pass, and bound unanswered requests to one.
+        let Ok(permit) = Arc::clone(&server.project_progress).try_lock_owned() else {
+            return Self(None);
+        };
+        let (finish, mut finished) = oneshot::channel();
+        let client = server.client.clone();
+        let session = server.session.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            // A fast pass needs no status bar and no round trip to the editor.
+            tokio::select! {
+                biased;
+                _ = session.until_cancelled() => return,
+                _ = &mut finished => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+            }
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let token = NumberOrString::String(format!(
+                "al-project-analysis-{}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            // Once sent, always drain the reply, even during shutdown.
+            let created = client
                 .send_request::<request::WorkDoneProgressCreate>(WorkDoneProgressCreateParams {
                     token: token.clone(),
-                }),
-        )
-        .await;
-        if !matches!(created, Ok(Ok(()))) {
-            return Self { token: None };
-        }
-        server
-            .client
-            .send_notification::<notification::Progress>(ProgressParams {
-                token: token.clone(),
-                value: ProgressParamsValue::WorkDone(WorkDoneProgress::Begin(
-                    WorkDoneProgressBegin {
-                        title: "AL compiler".to_string(),
-                        cancellable: Some(false),
-                        message: Some("Analyzing the project".to_string()),
-                        percentage: None,
-                    },
-                )),
-            })
-            .await;
-        Self { token: Some(token) }
+                })
+                .await;
+            if created.is_err() || session.is_cancelled() {
+                return;
+            }
+            client
+                .send_notification::<notification::Progress>(ProgressParams {
+                    token: token.clone(),
+                    value: ProgressParamsValue::WorkDone(WorkDoneProgress::Begin(
+                        WorkDoneProgressBegin {
+                            title: "AL compiler".to_string(),
+                            cancellable: Some(false),
+                            message: Some("Analyzing the project".to_string()),
+                            percentage: None,
+                        },
+                    )),
+                })
+                .await;
+            // Dropping an interrupted pass also ends a visible indicator.
+            let message = finished.await.ok();
+            if !session.is_cancelled() {
+                client
+                    .send_notification::<notification::Progress>(ProgressParams {
+                        token,
+                        value: ProgressParamsValue::WorkDone(WorkDoneProgress::End(
+                            WorkDoneProgressEnd { message },
+                        )),
+                    })
+                    .await;
+            }
+        });
+        Self(Some(finish))
     }
 
-    async fn end(self, server: &AlServer, message: &str) {
-        let Some(token) = self.token else {
-            return;
-        };
-        server
-            .client
-            .send_notification::<notification::Progress>(ProgressParams {
-                token,
-                value: ProgressParamsValue::WorkDone(WorkDoneProgress::End(WorkDoneProgressEnd {
-                    message: Some(message.to_string()),
-                })),
-            })
-            .await;
+    fn end(self, message: impl Into<String>) {
+        if let Some(finish) = self.0 {
+            let _ = finish.send(message.into());
+        }
     }
 }
 
@@ -1670,7 +1713,7 @@ async fn project_request(
     })
 }
 
-fn project_analysis_enabled(config: &al_project::config::AlConfig) -> bool {
+pub(super) fn project_analysis_enabled(config: &al_project::config::AlConfig) -> bool {
     config.diagnostics_scope == al_project::config::DiagnosticsScope::Project
         && config.enable_code_analysis
         && config.background_code_analysis
@@ -1928,32 +1971,34 @@ impl StartupPass {
 /// the findings a build reports, as the Problems list of VS Code shows them.
 /// It runs only with `diagnosticsScope: "project"`. An open file whose text
 /// changed after the pass read it keeps its own newer findings.
+/// Returns true when the project reports were published. A save uses
+/// that answer to fall back to per-file analysis if the project pass failed.
 pub(crate) async fn run_project_semantic_analysis(
     server: &AlServer,
     startup: Option<oneshot::Sender<()>>,
-) {
+) -> bool {
     server.refresh_trust().await;
     let config = server.workspace.config.read().await.clone();
     if !project_analysis_enabled(&config) {
-        return;
+        return false;
     }
     if server.await_semantic_workspace().await.is_err() || server.session.is_cancelled() {
-        return;
+        return false;
     }
     let packages = server.workspace.package_revision();
     let Some(project) = server.workspace.project.read().await.clone() else {
-        return;
+        return false;
     };
     let Some(toolchain) = server.workspace.toolchain.read().await.clone() else {
-        return;
+        return false;
     };
     let Some(snapshot) = CompilationSnapshot::read(server, &project.root, packages, config).await
     else {
-        return;
+        return false;
     };
     // The per-file pass reports broken analyzer settings on the open file.
     let Some(request) = project_request(server, &project, &toolchain, &snapshot).await else {
-        return;
+        return false;
     };
 
     let started = std::time::Instant::now();
@@ -1984,20 +2029,16 @@ pub(crate) async fn run_project_semantic_analysis(
             bridge.analyze_project(request.clone()).await,
         ))
     };
-    let (progress, saved, outcome) = tokio::join!(progress, previous, compiler);
+    let (saved, outcome) = tokio::join!(previous, compiler);
     let Some((bridge_generation, outcome)) = outcome else {
-        progress
-            .end(server, "The AL compiler is not available.")
-            .await;
-        return;
+        progress.end("The AL compiler is not available.");
+        return false;
     };
     let entries = match outcome {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(%error, "project semantic analysis failed");
-            progress
-                .end(server, "The AL compiler pass failed. See the log.")
-                .await;
+            progress.end("The AL compiler pass failed. See the log.");
             // Restarted for the same errors as in the per-file pass.
             if al_workspace::restart_can_help(&error) {
                 if let Err(restart_error) =
@@ -2007,27 +2048,22 @@ pub(crate) async fn run_project_semantic_analysis(
                     tracing::warn!(error = %restart_error, "semantic bridge restart failed");
                 }
             }
-            return;
+            return false;
         }
     };
     if !snapshot.apply(server, &entries, None).await {
-        progress.end(server, "AL project inputs changed.").await;
-        return;
+        progress.end("AL project inputs changed.");
+        return false;
     }
-    progress
-        .end(
-            server,
-            &format!(
-                "{} in {:.1} s",
-                if entries.len() == 1 {
-                    "1 finding".to_string()
-                } else {
-                    format!("{} findings", entries.len())
-                },
-                started.elapsed().as_secs_f64()
-            ),
-        )
-        .await;
+    progress.end(format!(
+        "{} in {:.1} s",
+        if entries.len() == 1 {
+            "1 finding".to_string()
+        } else {
+            format!("{} findings", entries.len())
+        },
+        started.elapsed().as_secs_f64()
+    ));
     tracing::info!(
         findings = entries.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -2047,12 +2083,12 @@ pub(crate) async fn run_project_semantic_analysis(
         saved.as_ref().map(|_| &mut native),
     )
     .await;
-    let Some(saved) = saved else { return };
+    let Some(saved) = saved else { return published };
     if !published
         || server.workspace.generation_revision() != snapshot.revision
         || server.session.is_cancelled()
     {
-        return;
+        return published;
     }
     let config = snapshot.config;
     let index = Arc::clone(&server.workspace.file_index);
@@ -2075,6 +2111,7 @@ pub(crate) async fn run_project_semantic_analysis(
         }
     })
     .await;
+    published
 }
 
 /// Compiler results are valid only for the project settings, package set
@@ -2684,6 +2721,10 @@ mod merge_tests {
 #[cfg(test)]
 #[path = "diagnostics_review_tests.rs"]
 mod diagnostics_review_tests;
+
+#[cfg(test)]
+#[path = "diagnostics_progress_tests.rs"]
+mod diagnostics_progress_tests;
 
 #[cfg(test)]
 mod tests {

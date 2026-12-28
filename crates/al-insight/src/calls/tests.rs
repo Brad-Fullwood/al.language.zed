@@ -1033,24 +1033,69 @@ end;
 }
 
 #[test]
-fn parse_subscriber_target_is_case_insensitive() {
-    // Regression: prior code used `name == "EventSubscriber"` which silently
-    // dropped lower/mixed-case attribute spellings — AL is case-insensitive.
-    let attrs = vec![(
-        "eventsubscriber".to_string(),
-        r#"(ObjectType::Codeunit, Codeunit::"Sales-Post", 'OnAfterPost')"#.to_string(),
-    )];
-    let (obj, ev) = parse_subscriber_target_from_attrs(&attrs);
-    assert_eq!(obj, "Sales-Post");
-    assert_eq!(ev, "OnAfterPost");
+fn subscriber_arguments_follow_syntax_even_with_nested_comments_and_quotes() {
+    let (insight, _) = build_resolved_call_graph(&[
+        (
+            "/ws/Hubs.al",
+            r#"namespace Harvest.Test;
+codeunit 50113 "Delivery, Hub" {
+    [IntegrationEvent(false, false)]
+    local procedure "On Year's End"() begin end;
+}"#,
+        ),
+        (
+            "/ws/Handlers.al",
+            r#"namespace Harvest.Test;
+codeunit 50114 Listeners {
+    [eventsubscriber(ObjectType::Codeunit, // historical, name
+        Codeunit::Harvest.Test./* name, number */ "Delivery, Hub", 'On Year''s End', '', false, false)]
+    local procedure WithComment() begin end;
+    [EVENTSUBSCRIBER(ObjectType::Codeunit, 50113, 'On Year''s End', '', false, false)]
+    local procedure ById() begin end;
+}"#,
+        ),
+    ]);
+    let rows = crate::discovery::subscribers_of(&insight, "");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in rows {
+        assert_eq!(row.target_object, "Delivery, Hub", "{row:?}");
+        assert_eq!(row.target_event, "On Year's End", "{row:?}");
+        assert!(row.resolved, "{row:?}");
+    }
+}
 
-    let attrs = vec![(
-        "EVENTSUBSCRIBER".to_string(),
-        r#"(ObjectType::Codeunit, Codeunit::"Foo", 'OnX')"#.to_string(),
-    )];
-    let (obj, ev) = parse_subscriber_target_from_attrs(&attrs);
-    assert_eq!(obj, "Foo");
-    assert_eq!(ev, "OnX");
+#[test]
+fn subscriber_distinguishes_a_numeric_object_name_from_an_id() {
+    let (graph, _) = build_resolved_call_graph(&[
+        (
+            "/ws/Named.al",
+            r#"codeunit 50112 "50113" {
+    [IntegrationEvent(false, false)]
+    local procedure OnNamed() begin end;
+}"#,
+        ),
+        (
+            "/ws/Numbered.al",
+            r#"codeunit 50113 Dispatcher {
+    [IntegrationEvent(false, false)]
+    local procedure OnNumbered() begin end;
+}"#,
+        ),
+        (
+            "/ws/Handlers.al",
+            r#"codeunit 50114 Listeners {
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"50113", 'OnNamed', '', false, false)]
+    local procedure ByName() begin end;
+    [EventSubscriber(ObjectType::Codeunit, 50113, 'OnNumbered', '', false, false)]
+    local procedure ByNumber() begin end;
+}"#,
+        ),
+    ]);
+    let rows = crate::discovery::subscribers_of(&graph, "");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].target_object, "50113", "{rows:?}");
+    assert_eq!(rows[1].target_object, "Dispatcher", "{rows:?}");
+    assert!(rows.iter().all(|row| row.resolved), "{rows:?}");
 }
 
 /// Each scored object holds the parse the file index holds, not a copy of
@@ -2225,4 +2270,187 @@ fn call_sites_include_keyword_names_indexes_and_lists() {
         .collect();
     names.sort();
     assert_eq!(names, ["Code", "Index", "Mgt.Two", "One", "Third"]);
+}
+
+#[test]
+fn explicit_page_calls_prefer_visible_source_table_methods() {
+    let (insight, cg) = build_resolved_call_graph(&[(
+        "/ws/Calls.al",
+        r#"
+table 50100 "Parcel Box"
+{
+    fields { field(1; Id; Integer) { } }
+    procedure SaveValue() begin end;
+    procedure "Save Quoted"() begin end;
+    procedure Shadowed() begin end;
+    procedure OnSaved() begin end;
+    procedure Message() begin end;
+    procedure Reset() begin end;
+    local procedure PrivateValue() begin end;
+}
+codeunit 50101 "Parcel Box" { procedure SaveValue() begin end; }
+page 50102 Card
+{
+    SourceTable = "Parcel Box";
+    procedure Hidden(SaveValue: Integer) begin SaveValue(); end;
+    procedure Caller()
+    begin
+        SaveValue();
+        "save quoted"();
+        Shadowed();
+        OnSaved();
+        Message('test');
+        Reset();
+        PrivateValue();
+    end;
+    local procedure Shadowed() begin end;
+    [IntegrationEvent(false, false)]
+    local procedure OnSaved() begin end;
+}
+page 50103 Blank { procedure Unbound() begin SaveValue(); end; }
+#pragma implicitwith disable
+page 50104 Disabled
+{
+    SourceTable = "Parcel Box";
+    procedure DisabledCall() begin SaveValue(); end;
+    procedure Qualified() begin Rec.SaveValue(); end;
+}
+"#,
+    )]);
+    let caller = proc_node(&insight, ObjectKind::Page, "Card", "Caller");
+    let callees = callee_ids(&cg, caller);
+    let save = proc_node(&insight, ObjectKind::Table, "Parcel Box", "SaveValue");
+    let quoted = proc_node(&insight, ObjectKind::Table, "Parcel Box", "Save Quoted");
+    let shadow = proc_node(&insight, ObjectKind::Table, "Parcel Box", "Shadowed");
+    let event = proc_node(&insight, ObjectKind::Table, "Parcel Box", "OnSaved");
+    assert_eq!(callees.len(), 4, "{callees:?}");
+    for expected in [save, quoted, shadow, event] {
+        assert!(callees.contains(&expected), "missing {expected:?}");
+    }
+    let mut callers = callers_named(&cg, &insight, save);
+    callers.sort();
+    assert_eq!(callers, ["Caller", "Hidden", "Qualified"]);
+}
+
+#[test]
+fn explicit_page_calls_do_not_guess_between_tables_or_extensions() {
+    let (insight, cg) = build_resolved_call_graph(&[
+        ("/ws/A.al", "table 50100 Parcel { procedure SaveValue() begin end; }"),
+        ("/ws/B.al", "table 50101 Parcel { procedure SaveValue() begin end; }"),
+        ("/ws/C.al", "page 50102 Card { SourceTable = Parcel; procedure Caller() begin SaveValue(); end; }"),
+        ("/ws/D.al", "table 50103 Box { fields { field(1; Id; Integer) { } } }"),
+        ("/ws/E.al", "tableextension 50104 FirstBox extends Box { procedure SaveValue() begin end; procedure UniqueValue() begin end; }"),
+        ("/ws/F.al", "tableextension 50105 SecondBox extends Box { procedure SaveValue() begin end; }"),
+        ("/ws/G.al", "page 50106 BoxCard { SourceTable = Box; procedure SaveBox() begin SaveValue(); UniqueValue(); end; }"),
+    ]);
+    let caller = proc_node(&insight, ObjectKind::Page, "Card", "Caller");
+    assert!(callee_ids(&cg, caller).is_empty());
+    let save_box = proc_node(&insight, ObjectKind::Page, "BoxCard", "SaveBox");
+    let unique = proc_node(
+        &insight,
+        ObjectKind::TableExtension,
+        "FirstBox",
+        "UniqueValue",
+    );
+    assert_eq!(callee_ids(&cg, save_box), [unique]);
+}
+
+#[test]
+fn explicit_page_calls_respect_with_directives_receivers_and_field_expressions() {
+    let (insight, cg) = build_resolved_call_graph(&[(
+        "/ws/Scope.al",
+        r#"
+table 50100 Parcel
+{
+    fields { field(1; Id; Integer) { } }
+    procedure Priority(): Date begin end;
+    procedure GetValue(): Integer begin end;
+    procedure Touch() begin end;
+    procedure OnSaved() begin end;
+}
+table 50101 OtherB { procedure Touch() begin end; procedure GetValue(): Integer begin end; }
+page 50105 IndexedCard
+{
+    SourceTable = Parcel;
+    layout { area(Content) { field(Shown; Other[1].GetValue()) { } } }
+    var Other: array[2] of Record OtherB;
+}
+page 50102 Card
+{
+    SourceTable = Parcel;
+    layout { area(Content) { field(Shown; GetValue()) { } } }
+    procedure Priority(): Boolean begin end;
+    procedure EnabledCall() begin Priority(); end;
+    procedure ExplicitPage() begin this.Priority(); end;
+    procedure OtherOnly()
+    var B: Record OtherB;
+    begin
+        with B do Touch();
+    end;
+    procedure Both()
+    var B: Record OtherB;
+    begin
+        with B do Touch();
+        Touch();
+    end;
+}
+pageextension 50103 Extra extends Card { procedure ExtensionCall() begin Priority(); end; }
+#pragma implicitwith disable
+page 50104 Disabled
+{
+    SourceTable = Parcel;
+    layout { area(Content) { field(Shown; GetValue()) { } } }
+    procedure Priority(): Boolean begin end;
+    procedure DisabledCall() begin Priority(); OnSaved(); end;
+    procedure ExplicitRecord() begin Rec.Priority(); end;
+    [IntegrationEvent(false, false)]
+    local procedure OnSaved() begin end;
+}
+"#,
+    )]);
+    let callers = |kind, object: &str, method: &str| {
+        let mut names = callers_named(&cg, &insight, proc_node(&insight, kind, object, method));
+        names.sort();
+        names
+    };
+    assert_eq!(
+        callers(ObjectKind::Table, "Parcel", "Priority"),
+        ["EnabledCall", "ExplicitRecord", "ExtensionCall"]
+    );
+    assert_eq!(
+        callers(ObjectKind::Page, "Card", "Priority"),
+        ["ExplicitPage"]
+    );
+    assert_eq!(
+        callers(ObjectKind::Page, "Disabled", "Priority"),
+        ["DisabledCall"]
+    );
+    assert_eq!(callers(ObjectKind::Table, "Parcel", "Touch"), ["Both"]);
+    assert_eq!(callers(ObjectKind::Table, "Parcel", "GetValue"), ["Card"]);
+    assert!(callers(ObjectKind::Table, "Parcel", "OnSaved").is_empty());
+    let event = CallGraph::node_id_for(
+        &insight,
+        &NodeKey::Event(ObjectKind::Page, "disabled".into(), "onsaved".into()),
+    )
+    .unwrap();
+    assert_eq!(callers_named(&cg, &insight, event), ["DisabledCall"]);
+}
+
+#[test]
+fn explicit_page_calls_keep_conditional_pragmas_in_package_summaries() {
+    let source = r#"#pragma implicitwith disable
+#if ENABLED
+#pragma implicitwith enable
+#endif
+page 50100 Card { SourceTable = Parcel; procedure RunIt() begin SaveValue(); end; }
+"#;
+    for (symbols, expected) in [(vec![], vec![]), (vec!["ENABLED".to_owned()], vec![0usize])] {
+        let parsed = al_syntax::AlParser::parse_quick_with_symbols(source, &symbols);
+        let summary =
+            SourceFileSummary::from_tree_with_symbols("Card.al", &parsed.tree, source, &symbols);
+        let json = serde_json::to_vec(&summary).unwrap();
+        let decoded: SourceFileSummary = serde_json::from_slice(&json).unwrap();
+        let calls = &decoded.objects[0].calls.get("runit").unwrap()[0];
+        assert_eq!(calls.implicit_calls.as_ref(), expected.as_slice());
+    }
 }

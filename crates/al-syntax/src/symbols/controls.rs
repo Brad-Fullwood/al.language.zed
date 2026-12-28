@@ -83,10 +83,10 @@ pub(super) fn try_extract_page_control(
         sibling = sib.next_sibling();
     }
 
-    let name = if let Some(paren) = paren_node {
-        extract_control_name(paren, source)
+    let (name, selection) = if let Some(paren) = paren_node {
+        extract_control_name(paren, source, kw_text)
     } else {
-        kw_text.to_string()
+        (kw_text.to_string(), kw_node.range())
     };
 
     let sym_kind = control_keyword_to_symbol_kind(kw_text);
@@ -102,9 +102,7 @@ pub(super) fn try_extract_page_control(
         source,
     );
 
-    let selection_range = paren_node
-        .map(|p| ts_range_to_lsp(&p.range(), source))
-        .unwrap_or(ts_range_to_lsp(&kw_node.range(), source));
+    let selection_range = ts_range_to_lsp(&selection, source);
 
     // Extract children from the body braced_block. The helper folds in the
     // raw-trigger pass inline
@@ -129,23 +127,43 @@ pub(super) fn try_extract_page_control(
     })
 }
 
-/// Extract the control name from a parenthesized block like (Content), (Records), ("Entry No."; Rec."Entry No.").
-pub(super) fn extract_control_name(paren: Node, source: &[u8]) -> String {
+/// The grammar exposes flat header tokens. Read only the declared name
+/// slot so a missing name cannot turn the source or type into the symbol.
+pub(super) fn control_name_token(
+    paren: Node,
+    source: &[u8],
+    keyword: &str,
+) -> Option<(String, tree_sitter::Range)> {
     let mut cursor = paren.walk();
-    for child in paren.children(&mut cursor) {
-        match child.kind() {
-            "identifier" | "quoted_identifier" | "string" | "name" | "name_or_keyword" => {
-                if let Ok(text) = child.utf8_text(source) {
-                    return crate::clean_identifier(text);
-                }
-            }
-            _ => {}
+    let mut tokens = paren
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    let first = tokens.next()?;
+    let name = if first.kind() == "integer" && keyword.eq_ignore_ascii_case("field") {
+        if tokens.next()?.kind() != "semicolon" {
+            return None;
         }
+        tokens.next()?
+    } else {
+        first
+    };
+    // As in binding::section_source, Code can be a control_keyword here.
+    if !crate::binding::is_name_node(name) && !matches!(name.kind(), "control_keyword" | "string") {
+        return None;
     }
-    paren
-        .utf8_text(source)
-        .map(|t| t.trim_matches(|c| c == '(' || c == ')').trim().to_string())
-        .unwrap_or_default()
+    Some((crate::node_text_clean(name, source)?, name.range()))
+}
+
+fn extract_control_name(paren: Node, source: &[u8], keyword: &str) -> (String, tree_sitter::Range) {
+    control_name_token(paren, source, keyword).unwrap_or_else(|| {
+        let text = paren.utf8_text(source).unwrap_or_default();
+        (
+            text.trim_matches(|c| c == '(' || c == ')')
+                .trim()
+                .to_string(),
+            paren.range(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -234,8 +252,7 @@ mod tests {
     #[test]
     fn test_page_field_without_integer_id_uses_first_identifier() {
         // A page field `field("Caption"; Rec.Foo)` has no integer ID before the
-        // first semicolon. extract_field_name_from_paren must fall through to
-        // the "no-semicolon-yet" identifier branch and use the first token.
+        // first semicolon, so its first identifier is the control name.
         let src = r#"page 50100 "P"
 {
     layout
@@ -303,6 +320,73 @@ mod tests {
     }
 
     #[test]
+    fn contextual_names_stop_before_the_source_or_type() {
+        let src = r#"page 50103 Contextual
+{
+    layout { area(Content) {
+field(Code; Rec.Code) { }
+field(/* ; */ "Quoted; Name"; Rec.Other) { }
+    } }
+    actions { area(Processing) {
+action(/* 🚀 */ Code) { }
+    } }
+}
+table 50104 ContextTable
+{
+    fields {
+field(/* ; */ 1 /* ID */; /* 🚀 */ Code; Text[10]) { }
+    }
+}"#;
+        let symbols = parse_symbols(src);
+        let page = symbols[0].children.as_ref().unwrap();
+        let fields = page[0].children.as_ref().unwrap()[0]
+            .children
+            .as_ref()
+            .unwrap();
+        let action = &page[1].children.as_ref().unwrap()[0]
+            .children
+            .as_ref()
+            .unwrap()[0];
+        let table_field = &symbols[1].children.as_ref().unwrap()[0]
+            .children
+            .as_ref()
+            .unwrap()[0];
+        for (sym, name, kind, line, start, end) in [
+            (&fields[0], "Code", SymbolKind::Field, 3, 6, 10),
+            (&fields[1], "Quoted; Name", SymbolKind::Field, 4, 14, 28),
+            (action, "Code", SymbolKind::Event, 7, 16, 20),
+            (table_field, "Code", SymbolKind::Field, 13, 35, 39),
+        ] {
+            assert_eq!(sym.name, name);
+            assert_eq!(sym.kind, kind);
+            let selection = sym.selection_range;
+            assert_eq!(
+                (selection.start.line, selection.start.character),
+                (line, start)
+            );
+            assert_eq!((selection.end.line, selection.end.character), (line, end));
+        }
+    }
+
+    #[test]
+    fn incomplete_headers_do_not_borrow_a_later_name() {
+        for args in [
+            "; Rec.Other",
+            "1; /* missing */ ; CustomType",
+            "1 MissingSeparator; Text",
+        ] {
+            let (tree, src) = parse_tree(&format!(
+                "table 50100 T {{ fields {{ field({args}) {{ }} }} }}"
+            ));
+            let paren = find_node_of_kind(tree.root_node(), "parenthesized_block").unwrap();
+            assert!(
+                control_name_token(paren, src.as_bytes(), "field").is_none(),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
     fn test_extract_control_name_from_paren_and_fallback() {
         // Quoted name inside the paren is unquoted: field("Cust Name"; ...).
         let (tree, src) = parse_tree(
@@ -315,7 +399,7 @@ mod tests {
             .and_then(find_parenthesized_block)
             .expect("field parenthesized_block");
         assert_eq!(
-            extract_control_name(field_paren, src.as_bytes()),
+            extract_control_name(field_paren, src.as_bytes(), "field").0,
             "Cust Name",
             "quoted control name must be unquoted"
         );
@@ -324,7 +408,10 @@ mod tests {
             .and_then(|kw| kw.parent())
             .and_then(find_parenthesized_block)
             .expect("area parenthesized_block");
-        assert_eq!(extract_control_name(area_paren, src.as_bytes()), "Content");
+        assert_eq!(
+            extract_control_name(area_paren, src.as_bytes(), "area").0,
+            "Content"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod bridge;
 pub mod cache;
 pub(crate) mod host;
 pub mod lifecycle;
+pub mod toolchain;
 
 pub use bridge::{
     AnalyzeProjectRequest, AnalyzeRequest, BridgeHost, BuiltinMethod, BuiltinType, CallState,

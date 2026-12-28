@@ -5,6 +5,7 @@ mod controls;
 mod kinds;
 mod labels;
 mod object;
+mod reuse;
 mod section;
 mod variables;
 
@@ -21,6 +22,8 @@ pub(crate) const MAX_SYMBOL_DEPTH: usize = 64;
 
 use crate::types::SyntaxDocumentSymbol as DocumentSymbol;
 use object::{extract_namespace_symbol, extract_object_symbol};
+pub use reuse::extract_document_symbols_after_edit;
+use reuse::PreviousCallables;
 use tracing::debug;
 use tree_sitter::{Node, Tree};
 
@@ -45,18 +48,28 @@ pub fn extract_document_symbols(tree: &Tree, text: &str) -> Vec<DocumentSymbol> 
 /// `root` may itself be an `object_declaration`, which is how a caller holding
 /// one object of a multi-object file asks for that object's symbols alone.
 pub fn extract_document_symbols_under(root: Node<'_>, text: &str) -> Vec<DocumentSymbol> {
+    extract_symbols(root, text, &PreviousCallables::default())
+}
+
+fn extract_symbols(
+    root: Node<'_>,
+    text: &str,
+    previous: &PreviousCallables<'_>,
+) -> Vec<DocumentSymbol> {
     let source = text.as_bytes();
     let mut symbols = Vec::new();
 
     if root.kind() == "object_declaration" {
-        return extract_object_symbol(root, source).into_iter().collect();
+        return extract_object_symbol(root, source, previous)
+            .into_iter()
+            .collect();
     }
 
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
             "object_declaration" => {
-                if let Some(sym) = extract_object_symbol(child, source) {
+                if let Some(sym) = extract_object_symbol(child, source, previous) {
                     symbols.push(sym);
                 }
             }

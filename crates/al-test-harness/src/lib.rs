@@ -35,14 +35,27 @@
 //! ```
 
 mod daemon_reaper;
+mod edits;
 mod protocol;
 mod test_env;
 
 pub use daemon_reaper::{reap_tracked_daemons, track_project_daemon};
 pub use test_env::isolate as isolate_test_environment;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+
+/// The connected work order objects used in editor and compiler tests.
+pub const WORK_ORDER_FILES: [&str; 8] = [
+    "src/WorkOrderStaging.Table.al",
+    "src/WorkOrderStatus.Enum.al",
+    "src/WorkOrderAction.Enum.al",
+    "src/WorkOrderHelper.Codeunit.al",
+    "src/WorkOrderPostTask.Codeunit.al",
+    "src/WorkOrderProcessStaging.Report.al",
+    "src/WorkOrderStagingList.Page.al",
+    "src/WorkOrderTest.PermissionSet.al",
+];
 
 /// Return the path to the bundled test AL project.
 ///
@@ -74,6 +87,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::{mpsc, Mutex};
 
+pub use edits::apply_edits;
 pub use protocol::*;
 
 /// Crates no spawned binary links, so editing them cannot make one stale:
@@ -231,42 +245,26 @@ fn target_dirs(workspace_root: &Path) -> Vec<(PathBuf, &'static str)> {
         .collect()
 }
 
-fn find_binary() -> PathBuf {
-    // Every test that starts a binary asks for its path first, so this is
-    // where the process gets its private XDG directories.
+/// Locate a workspace executable. Explicit pins let paired editor and CLI
+/// comparisons use a saved build even while Cargo produces another one.
+pub fn workspace_binary(name: &str) -> PathBuf {
     test_env::isolate();
-    // Explicit override wins. The harness starts al-lsp as a subprocess, so a
-    // coverage run must point this at its instrumented build for that process to
-    // be counted; CI / Zed packaging can also pin an exact path here.
-    if let Some(path) = std::env::var_os("AL_LSP_BIN") {
+    resolve_workspace_binary(name, |key| std::env::var_os(key))
+}
+
+fn resolve_workspace_binary(
+    name: &str,
+    env: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
+    let pin = match name {
+        "al-lsp" => Some("AL_LSP_BIN"),
+        "al-explorer" => Some("AL_EXPLORER_BIN"),
+        _ => None,
+    };
+    if let Some(path) = pin.and_then(env) {
         return PathBuf::from(path);
     }
 
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let workspace_root = PathBuf::from(manifest_dir)
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-
-    let binary_name = format!("al-lsp{}", std::env::consts::EXE_SUFFIX);
-    for (target, profile) in target_dirs(&workspace_root) {
-        let candidate = target.join(profile).join(&binary_name);
-        if candidate.exists() {
-            assert_binary_is_current(&candidate, &workspace_root);
-            return candidate;
-        }
-    }
-
-    PathBuf::from(binary_name)
-}
-
-/// Locate a built workspace binary by name — `target/debug` then
-/// `target/release`, falling back to the bare name (PATH lookup). Used by the
-/// e2e smoke tests that spawn `al-lsp mcp` and `al-explorer` as subprocesses.
-pub fn workspace_binary(name: &str) -> PathBuf {
-    test_env::isolate();
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -287,16 +285,17 @@ pub fn workspace_binary(name: &str) -> PathBuf {
 /// Path to the built `al-lsp` binary (honors the `AL_LSP_BIN` override used by
 /// coverage runs).
 pub fn al_lsp_binary() -> PathBuf {
-    find_binary()
+    workspace_binary("al-lsp")
 }
 
-/// Path to the built `al-explorer` CLI/TUI binary.
+/// Path to the CLI/TUI. AL_EXPLORER_BIN pins the executable whose sibling
+/// al-lsp will serve CLI requests.
 pub fn al_explorer_binary() -> PathBuf {
     workspace_binary("al-explorer")
 }
 
 /// Stop any daemon already serving `project_dir`, so the next CLI call starts a
-/// fresh one from the current `target/debug/al-lsp`.
+/// fresh one from the selected CLI build.
 ///
 /// The daemon is a per-project singleton that outlives the test that started
 /// it. Without this, a test whose result depends on how `al-lsp` was *built* —
@@ -315,6 +314,12 @@ pub fn stop_project_daemon(project_dir: &Path) -> bool {
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
+}
+
+fn lsp_range(range: std::ops::Range<(u32, u32)>) -> Value {
+    let position =
+        |(line, character): (u32, u32)| serde_json::json!({ "line": line, "character": character });
+    serde_json::json!({ "start": position(range.start), "end": position(range.end) })
 }
 
 fn response_array(method: &str, result: Value) -> Vec<Value> {
@@ -337,7 +342,7 @@ pub struct LspClient {
     pending: Arc<Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>>,
     notifications: mpsc::Receiver<(String, Value)>,
     /// Notifications consumed by internal waits that should still be visible to tests.
-    buffered_notifications: Vec<(String, Value)>,
+    buffered_notifications: VecDeque<(String, Value)>,
     root_path: PathBuf,
     open_docs: HashMap<String, i32>, // uri -> version
     /// The button pressed on a message that offers it, see [`press`](Self::press).
@@ -370,8 +375,85 @@ impl LspClient {
         snippet_support: bool,
         env: &[(&str, &std::ffi::OsStr)],
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let binary = find_binary();
-        let root_path = project_root.as_ref().to_path_buf();
+        let mut client = Self::spawn_without_index_wait(project_root, snippet_support, env).await?;
+        client.wait_for_workspace().await?;
+        Ok(client)
+    }
+
+    /// Return immediately after sending `initialized`, so the client can
+    /// send didOpen and type while the project index is being built.
+    pub async fn spawn_without_index_wait(
+        project_root: impl AsRef<Path>,
+        snippet_support: bool,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let capabilities = serde_json::json!({
+            "window": {
+                "workDoneProgress": true,
+                "showMessage": { "messageActionItem": { "additionalPropertiesSupport": true } },
+                "showDocument": { "support": true }
+            },
+            "textDocument": {
+                "hover": { "contentFormat": ["markdown", "plaintext"] },
+                "completion": { "completionItem": { "snippetSupport": snippet_support } },
+                "definition": {},
+                "references": {},
+                "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                "formatting": {},
+                "semanticTokens": {
+                    "requests": { "full": true },
+                    "tokenTypes": [
+                        "keyword", "type", "string", "number", "comment",
+                        "operator", "property", "variable", "function",
+                        "parameter", "enumMember", "namespace"
+                    ],
+                    "tokenModifiers": [],
+                    "formats": ["relative"]
+                },
+                "rename": { "prepareSupport": true },
+                "codeAction": {},
+                "signatureHelp": {},
+                "inlayHint": {},
+                "foldingRange": {}
+            },
+            "workspace": {
+                "workspaceFolders": true,
+                "symbol": {}
+            }
+        });
+        Self::spawn_with_capabilities(project_root, capabilities, env, Value::Null).await
+    }
+
+    /// Replay the capabilities from an isolated Zed 1.33 initialize
+    /// request. As in the editor, a file can open immediately, before
+    /// workspace indexing finishes. The fixture contains no project paths.
+    pub async fn spawn_zed(
+        project_root: impl AsRef<Path>,
+        options: Value,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::spawn_zed_with_env(project_root, options, &[]).await
+    }
+
+    /// Override just the child environment, for example to simulate the
+    /// first editor launch after installing a compiler in a custom location.
+    pub async fn spawn_zed_with_env(
+        project_root: impl AsRef<Path>,
+        options: Value,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let capabilities =
+            serde_json::from_str(include_str!("../data/zed-1.33-capabilities.json"))?;
+        Self::spawn_with_capabilities(project_root, capabilities, env, options).await
+    }
+
+    async fn spawn_with_capabilities(
+        project_root: impl AsRef<Path>,
+        capabilities: Value,
+        env: &[(&str, &std::ffi::OsStr)],
+        options: Value,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let binary = al_lsp_binary();
+        let root_path = std::path::absolute(project_root.as_ref())?;
 
         tracing::info!(binary = %binary.display(), root = %root_path.display(), "spawning al-lsp");
 
@@ -399,7 +481,7 @@ impl LspClient {
 
         let mut client = Self::from_transport(stdin, BufReader::new(stdout), child, root_path);
 
-        client.initialize_result = client.initialize(snippet_support).await?;
+        client.initialize_result = client.initialize(capabilities, options).await?;
         Ok(client)
     }
 
@@ -434,7 +516,7 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             pending,
             notifications: notif_rx,
-            buffered_notifications: Vec::new(),
+            buffered_notifications: VecDeque::new(),
             root_path,
             open_docs: HashMap::new(),
             button: None,
@@ -444,106 +526,56 @@ impl LspClient {
 
     async fn initialize(
         &mut self,
-        snippet_support: bool,
+        capabilities: Value,
+        options: Value,
     ) -> Result<Value, Box<dyn std::error::Error>> {
-        let root_uri = format!("file://{}", self.root_path.display());
-        let params = serde_json::json!({
+        let root_uri = self.file_uri("");
+        let mut params = serde_json::json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
-            "capabilities": {
-                "textDocument": {
-                    "hover": { "contentFormat": ["markdown", "plaintext"] },
-                    "completion": { "completionItem": { "snippetSupport": snippet_support } },
-                    "definition": {},
-                    "references": {},
-                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
-                    "formatting": {},
-                    "semanticTokens": {
-                        "requests": { "full": true },
-                        "tokenTypes": [
-                            "keyword", "type", "string", "number", "comment",
-                            "operator", "property", "variable", "function",
-                            "parameter", "enumMember", "namespace"
-                        ],
-                        "tokenModifiers": [],
-                        "formats": ["relative"]
-                    },
-                    "rename": { "prepareSupport": true },
-                    "codeAction": {},
-                    "signatureHelp": {},
-                    "inlayHint": {},
-                    "foldingRange": {}
-                },
-                "workspace": {
-                    "workspaceFolders": true,
-                    "symbol": {}
-                }
-            },
+            "capabilities": capabilities,
             "workspaceFolders": [{
                 "uri": root_uri,
                 "name": self.root_path.file_name().and_then(|n| n.to_str()).unwrap_or("project")
             }]
         });
 
+        if !options.is_null() {
+            params["initializationOptions"] = options;
+        }
         let result = self.request("initialize", params).await?;
 
         // Send initialized notification — triggers async workspace init
         self.notify("initialized", serde_json::json!({})).await?;
 
-        // Wait for workspace initialization by polling workspace/symbol.
-        // The server loads packages asynchronously; completions/hover won't work
-        // until symbols are available. We probe until we get results or timeout.
-        //
-        // Timeout is configurable via `AL_TEST_INIT_TIMEOUT` (seconds). Defaults to
-        // 60s — large AL projects with many .app dependencies can take >30s to index.
-        let init_timeout_secs = std::env::var("AL_TEST_INIT_TIMEOUT")
+        Ok(result)
+    }
+
+    /// al-lsp gates workspace/symbol on a complete generation. The first
+    /// successful response is enough, including null in a new project.
+    /// A narrow query avoids returning the whole symbol list to every test.
+    async fn wait_for_workspace(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let seconds = std::env::var("AL_TEST_INIT_TIMEOUT")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(60);
-        let deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_secs(init_timeout_secs);
-        loop {
-            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-            // Auto-dismiss server-to-client requests that arrive during init.
-            // The server blocks on window/showMessageRequest (e.g. "download packages?")
-            // until it receives a response; reply with null so we don't deadlock.
-            while let Ok((method, params)) = self.notifications.try_recv() {
-                self.receive(method, params).await?;
-            }
-
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "Timed out after {init_timeout_secs}s waiting for workspace init \
-                     (workspace/symbol returned empty); set AL_TEST_INIT_TIMEOUT to extend"
-                )
-                .into());
-            }
-            // Use empty query to check if any workspace symbols are loaded.
-            // Track the id before the request so we can clean up the pending
-            // entry if the request times out (avoids a pending-map leak).
-            let probe_id = self.next_id.load(Ordering::SeqCst);
-            let probe = self
-                .request("workspace/symbol", serde_json::json!({ "query": "" }))
-                .await;
-            match probe {
-                Ok(val) => {
-                    if let Some(arr) = val.as_array() {
-                        if !arr.is_empty() {
-                            break; // Workspace has scanned files
-                        }
-                    }
-                }
-                Err(_) => {
-                    // On timeout or error the oneshot sender is dropped but the
-                    // pending map entry may still hold the id.  Remove it so the
-                    // slot does not leak across iterations.
-                    self.pending.lock().await.remove(&probe_id);
-                }
-            }
+        let probe = self
+            .begin_request(
+                "workspace/symbol",
+                serde_json::json!({ "query": "__AL_TEST_WORKSPACE_READY__" }),
+            )
+            .await?;
+        let result = self
+            .await_response(
+                probe,
+                tokio::time::Duration::from_secs(seconds),
+                "AL_TEST_INIT_TIMEOUT",
+            )
+            .await?;
+        if !result.is_null() && !result.is_array() {
+            return Err(format!("Invalid workspace/symbol response: {result}").into());
         }
-
-        Ok(result)
+        Ok(())
     }
 
     /// Open a file in the server and wait until the server has processed it.
@@ -577,8 +609,24 @@ impl LspClient {
         timeout: tokio::time::Duration,
     ) -> Option<tokio::time::Duration> {
         let uri = self.file_uri(relative_path);
-        let version = 1;
-        self.open_docs.insert(uri.clone(), version);
+        let started = tokio::time::Instant::now();
+        let version = self.send_open(&uri, content, 1).await;
+        if self.wait_for_diagnostics(&uri, version, timeout).await {
+            Some(started.elapsed())
+        } else {
+            None
+        }
+    }
+
+    /// Send didOpen at version zero, as Zed does even on reopen, without
+    /// blocking the next keystroke on diagnostics.
+    pub async fn open_file_no_wait(&mut self, relative_path: &str, content: &str) -> i32 {
+        let uri = self.file_uri(relative_path);
+        self.send_open(&uri, content, 0).await
+    }
+
+    async fn send_open(&mut self, uri: &str, content: &str, version: i32) -> i32 {
+        self.open_docs.insert(uri.to_owned(), version);
 
         let params = serde_json::json!({
             "textDocument": {
@@ -589,44 +637,22 @@ impl LspClient {
             }
         });
 
-        let started = tokio::time::Instant::now();
         self.notify("textDocument/didOpen", params)
             .await
             .unwrap_or_else(|error| {
                 panic!("textDocument/didOpen notify failed for {uri}: {error}")
             });
-        if self.wait_for_diagnostics(&uri, version, timeout).await {
-            Some(started.elapsed())
-        } else {
-            None
-        }
+        version
     }
 
-    /// Send a text change to an already-open file (simulates Zed keystroke).
+    /// Replace an open buffer, then wait for diagnostics at its next version.
     ///
-    /// Uses `TextDocumentSyncKind::Full` — sends the complete new content,
-    /// exactly as Zed does. Increments the document version and waits for
-    /// `publishDiagnostics` to confirm the server processed the change.
+    /// For Zed's incremental keystrokes use [`Self::change_range_no_wait`].
     pub async fn change_file(&mut self, relative_path: &str, new_content: &str) {
         let uri = self.file_uri(relative_path);
-        let version = self.open_docs.get(&uri).copied().unwrap_or(1) + 1;
-        self.open_docs.insert(uri.clone(), version);
-
-        let params = serde_json::json!({
-            "textDocument": {
-                "uri": uri,
-                "version": version
-            },
-            "contentChanges": [{
-                "text": new_content
-            }]
-        });
-
-        self.notify("textDocument/didChange", params)
-            .await
-            .unwrap_or_else(|error| {
-                panic!("textDocument/didChange notify failed for {uri}: {error}")
-            });
+        let version = self
+            .send_change(&uri, serde_json::json!({ "text": new_content }))
+            .await;
         assert!(
             self.wait_for_diagnostics(&uri, version, diag_wait_timeout())
                 .await,
@@ -684,24 +710,63 @@ impl LspClient {
     /// for the server to process each one.
     pub async fn change_file_no_wait(&mut self, relative_path: &str, new_content: &str) {
         let uri = self.file_uri(relative_path);
-        let version = self.open_docs.get(&uri).copied().unwrap_or(1) + 1;
-        self.open_docs.insert(uri.clone(), version);
+        self.send_change(&uri, serde_json::json!({ "text": new_content }))
+            .await;
+    }
 
+    /// Send one incremental change in zero-based (line, UTF-16 column)
+    /// coordinates. Subsequent keys and requests can follow immediately.
+    pub async fn change_range_no_wait(
+        &mut self,
+        relative_path: &str,
+        range: std::ops::Range<(u32, u32)>,
+        text: &str,
+    ) -> i32 {
+        let uri = self.file_uri(relative_path);
+        assert!(
+            self.open_docs.contains_key(&uri),
+            "edit of an unopened document: {uri}"
+        );
+        self.send_change(
+            &uri,
+            serde_json::json!({
+                "range": lsp_range(range),
+                "text": text,
+            }),
+        )
+        .await
+    }
+
+    async fn send_change(&mut self, uri: &str, change: Value) -> i32 {
+        let version = self.open_docs.get(uri).copied().unwrap_or(1) + 1;
+        self.open_docs.insert(uri.to_owned(), version);
         let params = serde_json::json!({
-            "textDocument": {
-                "uri": uri,
-                "version": version
-            },
-            "contentChanges": [{
-                "text": new_content
-            }]
+            "textDocument": { "uri": uri, "version": version },
+            "contentChanges": [change]
         });
-
         self.notify("textDocument/didChange", params)
             .await
             .unwrap_or_else(|error| {
-                panic!("textDocument/didChange (no_wait) notify failed for {uri}: {error}")
+                panic!("textDocument/didChange notify failed for {uri}: {error}")
             });
+        version
+    }
+
+    /// Notify the server after the test has written the file to its temporary
+    /// workspace. Zed reports the watcher event before didSave, without text.
+    pub async fn notify_saved(&mut self, relative_path: &str) {
+        let uri = self.file_uri(relative_path);
+        assert!(
+            self.open_docs.contains_key(&uri),
+            "saving closed file {uri}"
+        );
+        self.files_changed_on_disk(&[(relative_path, 2)]).await;
+        self.notify(
+            "textDocument/didSave",
+            serde_json::json!({ "textDocument": { "uri": uri } }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("textDocument/didSave notify failed for {uri}: {error}"));
     }
 
     pub async fn close_file(&mut self, relative_path: &str) {
@@ -778,10 +843,44 @@ impl LspClient {
         line: u32,
         character: u32,
     ) -> Vec<Value> {
+        self.completion_with_context(
+            relative_path,
+            line,
+            character,
+            serde_json::json!({"triggerKind": 1}),
+        )
+        .await
+    }
+
+    /// Type a trigger character, as distinct from invoking the menu manually.
+    pub async fn triggered_completion(
+        &mut self,
+        relative_path: &str,
+        line: u32,
+        character: u32,
+        trigger: char,
+    ) -> Vec<Value> {
+        self.completion_with_context(
+            relative_path,
+            line,
+            character,
+            serde_json::json!({"triggerKind": 2, "triggerCharacter": trigger}),
+        )
+        .await
+    }
+
+    async fn completion_with_context(
+        &mut self,
+        relative_path: &str,
+        line: u32,
+        character: u32,
+        context: Value,
+    ) -> Vec<Value> {
         let uri = self.file_uri(relative_path);
         let params = serde_json::json!({
             "textDocument": { "uri": uri },
-            "position": { "line": line, "character": character }
+            "position": { "line": line, "character": character },
+            "context": context
         });
 
         let result = self
@@ -966,15 +1065,20 @@ impl LspClient {
         start_line: u32,
         end_line: u32,
     ) -> Vec<Value> {
-        let uri = self.file_uri(relative_path);
-        let params = serde_json::json!({
-            "textDocument": { "uri": uri },
-            "range": {
-                "start": { "line": start_line, "character": 0 },
-                "end": { "line": end_line, "character": 0 }
-            }
-        });
+        self.inlay_hints_in_range(relative_path, (start_line, 0)..(end_line, 0))
+            .await
+    }
 
+    /// Request just the visible span, including partial lines and split calls.
+    pub async fn inlay_hints_in_range(
+        &mut self,
+        relative_path: &str,
+        range: std::ops::Range<(u32, u32)>,
+    ) -> Vec<Value> {
+        let params = serde_json::json!({
+            "textDocument": { "uri": self.file_uri(relative_path) },
+            "range": lsp_range(range),
+        });
         let result = self
             .request("textDocument/inlayHint", params)
             .await
@@ -1034,9 +1138,28 @@ impl LspClient {
         response_array("workspace/symbol", result)
     }
 
+    /// Wait for a server event without issuing another command. Answer server
+    /// requests as they arrive and expose their parameters for assertions.
+    pub async fn next_notification(
+        &mut self,
+        timeout: tokio::time::Duration,
+    ) -> Option<(String, Value)> {
+        if let Some(message) = self.buffered_notifications.pop_front() {
+            return Some(message);
+        }
+        let (method, params) = tokio::time::timeout(timeout, self.notifications.recv())
+            .await
+            .ok()?
+            .expect("server closed while waiting for an event");
+        self.receive(method, params)
+            .await
+            .expect("answer server request");
+        self.buffered_notifications.pop_front()
+    }
+
     /// Includes notifications buffered by internal waits (e.g. `open_file`).
     pub fn drain_notifications(&mut self) -> Vec<(String, Value)> {
-        let mut result = std::mem::take(&mut self.buffered_notifications);
+        let mut result: Vec<_> = self.buffered_notifications.drain(..).collect();
         while let Ok(notif) = self.notifications.try_recv() {
             result.push(notif);
         }
@@ -1140,8 +1263,7 @@ impl LspClient {
         self.request(method, params).await
     }
 
-    /// Keep a message from the server, and answer it when it is a request: with
-    /// the button [`press`](Self::press) named, or with null.
+    /// Keep server messages visible to tests even after answering a request.
     async fn receive(
         &mut self,
         method: String,
@@ -1151,23 +1273,19 @@ impl LspClient {
             .as_object_mut()
             .and_then(|map| map.remove("__server_req_id__"));
         if let Some(req_id) = req_id {
-            let button = self.button.as_deref().and_then(|button| {
-                let actions = params["actions"].as_array()?;
-                actions.iter().find(|action| action["title"] == button)
-            });
-            let reply = serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "result": button });
+            let result = editor_reply(&method, &params, self.button.as_deref());
+            let reply = serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "result": result });
             let writer = self
                 .writer
                 .as_mut()
                 .ok_or("writer closed while replying to a server request")?;
             send_message(writer, &reply).await?;
         }
-        self.buffered_notifications.push((method, params));
+        self.buffered_notifications.push_back((method, params));
         Ok(())
     }
 
-    /// Press the button `title` on each later message that offers it, while
-    /// [`execute_command_answering_requests`](Self::execute_command_answering_requests) runs.
+    /// Press the named button on each later message that offers it.
     pub fn press(&mut self, title: &str) {
         self.button = Some(title.to_string());
     }
@@ -1181,7 +1299,7 @@ impl LspClient {
         let deadline = tokio::time::Instant::now() + request_timeout();
         let mut checked = 0;
         loop {
-            for (method, params) in &self.buffered_notifications[checked..] {
+            for (method, params) in self.buffered_notifications.iter().skip(checked) {
                 if method == "window/showMessageRequest"
                     && params["actions"]
                         .as_array()
@@ -1199,78 +1317,30 @@ impl LspClient {
         }
     }
 
-    /// `workspace/executeCommand` for a command that asks the editor to do
-    /// something (`window/showDocument`, `window/showMessageRequest`) and waits
-    /// for the answer. Each such server request is answered with a null result,
-    /// as an editor that shows the document would, so the command completes.
-    /// The requests stay in [`drain_notifications`](Self::drain_notifications).
+    /// Execute a command and keep requests such as window/showDocument
+    /// available through [`Self::drain_notifications`].
     pub async fn execute_command_answering_requests(
         &mut self,
         command: &str,
         arguments: Value,
     ) -> Result<Value, Box<dyn std::error::Error>> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let msg = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "workspace/executeCommand",
-            "params": { "command": command, "arguments": arguments },
-        });
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        let cleanup = scopeguard_remove(self.pending.clone(), id);
-        let writer = self.writer.as_mut().ok_or("writer closed")?;
-        send_message(writer, &msg).await?;
-
-        let deadline = tokio::time::Instant::now() + request_timeout();
-        let response = loop {
-            tokio::select! {
-                answer = &mut rx => break answer.map_err(|_| "channel closed")?,
-                Some((method, params)) = self.notifications.recv() => {
-                    self.receive(method, params).await?;
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    return Err(format!(
-                        "timeout waiting for response to {command} (id={id}); \
-                         set AL_TEST_REQUEST_TIMEOUT_MS to extend"
-                    )
-                    .into());
-                }
-            }
-        };
-        drop(cleanup);
-        if let Some(error) = response.get("error") {
-            return Err(format!("LSP error: {}", error).into());
-        }
-        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+        self.request(
+            "workspace/executeCommand",
+            serde_json::json!({ "command": command, "arguments": arguments }),
+        )
+        .await
     }
 
     /// Build a file:// URI from a relative path. Public for test assertions.
     pub fn file_uri(&self, relative_path: &str) -> String {
-        let full_path = self.root_path.join(relative_path);
-        // Encode bytes that would otherwise mis-parse in a URI path, matching
-        // tower-lsp Url's encoding closely enough for assertion equality. Path
-        // separators ('/') and unreserved characters pass through; everything
-        // else is percent-encoded.
-        //
-        let path_str = full_path
-            .to_str()
-            .expect("test harness paths must be valid UTF-8");
-        let mut encoded = String::new();
-        for b in path_str.bytes() {
-            let unreserved = b.is_ascii_alphanumeric()
-                || b == b'-'
-                || b == b'_'
-                || b == b'.'
-                || b == b'~'
-                || b == b'/';
-            if unreserved {
-                encoded.push(b as char);
-            } else {
-                encoded.push_str(&format!("%{:02X}", b));
-            }
-        }
-        format!("file://{}", encoded)
+        let path = if relative_path.is_empty() {
+            self.root_path.clone()
+        } else {
+            self.root_path.join(relative_path)
+        };
+        url::Url::from_file_path(path)
+            .expect("the harness root is absolute")
+            .into()
     }
 
     async fn request(
@@ -1294,16 +1364,32 @@ impl LspClient {
         self.request_with_optional_params(method, None).await
     }
 
+    /// Send now, then allow other requests and editor notifications to
+    /// overtake the reply. Use finish_request to read it by JSON-RPC id.
+    pub async fn begin_request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<PendingRequest, Box<dyn std::error::Error>> {
+        self.send_request(method, Some(params)).await
+    }
+
+    /// Wait for a queued reply, servicing editor callbacks as usual.
+    pub async fn finish_request(
+        &mut self,
+        request: PendingRequest,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        self.await_response(request, request_timeout(), "AL_TEST_REQUEST_TIMEOUT_MS")
+            .await
+    }
+
     async fn request_with_optional_params(
         &mut self,
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, Box<dyn std::error::Error>> {
-        let response = self.request_response(method, params, false).await?;
-        if let Some(error) = response.get("error") {
-            return Err(format!("LSP error: {}", error).into());
-        }
-        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+        let request = self.send_request(method, params).await?;
+        self.finish_request(request).await
     }
 
     /// Cancel immediately after writing the request. Return the full reply so
@@ -1313,17 +1399,18 @@ impl LspClient {
         method: &str,
         params: Value,
     ) -> Result<Value, Box<dyn std::error::Error>> {
-        self.request_response(method, Some(params), true).await
+        let request = self.begin_request(method, params).await?;
+        self.cancel_request(request.id()).await?;
+        self.await_response_raw(request, request_timeout(), "AL_TEST_REQUEST_TIMEOUT_MS")
+            .await
     }
 
-    async fn request_response(
+    async fn send_request(
         &mut self,
         method: &str,
         params: Option<Value>,
-        cancel: bool,
-    ) -> Result<Value, Box<dyn std::error::Error>> {
+    ) -> Result<PendingRequest, Box<dyn std::error::Error>> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-
         let mut msg = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1335,31 +1422,59 @@ impl LspClient {
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-
-        // Remove the pending entry on every exit path, including write failure,
-        // timeout, channel close, and LSP error.
-        let pending_ref = self.pending.clone();
-        let cleanup = scopeguard_remove(pending_ref, id);
-
+        let request = PendingRequest {
+            id,
+            method: method.to_owned(),
+            rx,
+            pending: self.pending.clone(),
+        };
         let writer = self.writer.as_mut().ok_or("writer closed")?;
         send_message(writer, &msg).await?;
-        if cancel {
-            self.cancel_request(id).await?;
+        Ok(request)
+    }
+
+    async fn await_response(
+        &mut self,
+        request: PendingRequest,
+        timeout: tokio::time::Duration,
+        timeout_setting: &str,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let response = self
+            .await_response_raw(request, timeout, timeout_setting)
+            .await?;
+        if let Some(error) = response.get("error") {
+            return Err(format!("LSP error: {}", error).into());
         }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
 
-        let response = tokio::time::timeout(request_timeout(), rx)
-            .await
-            .map_err(|_| {
-                format!(
-                    "timeout waiting for response to {method} (id={id}); \
-                     set AL_TEST_REQUEST_TIMEOUT_MS to extend"
-                )
-            })?
-            .map_err(|_| "channel closed")?;
-
-        // Successful response — read_loop already removed the entry; the
-        // cleanup guard's idempotent `.remove(&id)` then becomes a no-op.
-        drop(cleanup);
+    async fn await_response_raw(
+        &mut self,
+        mut request: PendingRequest,
+        timeout: tokio::time::Duration,
+        timeout_setting: &str,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        if !Arc::ptr_eq(&self.pending, &request.pending) {
+            return Err("request belongs to another LSP client".into());
+        }
+        let id = request.id;
+        let method = &request.method;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let response = loop {
+            tokio::select! {
+                answer = &mut request.rx => break answer.map_err(|_| "channel closed")?,
+                Some((method, params)) = self.notifications.recv() => {
+                    self.receive(method, params).await?;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(format!(
+                        "timeout waiting for response to {method} (id={id}); \
+                         set {timeout_setting} to extend"
+                    )
+                    .into());
+                }
+            }
+        };
         Ok(response)
     }
 
@@ -1393,6 +1508,35 @@ impl LspClient {
         let writer = self.writer.as_mut().ok_or("writer closed")?;
         send_message(writer, &msg).await?;
         Ok(())
+    }
+}
+
+/// Simulate the editor's protocol replies without launching a host editor.
+/// A requested location is recorded for inspection. Workspace edits are
+/// declined because the harness has no writable editor model to apply them to.
+fn editor_reply(method: &str, params: &Value, button: Option<&str>) -> Value {
+    match method {
+        "window/showDocument" => serde_json::json!({
+            "success": params["uri"].as_str().is_some_and(|uri| url::Url::parse(uri).is_ok())
+        }),
+        "window/showMessageRequest" => button
+            .and_then(|button| {
+                params["actions"]
+                    .as_array()?
+                    .iter()
+                    .find(|action| action["title"] == button)
+            })
+            .cloned()
+            .unwrap_or(Value::Null),
+        "workspace/applyEdit" => serde_json::json!({ "applied": false }),
+        "workspace/configuration" => {
+            Value::Array(vec![
+                Value::Null;
+                params["items"].as_array().map_or(0, Vec::len)
+            ])
+        }
+        // Progress creation and dynamic capability registration return null.
+        _ => Value::Null,
     }
 }
 
@@ -1536,38 +1680,40 @@ fn diag_wait_timeout() -> tokio::time::Duration {
     tokio::time::Duration::from_millis(ms)
 }
 
-/// Returns a guard whose `Drop` removes the pending-request
-/// entry from the shared map, so that EVERY exit path — write failure,
-/// timeout, channel close, LSP error, panic in the calling test — drains
-/// the map. Only the happy path triggers a no-op (the read_loop already
-/// removed the entry by the time the guard fires; `pending.remove(&id)`
-/// for an absent id is fine).
-fn scopeguard_remove(
-    pending: Arc<Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>>,
+/// An outstanding JSON-RPC request. Dropping the handle stops listening
+/// locally. To cancel work on the server, send cancel_request with its id.
+#[must_use = "read the response with LspClient::finish_request"]
+pub struct PendingRequest {
     id: i64,
-) -> impl Drop {
-    struct Guard {
-        pending: Arc<Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>>,
-        id: i64,
+    method: String,
+    rx: tokio::sync::oneshot::Receiver<Value>,
+    pending: Arc<Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>>,
+}
+
+impl PendingRequest {
+    pub fn id(&self) -> i64 {
+        self.id
     }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            // `Drop` cannot await a Tokio mutex. Remove synchronously when
-            // uncontended; otherwise hand cleanup to the active runtime.
-            if let Ok(mut guard) = self.pending.try_lock() {
-                guard.remove(&self.id);
-                return;
-            }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let pending = self.pending.clone();
-                let id = self.id;
-                handle.spawn(async move {
-                    pending.lock().await.remove(&id);
-                });
-            }
+}
+
+// Remove the pending entry on every exit path, including write errors and
+// futures dropped on timeout. The reader removes it first on success.
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        // Drop cannot await a Tokio mutex. Remove synchronously when
+        // uncontended, otherwise hand cleanup to the active runtime.
+        if let Ok(mut guard) = self.pending.try_lock() {
+            guard.remove(&self.id);
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pending = self.pending.clone();
+            let id = self.id;
+            handle.spawn(async move {
+                pending.lock().await.remove(&id);
+            });
         }
     }
-    Guard { pending, id }
 }
 
 #[cfg(all(test, unix))]
@@ -1642,6 +1788,52 @@ mod prompt_tests {
 mod staleness_tests {
     use super::linked_crates;
     use std::path::PathBuf;
+
+    #[test]
+    fn explicit_cli_and_editor_pins_win_over_the_current_cargo_build() {
+        let selected = |name| {
+            super::resolve_workspace_binary(name, |key| match key {
+                "AL_LSP_BIN" => Some("control build/al-lsp".into()),
+                "AL_EXPLORER_BIN" => Some("control build/al-explorer".into()),
+                _ => None,
+            })
+        };
+        assert_eq!(selected("al-lsp"), PathBuf::from("control build/al-lsp"));
+        assert_eq!(
+            selected("al-explorer"),
+            PathBuf::from("control build/al-explorer")
+        );
+    }
+
+    #[test]
+    fn editor_answers_declare_what_was_shown_or_applied() {
+        use super::editor_reply;
+        use serde_json::{json, Value};
+        let reply = |method, params| editor_reply(method, &params, Some("Open"));
+        let params =
+            json!({"uri": "file:///test/doctor.txt", "actions": [{"title": "Open", "id": 1}]});
+        assert_eq!(
+            reply("window/showDocument", params.clone()),
+            json!({"success": true})
+        );
+        assert_eq!(
+            reply("window/showDocument", json!({})),
+            json!({"success": false})
+        );
+        assert_eq!(
+            reply("window/showMessageRequest", params.clone()),
+            json!({"title": "Open", "id": 1})
+        );
+        assert_eq!(
+            reply("workspace/applyEdit", params.clone()),
+            json!({"applied": false})
+        );
+        assert_eq!(
+            reply("workspace/configuration", json!({"items": [{},{}]})),
+            json!([null, null])
+        );
+        assert_eq!(reply("window/workDoneProgress/create", params), Value::Null);
+    }
 
     fn workspace_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

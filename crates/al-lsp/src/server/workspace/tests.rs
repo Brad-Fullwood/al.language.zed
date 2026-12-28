@@ -1,5 +1,86 @@
 use super::*;
+use al_project::errors::DiscoveryError;
 use serde_json::json;
+
+fn missing_compiler() -> DiscoveryError {
+    DiscoveryError::AlToolNotInstalled {
+        install_cmd: String::new(),
+    }
+}
+
+fn inaccessible_tool_store() -> DiscoveryError {
+    DiscoveryError::ToolchainDirectory {
+        path: ".dotnet/tools/.store".into(),
+        source: std::io::ErrorKind::PermissionDenied.into(),
+    }
+}
+
+#[tokio::test]
+async fn offline_signatures_require_confirmed_absence_on_every_reindex() {
+    let workspace = Workspace::new();
+    refresh_offline_builtins(&workspace, &missing_compiler()).await;
+    assert!(!workspace.builtins.read().unwrap().is_empty());
+    assert!(!workspace.semantic_cache.read().unwrap().is_empty());
+
+    refresh_offline_builtins(&workspace, &inaccessible_tool_store()).await;
+    assert!(workspace.builtins.read().unwrap().is_empty());
+    {
+        let cache = workspace.semantic_cache.read().unwrap();
+        assert!(cache.is_empty());
+        assert!(cache.version().is_empty());
+        assert!(cache.get_method("TableClass", "SetRange").is_none());
+    }
+
+    refresh_offline_builtins(&workspace, &missing_compiler()).await;
+    let cache = workspace.semantic_cache.read().unwrap();
+    assert!(cache.get_method("TableClass", "SetRange").is_some());
+}
+
+#[tokio::test]
+async fn offline_signatures_yield_to_the_first_installed_compiler() {
+    use al_project::toolchain::{AlToolchain, AnalyzerPaths};
+
+    let workspace = Workspace::new();
+    refresh_offline_builtins(&workspace, &missing_compiler()).await;
+    assert!(workspace.toolchain.read().await.is_none());
+    assert!(workspace.semantic.read().await.is_none());
+    assert!(workspace.error_codes.is_empty());
+    {
+        let cache = workspace.semantic_cache.read().unwrap();
+        assert!(cache.get_method("TextClass", "Split").is_some());
+        assert!(cache.get_method("TableClass", "SetRange").is_some());
+    }
+
+    let compiler = AlToolchain {
+        alc: "alc.dll".into(),
+        aldoc: None,
+        code_analysis: "Microsoft.Dynamics.Nav.CodeAnalysis.dll".into(),
+        analyzers: AnalyzerPaths {
+            code_cop: Default::default(),
+            app_source_cop: Default::default(),
+            ui_cop: Default::default(),
+            per_tenant_cop: Default::default(),
+            common: Default::default(),
+            custom: Vec::new(),
+        },
+        dotnet_root: Default::default(),
+        version: "0.0.0.0".to_string(),
+    };
+    al_workspace::set_toolchain(&workspace, compiler).await;
+    assert!(workspace.builtins.read().unwrap().is_empty());
+    // A slower discovery that found no compiler must not repopulate it.
+    refresh_offline_builtins(&workspace, &missing_compiler()).await;
+    assert!(workspace.semantic_cache.read().unwrap().is_empty());
+    assert!(workspace.builtins.read().unwrap().is_empty());
+
+    // An inconclusive result racing with installed signatures cannot erase them.
+    let (_, types) = crate::semantic::cache::offline_builtins().unwrap();
+    crate::semantic::set_builtins(&workspace, types, "0.0.0.0");
+    refresh_offline_builtins(&workspace, &inaccessible_tool_store()).await;
+    let cache = workspace.semantic_cache.read().unwrap();
+    assert_eq!(cache.version(), "0.0.0.0");
+    assert!(cache.get_method("TextClass", "Split").is_some());
+}
 
 fn write_manifest_app(path: &std::path::Path, id: &str, version: &str) {
     use std::io::Write;
@@ -1519,23 +1600,6 @@ async fn unanswered_download_prompt_does_not_hold_back_project_diagnostics() {
         .finish();
     let response = service.call(request).await.unwrap().unwrap();
     assert!(response.is_ok(), "{response:?}");
-    let methods = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-    let seen = Arc::clone(&methods);
-    // Record what the server sends. No request is answered.
-    let socket_task = tokio::spawn(async move {
-        while let Some(message) = futures::StreamExt::next(&mut socket).await {
-            let uri = message
-                .params()
-                .and_then(|params| params.get("uri"))
-                .and_then(|uri| uri.as_str())
-                .unwrap_or_default()
-                .to_string();
-            seen.lock()
-                .unwrap()
-                .push((message.method().to_string(), uri));
-        }
-    });
-
     let root = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(
         root.path().join("app.json"),
@@ -1571,36 +1635,66 @@ async fn unanswered_download_prompt_does_not_hold_back_project_diagnostics() {
             &controls,
         )
         .await
+        .unwrap();
     });
+    *server.init_task.lock().await = Some(init);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let published = |methods: &[(String, String)]| {
-        methods.iter().any(|(method, uri)| {
-            method == "textDocument/publishDiagnostics" && uri.ends_with("Broken.Codeunit.al")
-        })
-    };
-    while !published(&methods.lock().unwrap()) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let sent = methods.lock().unwrap().clone();
-    assert!(
-        sent.iter()
-            .any(|(method, _)| method == "window/showMessageRequest"),
-        "the download prompt was not sent: {sent:?}"
-    );
-    assert!(
-        published(&sent),
-        "no project diagnostics while the prompt is open: {sent:?}"
-    );
+    // Catch the actual missing-symbols prompt. An unrelated prompt about
+    // settings also uses showMessageRequest and can arrive first.
+    let prompt = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut published = false;
+        let mut download = None;
+        loop {
+            let message = futures::StreamExt::next(&mut socket).await.unwrap();
+            let Some(params) = message.params() else {
+                continue;
+            };
+            match message.method() {
+                "textDocument/publishDiagnostics"
+                    if params["uri"]
+                        .as_str()
+                        .is_some_and(|uri| uri.ends_with("Broken.Codeunit.al")) =>
+                {
+                    published = true;
+                }
+                "window/showMessageRequest"
+                    if params["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("missing symbol package")) =>
+                {
+                    download = message.id().cloned();
+                }
+                _ => {}
+            }
+            if let (true, Some(id)) = (published, &download) {
+                break id.clone();
+            }
+        }
+    })
+    .await
+    .expect("expected project diagnostics and a missing-symbols prompt");
     assert_eq!(
         *pass_may_start.borrow(),
         Some(true),
         "the startup compiler pass may not start while the prompt is open"
     );
 
-    init.abort();
-    socket_task.abort();
-    drop(service);
+    // Zed may dismiss the prompt after receiving the shutdown response.
+    // The initialization task is aborted, but the request must still have
+    // a live receiver when the editor replies.
+    let shutdown = tower_lsp::jsonrpc::Request::build("shutdown")
+        .id(2)
+        .finish();
+    let response = service.call(shutdown).await.unwrap().unwrap();
+    assert!(response.is_ok(), "{response:?}");
+    use futures::SinkExt;
+    socket
+        .send(tower_lsp::jsonrpc::Response::from_ok(
+            prompt,
+            serde_json::Value::Null,
+        ))
+        .await
+        .unwrap();
 }
 
 /// Two servers in one process each send their own settings prompt.
@@ -1677,6 +1771,40 @@ async fn two_servers_each_send_their_own_prompt() {
     recorder_b.abort();
     drop(service_a);
     drop(service_b);
+}
+
+#[tokio::test]
+async fn opening_an_indexed_file_only_reuses_an_exact_match() {
+    use tower_lsp::LanguageServer;
+
+    let (_dir, root, service) = watched_project(2).await;
+    let server = service.inner();
+    let ws = &server.workspace;
+    for (i, name) in [(0, "First"), (1, "Restored")] {
+        let path = root.join(format!("C{i}.al"));
+        let uri = Url::from_file_path(&path).unwrap();
+        let text = watched_source(i, name);
+        let indexed = ws.file_index.cached_parse_entry(&path).unwrap();
+        let revision = ws.generation_revision();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "al".into(), 7, text.clone()),
+            })
+            .await;
+
+        let current = ws.file_index.cached_parse_entry(&path).unwrap();
+        assert_eq!(Arc::ptr_eq(&indexed, &current), i == 0);
+        assert_eq!(current.0, text);
+        assert!(ws.generation_revision() > revision);
+        let (buffer, version) = ws.documents.get_text_and_client_version(&uri).unwrap();
+        assert_eq!(version, 7);
+        assert_eq!(*buffer, text);
+        let tree = ws
+            .documents
+            .get_cached_tree(&uri)
+            .expect("warm editor tree");
+        assert_eq!(tree.root_node().to_sexp(), current.1.root_node().to_sexp());
+    }
 }
 
 #[tokio::test]

@@ -349,9 +349,8 @@ fn query_procedure(
                 _ => None,
             };
             if let Some(node_id) = proc_id {
-                if visited.contains_key(&node_id) {
-                    continue;
-                }
+                // An earlier root may have reached this procedure near the
+                // depth limit. Let trace_from_node compare the new depth.
                 let proc_name = match &insight.graph[petgraph::graph::NodeIndex::new(node_id.0)] {
                     InsightNode::Procedure { name, .. } => name.clone(),
                     _ => continue,
@@ -394,6 +393,14 @@ fn query_procedure(
 
 /// The events a table publishes itself and the events that take a record of it
 /// as a `var` parameter. Either filter keeps only events with a `var` record.
+fn event_label(event_type: EventNodeType) -> &'static str {
+    match event_type {
+        EventNodeType::Integration => "integration",
+        EventNodeType::Business => "business",
+        EventNodeType::Internal => "internal",
+    }
+}
+
 fn query_table(
     workspace: &Workspace,
     table_name: &str,
@@ -427,11 +434,7 @@ fn query_table(
         }
 
         let obj = &pub_event.object;
-        let event_type_str = match pub_event.event_type {
-            al_symbols::EventType::Integration => "integration",
-            al_symbols::EventType::Business => "business",
-        }
-        .to_string();
+        let event_type_str = event_label(pub_event.event_type.into()).to_owned();
 
         let params = map_parameters_to_param_info(&pub_event.method.parameters);
 
@@ -502,9 +505,8 @@ fn query_event(
 
         if let Some(cg) = cg_opt {
             for sub_id in cg.subscribers_of(event_node_id) {
-                if visited.contains_key(&sub_id) {
-                    continue;
-                }
+                // A subscriber reached through another handler is also a
+                // root here. Give it the full depth budget.
                 let sub_hop = match &insight.graph[petgraph::graph::NodeIndex::new(sub_id.0)] {
                     InsightNode::Subscriber {
                         object_name: obj,
@@ -602,12 +604,7 @@ fn trace_from_node(
             name,
             event_type,
         } => {
-            let event_type_str = match event_type {
-                EventNodeType::Integration => "integration",
-                EventNodeType::Business => "business",
-            }
-            .to_string();
-
+            let event_type_str = event_label(*event_type).to_owned();
             let params =
                 lookup_event_params(symbols, *object_kind, &object_name.identifier_key(), name);
             let example = format_example(symbols, *object_kind, object_name, name);
@@ -738,11 +735,7 @@ fn resolve_event_details(
         let event_type_str =
             if let Some(&idx) = insight.index.get(event_key).and_then(|v| v.first()) {
                 match &insight.graph[idx] {
-                    InsightNode::Event { event_type, .. } => match event_type {
-                        EventNodeType::Integration => "integration",
-                        EventNodeType::Business => "business",
-                    }
-                    .to_string(),
+                    InsightNode::Event { event_type, .. } => event_label(*event_type).to_owned(),
                     _ => "integration".to_string(),
                 }
             } else {
@@ -904,10 +897,26 @@ fn path_key(path: &[TraceHop]) -> Vec<(String, String, String)> {
 /// not match table Foo with a field only Bar has.
 fn apply_filters(
     symbols: &SymbolIndex,
-    points: Vec<IntegrationPoint>,
+    mut points: Vec<IntegrationPoint>,
     filter_table: Option<&str>,
     filter_field: Option<&str>,
 ) -> Vec<IntegrationPoint> {
+    // Dependency-internal events can occur on the trace to a public event.
+    // Keep tracing through them, but don't offer a handler the app can't use.
+    points.retain(|point| {
+        point.event_type != "internal"
+            || symbols.get_by_name(&point.object).iter().any(|entry| {
+                al_symbols::source_availability::is_workspace_package(&entry.package)
+                    && entry.kind.al_keyword() == point.object_kind
+                    && entry.methods.iter().any(|method| {
+                        method.name.is_identifier(&point.event)
+                            && method.attributes.iter().any(|attr| {
+                                al_symbols::EventType::from_attribute(&attr.name)
+                                    == Some(al_symbols::EventType::Internal)
+                            })
+                    })
+            })
+    });
     if filter_table.is_none() && filter_field.is_none() {
         return points;
     }
@@ -1276,6 +1285,79 @@ mod tests {
     }
 
     #[test]
+    fn internal_event_suggestions_are_limited_to_the_current_app() {
+        let ws = Workspace::new();
+        ws.file_index.add_file(
+            "/proj/Dispatch.al".into(),
+            r#"codeunit 50100 Dispatch
+{
+    [InternalEvent(false)]
+    local procedure OnDelivery(var Header: Record "Sales Header")
+    begin
+    end;
+}"#
+            .to_string(),
+        );
+        let mut private = integration_event_with_params(
+            "OnOutside",
+            vec![param("Header", "Record \"Sales Header\"", true)],
+        );
+        private.attributes[0].name = "InternalEvent".to_string();
+        private.attributes[0].arguments.truncate(1);
+        ws.symbols.add_entries(&[make_codeunit(
+            70000,
+            "OtherApp",
+            vec![
+                private,
+                integration_event_with_params(
+                    "OnPublic",
+                    vec![param("Header", "Record \"Sales Header\"", true)],
+                ),
+            ],
+        )]);
+
+        let suggest = |source| {
+            suggest_event(
+                &ws,
+                &EventQuery {
+                    source,
+                    object_kind: None,
+                    filter_table: None,
+                    filter_field: None,
+                },
+            )
+            .unwrap()
+            .integration_points
+        };
+        let event = |object: &str, event: &str| QuerySource::Event {
+            object: object.to_owned(),
+            event: event.to_owned(),
+        };
+        let local = suggest(event("Dispatch", "OnDelivery"));
+        assert_eq!(local.len(), 1, "{local:?}");
+        assert_eq!(local[0].event_type, "internal");
+        assert!(local[0].example.contains("OnDelivery"));
+        assert!(suggest(event("OtherApp", "OnOutside")).is_empty());
+
+        let outside = suggest(QuerySource::Procedure {
+            object: "OtherApp".to_owned(),
+            procedure: None,
+        });
+        assert_eq!(outside.len(), 1, "{outside:?}");
+        assert_eq!(outside[0].event, "OnPublic");
+        let table = suggest(QuerySource::Table {
+            table: "Sales Header".to_owned(),
+        });
+        assert_eq!(table.len(), 2, "{table:?}");
+        assert!(table
+            .iter()
+            .any(|p| p.event == "OnDelivery" && p.event_type == "internal"));
+        assert!(table
+            .iter()
+            .any(|p| p.event == "OnPublic" && p.event_type == "integration"));
+    }
+
+    #[test]
     fn event_query_returns_event_itself() {
         let ws = workspace_with_event();
         let _ = ws.get_or_build_call_graph().unwrap();
@@ -1296,6 +1378,86 @@ mod tests {
             "Should find the event itself"
         );
         assert_eq!(result.integration_points[0].event, "OnBeforePostSalesDoc");
+    }
+
+    #[test]
+    fn object_query_retraces_a_deep_callee_as_a_root() {
+        let ws = Workspace::new();
+        // P0 reaches P9 at depth nine, cutting off Publisher.Fire. P9 is
+        // also an independent entry point, even with a cycle back to P0.
+        let mut runner = String::from("codeunit 50104 Runner\n{\n");
+        for i in 0..9 {
+            runner.push_str(&format!(
+                "    procedure P{i}()\n    begin\n        P{}();\n    end;\n",
+                i + 1
+            ));
+        }
+        runner.push_str(
+            "    procedure P9()\n    var\n        Publisher: Codeunit Pub0;\n    begin\n        \
+             Publisher.Fire();\n        P0();\n    end;\n}\n",
+        );
+        ws.file_index.add_file("/proj/Runner.al".into(), runner);
+        for (i, table) in ["Alpha", "Beta"].iter().enumerate() {
+            ws.file_index.add_file(
+                format!("/proj/{table}.al").into(),
+                format!(
+                    "table {} {table}\n{{\n fields {{ field(1; {table}Id; Integer) {{ }} }}\n}}\n",
+                    50100 + i
+                ),
+            );
+            ws.file_index.add_file(
+                format!("/proj/Pub{i}.al").into(),
+                format!(
+                    "codeunit {} Pub{i}
+{{
+    procedure Fire()
+    var
+        R: Record {table};
+    begin
+        OnPing(R);
+        OnCopy(R);
+    end;
+    [IntegrationEvent(false, false)]
+    local procedure OnPing(var Arg{i}: Record {table})
+    begin
+    end;
+    [IntegrationEvent(false, false)]
+    local procedure OnCopy(Value{i}: Record {table})
+    begin
+    end;
+}}
+",
+                    50102 + i
+                ),
+            );
+        }
+        ws.complete_workspace_call_edges().unwrap();
+        let mut query = EventQuery {
+            source: QuerySource::Procedure {
+                object: "Runner".into(),
+                procedure: None,
+            },
+            object_kind: None,
+            filter_table: Some("Alpha".into()),
+            filter_field: None,
+        };
+        let result = suggest_event(&ws, &query).unwrap();
+        assert!(!result.partial && !result.depth_cut);
+        assert_eq!(result.integration_points.len(), 1);
+        let point = &result.integration_points[0];
+        assert_eq!(point.object, "Pub0");
+        assert_eq!(point.event, "OnPing");
+        assert_eq!(point.path.len(), 3);
+        assert_eq!(point.path[0].procedure, "P9");
+        assert_eq!(point.params.len(), 1);
+        assert_eq!(point.params[0].name, "Arg0");
+        assert_eq!(point.params[0].type_name, "Record Alpha");
+        assert!(point.params[0].is_var);
+        query.filter_table = Some("Beta".into());
+        assert!(suggest_event(&ws, &query)
+            .unwrap()
+            .integration_points
+            .is_empty());
     }
 
     /// Table Foo with an event of its own, codeunit Foo with an event of the
@@ -1723,6 +1885,7 @@ mod tests {
                 object_name: object.to_string(),
                 name: name.to_string(),
                 target_kind: None,
+                target_id: None,
                 target_object: target_object.to_string(),
                 target_event: target_event.to_string(),
             },

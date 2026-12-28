@@ -72,10 +72,10 @@ pub fn transaction_lint_rules() -> &'static [WorkspaceLintRuleInfo] {
     RULES
 }
 
-/// The effects of one procedure. Those of a dependency summary borrow its
-/// path and effect sites, those read from a project tree own them.
+/// Effects resolved to a callable node. The live pass borrows the paths and
+/// sites from the per-file cache and the dependency summaries.
 #[derive(Debug, Clone)]
-pub(crate) struct ProcedureEffects<'a> {
+struct ProcedureEffects<'a> {
     node: NodeId,
     file: Cow<'a, Path>,
     declaration_range: Range,
@@ -109,6 +109,27 @@ pub fn transaction_lints(
 fn compute_transaction_lints(
     workspace: &Workspace,
 ) -> Result<Vec<WorkspaceLintDiagnostic>, al_workspace::CallGraphBuildError> {
+    // A finding must be anchored at a project Commit, write, or TryFunction.
+    // Dependencies can supply the other end of the path, never both ends.
+    // Read the same parsed sites used below before asking for a graph: a
+    // declaration edit may invalidate every node in the dependency graph.
+    let stop = al_project::cancel::cancelled;
+    let files = workspace.indexed_files()?;
+    let cache = super::diagnostics::native_pass_cache(workspace);
+    let sites = super::pass_rows::per_file(&cache.effects, (), &files, |file| {
+        if stop() {
+            return Err(al_insight::calls::SourceGraphError::Cancelled);
+        }
+        super::pass_rows::note(workspace, super::pass_rows::Work::Effects, 1);
+        file_sites(file)
+    })?;
+    if stop() {
+        return Err(al_insight::calls::SourceGraphError::Cancelled.into());
+    }
+    if sites.iter().all(|file| file.is_empty()) {
+        return Ok(Vec::new());
+    }
+
     // Ensure the cached graph is workspace-enriched (package nodes alone are
     // insufficient), then build a private fully-resolved edge set. The shared
     // interactive graph resolves only high-fanout files eagerly and also links
@@ -127,7 +148,6 @@ fn compute_transaction_lints(
     // is cancelled. `cached_project_pass` keeps no error, so a request that
     // waited on this one runs the pass itself. The graph build above runs to
     // the end, as other requests read its result.
-    let stop = al_project::cancel::cancelled;
     let rows = workspace.workspace_call_rows_until(&insight, &stop)?;
     al_insight::calls::resolve_all_call_edges_from_rows_until(
         rows.iter().flat_map(|file| file.iter()),
@@ -141,60 +161,68 @@ fn compute_transaction_lints(
     let dependency_sources = workspace.get_or_build_dependency_source_index()?;
     let dependency_files = dependency_sources.files();
 
-    // A file's effects read its parse, its object entries and the insight
-    // graph (the callable node of each procedure, and whether a subscriber's
-    // event has one). The per file key holds the first two, the inputs key
-    // the insight graph.
-    let files = workspace.indexed_files()?;
-    let cache = super::diagnostics::native_pass_cache(workspace);
-    let rows = super::pass_rows::per_file(
-        &cache.effects,
-        super::pass_rows::Same(std::sync::Arc::clone(&insight)),
-        &files,
-        |file| {
-            if stop() {
-                return Err(al_insight::calls::SourceGraphError::Cancelled);
+    // Rebind the sites against the current node identities. Intermediate
+    // callers without effects still participate through the graph's edges.
+    let mut local = Vec::new();
+    for (file, objects) in files.iter().zip(&sites) {
+        if stop() {
+            return Err(al_insight::calls::SourceGraphError::Cancelled.into());
+        }
+        for object in objects.iter() {
+            for procedure in &object.procedures {
+                local.extend(procedure_effects(
+                    Cow::Borrowed(&file.path),
+                    &object.name,
+                    object.kind,
+                    Cow::Borrowed(procedure),
+                    &insight,
+                    true,
+                ));
             }
-            super::pass_rows::note(workspace, super::pass_rows::Work::Effects, 1);
-            file_effects(file, &insight)
-        },
-    )?;
-    if stop() {
-        return Err(al_insight::calls::SourceGraphError::Cancelled.into());
+        }
     }
     let summary_effects = collect_summary_effects(&dependency_files, &insight, false)?;
-    let effects: Vec<&ProcedureEffects<'_>> = rows
-        .iter()
-        .flat_map(|file| file.iter())
-        .chain(&summary_effects)
-        .collect();
+    let effects: Vec<_> = local.iter().chain(&summary_effects).collect();
     Ok(lint_effects(&effects, &call_graph))
 }
 
-/// The effects of each object of `file`, in declaration order, as
-/// [`collect_effects`] reads them.
-fn file_effects(
+/// Parsed sites are independent of the callable node table. Only the parse
+/// and object entries of this file can change them.
+pub(super) struct ObjectSites {
+    name: String,
+    kind: ObjectKind,
+    procedures: Vec<ProcedureEffectSites>,
+}
+
+fn is_try_function(sites: &ProcedureEffectSites) -> bool {
+    sites
+        .attributes
+        .iter()
+        .any(|(attr, _)| attr.eq_ignore_ascii_case("TryFunction"))
+}
+
+fn file_sites(
     file: &al_workspace::IndexedFile,
-    insight: &InsightGraph,
-) -> Result<Vec<ProcedureEffects<'static>>, al_insight::calls::SourceGraphError> {
+) -> Result<Vec<ObjectSites>, al_insight::calls::SourceGraphError> {
     let (source, tree) = (file.entry.0.as_str(), &file.entry.1);
-    let mut effects = Vec::new();
+    let mut objects = Vec::new();
     for object in &file.objects {
-        let object_kind = al_insight::calls::declared_object_kind(&file.path, &object.kind)?;
-        al_insight::calls::declared_object_id(&file.path, object.id, object_kind)?;
+        let kind = al_insight::calls::declared_object_kind(&file.path, &object.kind)?;
+        al_insight::calls::declared_object_id(&file.path, object.id, kind)?;
         let scope = al_insight::calls::object_node(tree, object);
-        for sites in al_insight::calls::node_effect_sites(scope, tree, source) {
-            effects.extend(procedure_effects(
-                Cow::Owned(file.path.clone()),
-                &object.name,
-                object_kind,
-                Cow::Owned(sites),
-                insight,
-                true,
-            ));
+        let mut procedures = al_insight::calls::node_effect_sites(scope, tree, source);
+        procedures.retain(|sites| {
+            !sites.writes.is_empty() || !sites.commits.is_empty() || is_try_function(sites)
+        });
+        if !procedures.is_empty() {
+            objects.push(ObjectSites {
+                name: object.name.clone(),
+                kind,
+                procedures,
+            });
         }
     }
-    Ok(effects)
+    Ok(objects)
 }
 
 /// Both rules over the effects of every procedure and the resolved graph,
@@ -247,10 +275,6 @@ fn lint_commits(
                 .min_by_key(|write| write.byte_start);
 
             let upstream_path = find_upstream_write_path(effect.node, by_node, graph);
-            let dependency_event = effect
-                .subscriber_target
-                .as_ref()
-                .filter(|(_, event)| is_post_database_event(event));
 
             let reason = if let Some(write) = local_write {
                 format!("{} occurs earlier in this procedure", write.label)
@@ -259,7 +283,7 @@ fn lint_commits(
                     "a database-writing caller reaches this commit on transaction path {}",
                     format_path(graph, &path)
                 )
-            } else if let Some((object, event)) = dependency_event {
+            } else if let Some((object, event)) = &effect.subscriber_target {
                 format!(
                     "this subscriber runs after database-changing event {object}::{event} resolved from workspace/dependency symbols"
                 )
@@ -505,12 +529,22 @@ fn procedure_effects<'a>(
 ) -> Option<ProcedureEffects<'a>> {
     let attributes = &sites.attributes;
     let node_key = callable_key(object_kind, object_name, &sites.name, attributes);
-    let node = CallGraph::node_id_for(insight, &node_key)?;
-    let is_try_function = attributes
-        .iter()
-        .any(|(attr, _)| attr.eq_ignore_ascii_case("TryFunction"));
-    let subscriber_target = subscriber_target(attributes)
-        .filter(|(object, event)| subscriber_event_is_resolved(insight, object, event));
+    let index = insight.get_node(&node_key)?;
+    let node = NodeId::from(index);
+    let is_try_function = is_try_function(&sites);
+    // Only table triggers imply a database write. A codeunit can publish an
+    // event with exactly the same name, or share the table's object name.
+    let subscriber_target =
+        if !sites.commits.is_empty() && matches!(node_key, NodeKey::Subscriber(..)) {
+            insight
+                .subscribed_event(index)
+                .and_then(|(kind, object, event)| {
+                    (kind == ObjectKind::Table && is_post_database_event(event))
+                        .then(|| (object.to_owned(), event.to_owned()))
+                })
+        } else {
+            None
+        };
 
     let declaration_range = lsp_range(sites.declaration_range);
     let (writes, commits) = match sites {
@@ -552,50 +586,14 @@ fn callable_key(
         .any(|(name, _)| name.eq_ignore_ascii_case(al_insight::attr_names::EVENT_SUBSCRIBER))
     {
         NodeKey::Subscriber(object_kind, object, procedure)
-    } else if attributes.iter().any(|(name, _)| {
-        name.eq_ignore_ascii_case(al_insight::attr_names::INTEGRATION_EVENT)
-            || name.eq_ignore_ascii_case(al_insight::attr_names::BUSINESS_EVENT)
-    }) {
+    } else if attributes
+        .iter()
+        .any(|(name, _)| al_symbols::EventType::from_attribute(name).is_some())
+    {
         NodeKey::Event(object_kind, object, procedure)
     } else {
         NodeKey::Procedure(object_kind, object, procedure)
     }
-}
-
-fn subscriber_target(attributes: &[(String, String)]) -> Option<(String, String)> {
-    let (_, raw) = attributes
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(al_insight::attr_names::EVENT_SUBSCRIBER))?;
-    let args = al_insight::calls::extract_attribute_args(raw);
-    Some((
-        al_syntax::clean_attr_arg(args.get(1)?),
-        al_syntax::clean_attr_arg(args.get(2)?),
-    ))
-}
-
-fn subscriber_event_is_resolved(insight: &InsightGraph, object: &str, event: &str) -> bool {
-    [
-        ObjectKind::Codeunit,
-        ObjectKind::Table,
-        ObjectKind::Page,
-        ObjectKind::Report,
-        ObjectKind::XmlPort,
-        ObjectKind::Query,
-        ObjectKind::Interface,
-        ObjectKind::TableExtension,
-        ObjectKind::PageExtension,
-        ObjectKind::ReportExtension,
-    ]
-    .iter()
-    .any(|kind| {
-        insight
-            .get_node(&NodeKey::Event(
-                *kind,
-                object.identifier_key(),
-                event.identifier_key(),
-            ))
-            .is_some()
-    })
 }
 
 fn is_post_database_event(event: &str) -> bool {
@@ -1014,6 +1012,108 @@ codeunit 50100 "Local"
     }
 
     #[test]
+    fn internal_event_effects_are_keyed_to_the_publisher() {
+        assert_eq!(
+            callable_key(
+                ObjectKind::Codeunit,
+                "Orders",
+                "OnPosted",
+                &[
+                    ("NonDebuggable".to_owned(), String::new()),
+                    (
+                        "InternalEvent".to_owned(),
+                        "[InternalEvent(false)]".to_owned()
+                    ),
+                ]
+            ),
+            NodeKey::Event(
+                ObjectKind::Codeunit,
+                "orders".to_owned(),
+                "onposted".to_owned()
+            ),
+        );
+    }
+
+    #[test]
+    fn subscriber_commit_uses_the_resolved_publisher_kind_and_id() {
+        let ws = workspace(&[(
+            "Subscriber.al",
+            r#"codeunit 50100 Listeners
+{
+    [EventSubscriber(ObjectType::Table, 18, 'OnAfterModifyEvent', '', false, false)]
+    local procedure ById()
+    begin
+        Commit();
+    end;
+
+    [EventSubscriber(ObjectType::Table, Database:: /* old, new */ Customer, 'OnAfterModifyEvent', '', false, false)]
+    local procedure Commented()
+    begin
+        Commit();
+    end;
+
+    [EventSubscriber(ObjectType::Table, Database::Customer, 'OnAfterModifyEvent', '', false, false)]
+    local procedure Named()
+    begin
+        Commit();
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::Customer, 'OnAfterModifyEvent', '', false, false)]
+    local procedure WrongKind()
+    begin
+        Commit();
+    end;
+}"#,
+        )]);
+        ws.symbols.add_entries(&[al_symbols::SymbolEntry {
+            kind: ObjectKind::Table,
+            id: 18,
+            name: "Customer".into(),
+            package: "Base Application".into(),
+            ..Default::default()
+        }]);
+        let diagnostics = transaction_lints(&ws).unwrap();
+        let lines: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == COMMIT_AFTER_DATABASE_CHANGE)
+            .map(|d| d.range.start.line)
+            .collect();
+        assert_eq!(lines, [5, 11, 17], "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn subscriber_to_a_codeunit_event_named_like_a_table_trigger_has_no_implied_write() {
+        let ws = workspace(&[
+            (
+                "Publisher.al",
+                r#"codeunit 50100 Publisher
+{
+    [IntegrationEvent(false, false)]
+    local procedure OnAfterModifyEvent() begin end;
+}"#,
+            ),
+            (
+                "Listeners.al",
+                r#"codeunit 50101 Listeners
+{
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::Publisher, 'OnAfterModifyEvent', '', false, false)]
+    local procedure AfterChange()
+    begin
+        Commit();
+    end;
+}"#,
+            ),
+        ]);
+        let diagnostics = transaction_lints(&ws).unwrap();
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code == COMMIT_AFTER_DATABASE_CHANGE),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn dependency_post_write_event_marks_subscriber_commit() {
         let ws = workspace(&[(
             "Subscriber.al",
@@ -1238,6 +1338,29 @@ codeunit 50100 "Local"
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn no_effect_sites_skip_the_graph_until_an_edit_makes_a_warning_possible() {
+        let ws = Workspace::new();
+        let uri = url::Url::parse("file:///project/Billing.al").unwrap();
+        let plain = "codeunit 50102 Billing { procedure Fee() begin Message('Commit()'); end; }";
+        open_and_index(&ws, &uri, plain);
+        assert!(transaction_lints(&ws).unwrap().is_empty());
+        assert_eq!(ws.call_graph_build_count(), 0);
+        open_and_index(&ws, &uri, &plain.replace("Fee", "Amount"));
+        assert!(transaction_lints(&ws).unwrap().is_empty());
+        assert_eq!(ws.call_graph_build_count(), 0);
+
+        open_and_index(&ws, &uri, "codeunit 50102 Billing { procedure Post() var R: RecordRef; begin R.Insert(); Commit(); end; }");
+        let found = transaction_lints(&ws).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, COMMIT_AFTER_DATABASE_CHANGE);
+        let built = ws.call_graph_build_count();
+        assert!(built > 0);
+        open_and_index(&ws, &uri, plain);
+        assert!(transaction_lints(&ws).unwrap().is_empty());
+        assert_eq!(ws.call_graph_build_count(), built);
     }
 
     #[test]

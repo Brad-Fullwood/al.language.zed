@@ -7,19 +7,7 @@
 //!
 //! Used by `al trace`, `al callgraph`, `al subscribers`, and `al intercept` queries.
 
-/// AL attribute identifiers used by the BC event system.
-///
-/// These are runtime-ABI strings emitted into `.app` symbol JSON by
-/// Microsoft's compiler. They are NOT AL language keywords / built-in
-/// functions or object types. They are stable identifiers in the event system that
-/// have not been renamed since BC's introduction. Centralised here so any
-/// future rename happens in one place and a `grep` for usage is easy.
-pub mod attr_names {
-    pub const INTEGRATION_EVENT: &str = "IntegrationEvent";
-    pub const BUSINESS_EVENT: &str = "BusinessEvent";
-    pub const INTERNAL_EVENT: &str = "InternalEvent";
-    pub const EVENT_SUBSCRIBER: &str = "EventSubscriber";
-}
+pub use al_symbols::events::attr_names;
 
 /// Stringly-typed node-kind tags emitted by `CallGraph::node_info` and matched
 /// by `search.rs`. Centralised so a typo at either end is caught by the

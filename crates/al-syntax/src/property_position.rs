@@ -117,9 +117,21 @@ pub fn property_position_at(text: &str, offset: usize) -> Option<PropertyPositio
 
 /// The cursor is in UTF-16 units, like the rest of the editor queries.
 pub fn completion_site(text: &str, line: u32, character: u32) -> CompletionSite {
+    completion_site_with_tree(text, line, character, None)
+}
+
+/// The cached tree only supplies a starting point. Keep using the token
+/// scanner to recognise comments, incomplete names and object references.
+pub fn completion_site_with_tree(
+    text: &str,
+    line: u32,
+    character: u32,
+    tree: Option<&tree_sitter::Tree>,
+) -> CompletionSite {
     let Some(prefix) = crate::context::prefix_at(text, line, character) else {
         return CompletionSite::Expression;
     };
+    let prefix = &prefix[crate::context::code_block_start(prefix, tree)..];
     completion_site_at(prefix, prefix.len())
 }
 

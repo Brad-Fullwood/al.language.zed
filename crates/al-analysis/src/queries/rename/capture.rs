@@ -9,8 +9,8 @@
 //! when the types agree, so the rename is refused and names the use.
 
 use al_syntax::binding::{
-    ancestors, field_argument, implicit_records, in_code, is_bare_use, is_call, is_name_node,
-    is_table, object_property, outermost_name, table_name, with_records, Reach, RecordScope,
+    ancestors, field_argument, in_code, is_bare_use, is_call, is_name_node, is_table,
+    outermost_name, table_name, with_records, Reach,
 };
 use al_syntax::IdentifierText;
 use url::Url;
@@ -22,9 +22,13 @@ use al_syntax::type_resolver::{TypeResolver, VariableScope};
 use al_workspace::{Workspace, WorkspaceStateError};
 use tree_sitter::{Node, Tree};
 
+// Reach groups all explicit `with` records together. Break ties by their
+// lookup order at this use: with_records yields the innermost record first.
+type LookupOrder = (Reach, usize);
+
 /// The nearest declaration of a name at one use.
 struct Binding {
-    reach: Reach,
+    reach: LookupOrder,
     what: String,
 }
 
@@ -110,6 +114,7 @@ impl<'a> File<'a> {
         }
         // A use in another object can reach the symbol by a nearer way than
         // its declaration does, as a field through `with`.
+        let reach = (reach, 0);
         let reach = self
             .binding(node, names.old)?
             .map_or(reach, |binding| binding.reach.min(reach));
@@ -136,7 +141,10 @@ impl<'a> File<'a> {
         }
         for node in self.other_uses(scope, callable, names.new) {
             let current = self.binding(node, names.new)?;
-            if current.as_ref().is_none_or(|found| found.reach > reach) {
+            if current
+                .as_ref()
+                .is_none_or(|found| found.reach > (reach, 0))
+            {
                 let what = format!("the renamed '{}'", names.old);
                 return Err(self.refusal(node, names.new, names, &what));
             }
@@ -147,17 +155,12 @@ impl<'a> File<'a> {
     /// Refuses the rename when a use of the new name in this file, which the
     /// rename leaves alone, would reach the renamed member of `table` through
     /// `with` or an implicit record.
-    pub(super) fn check_record_uses(
-        &self,
-        table: &str,
-        callable: bool,
-        names: Names<'_>,
-    ) -> Result<(), RenameError> {
+    fn check_record_uses(&self, table: &RecordMember, names: Names<'_>) -> Result<(), RenameError> {
         if names.same() || !al_syntax::contains_identifier(self.text, names.new) {
             return Ok(());
         }
-        for node in self.other_uses(self.tree.root_node(), callable, names.new) {
-            let Some(reach) = self.record_reach(node, table)? else {
+        for node in self.other_uses(self.tree.root_node(), table.callable, names.new) {
+            let Some(reach) = self.record_reach(node, table, names.old)? else {
                 continue;
             };
             let current = self.binding(node, names.new)?;
@@ -174,22 +177,61 @@ impl<'a> File<'a> {
     fn record_reach(
         &self,
         node: Node<'a>,
-        table: &str,
-    ) -> Result<Option<Reach>, WorkspaceStateError> {
-        for value in with_records(node) {
-            let receiver = self.record_type(value)?;
-            if receiver
-                .and_then(|receiver| receiver.type_subtype)
-                .is_some_and(|name| same_name(&name, table))
-            {
-                return Ok(Some(Reach::With));
+        table: &RecordMember,
+        old: &str,
+    ) -> Result<Option<LookupOrder>, WorkspaceStateError> {
+        for (depth, value) in with_records(node).enumerate() {
+            if let Some(receiver) = self.record_type(value)? {
+                if self.carries(&receiver, table, old)? {
+                    return Ok(Some((Reach::With, depth)));
+                }
             }
         }
-        Ok(self
-            .implicit_tables(node)
-            .iter()
-            .any(|name| same_name(name, table))
-            .then_some(Reach::ImplicitRecord))
+        for name in self.implicit_tables(node) {
+            let receiver = ResolvedType {
+                type_name: "Record".to_string(),
+                type_subtype: Some(name),
+            };
+            if self.carries(&receiver, table, old)? {
+                return Ok(Some((Reach::ImplicitRecord, 0)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn carries(
+        &self,
+        receiver: &ResolvedType,
+        table: &RecordMember,
+        old: &str,
+    ) -> Result<bool, WorkspaceStateError> {
+        let Some(name) = receiver.type_subtype.as_deref() else {
+            return Ok(false);
+        };
+        // A qualified subtype can name a different table with the same short
+        // name. Let member resolution handle namespaces and quoted dots.
+        if same_name(name, &table.name) {
+            return Ok(true);
+        }
+        if !name.contains('.') && !table.name.contains('.') {
+            return Ok(false);
+        }
+        let Some(member) = resolution::resolve_member(self.workspace, self.uri, receiver, old)?
+        else {
+            return Ok(false);
+        };
+        let range = match member.kind {
+            ResolvedMemberKind::Field { range: Some(range) }
+            | ResolvedMemberKind::Procedure {
+                range: Some(range), ..
+            } => range,
+            _ => return Ok(false),
+        };
+        Ok(member
+            .uri
+            .as_ref()
+            .is_some_and(|uri| uri.as_str() == table.key.0)
+            && (range.start.line, range.start.character) == (table.key.1, table.key.2))
     }
 
     /// The type of the expression `value` of a `with` statement.
@@ -252,7 +294,7 @@ impl<'a> File<'a> {
         let position = self.position(node);
         let call = is_call(node);
 
-        for value in with_records(node) {
+        for (depth, value) in with_records(node).enumerate() {
             let record = value.utf8_text(self.source()).unwrap_or_default();
             let receiver = self.record_type(value)?;
             let found = match &receiver {
@@ -262,7 +304,7 @@ impl<'a> File<'a> {
             };
             if found {
                 return Ok(Some(Binding {
-                    reach: Reach::With,
+                    reach: (Reach::With, depth),
                     what: format!("a member of '{record}'"),
                 }));
             }
@@ -280,7 +322,7 @@ impl<'a> File<'a> {
                     )
             }) {
                 return Ok(Some(Binding {
-                    reach: Reach::Local,
+                    reach: (Reach::Local, 0),
                     what: format!("the {} '{}'", local.scope, local.name),
                 }));
             }
@@ -293,7 +335,7 @@ impl<'a> File<'a> {
             };
             if self.has_member(&record, name)? {
                 return Ok(Some(Binding {
-                    reach: Reach::ImplicitRecord,
+                    reach: (Reach::ImplicitRecord, 0),
                     what: format!("a member of table '{table}'"),
                 }));
             }
@@ -308,14 +350,14 @@ impl<'a> File<'a> {
                 .find(|decl| decl.scope == VariableScope::Global && same_name(&decl.name, name))
             {
                 return Ok(Some(Binding {
-                    reach: Reach::Object,
+                    reach: (Reach::Object, 0),
                     what: format!("the global variable '{}'", global.name),
                 }));
             }
         }
         if let Some(procedure) = self.procedure_named(object, name) {
             return Ok(Some(Binding {
-                reach: Reach::Object,
+                reach: (Reach::Object, 0),
                 what: format!("the procedure '{procedure}'"),
             }));
         }
@@ -333,7 +375,7 @@ impl<'a> File<'a> {
                     || self.has_member(&record, name)?
                 {
                     return Ok(Some(Binding {
-                        reach: Reach::OwnField,
+                        reach: (Reach::OwnField, 0),
                         what: format!("a field of table '{table}'"),
                     }));
                 }
@@ -367,41 +409,7 @@ impl<'a> File<'a> {
     /// variable, nearest first. Empty in a table, whose own fields come after
     /// its globals.
     fn implicit_tables(&self, node: Node<'a>) -> Vec<String> {
-        implicit_records(node, self.source())
-            .into_iter()
-            .filter_map(|record| match record {
-                RecordScope::Table(table) => Some(table),
-                RecordScope::SourceTableOf(page) => self.source_table(&page),
-                RecordScope::With(_) | RecordScope::Base(_) => None,
-            })
-            .collect()
-    }
-
-    /// The source table of the page that a page extension extends.
-    fn source_table(&self, page: &str) -> Option<String> {
-        if let Some(path) = self.workspace.file_index.object_path(page) {
-            let entry = self.workspace.file_index.cached_parse_entry(&path)?;
-            let source = entry.0.as_bytes();
-            let root = entry.1.root_node();
-            let mut cursor = root.walk();
-            let table = root
-                .children(&mut cursor)
-                .filter(|object| object.kind() == "object_declaration")
-                .filter(|object| {
-                    object
-                        .child_by_field_name("name")
-                        .and_then(|name| al_syntax::node_text_clean(name, source))
-                        .is_some_and(|name| same_name(&name, page))
-                })
-                .find_map(|object| object_property(object, source, "SourceTable"));
-            return table;
-        }
-        self.workspace
-            .symbols
-            .get_by_name(page)
-            .into_iter()
-            .filter(|entry| entry.kind == al_symbols::ObjectKind::Page)
-            .find_map(|entry| self.workspace.symbols.table_property(&entry, "SourceTable"))
+        resolution::members::implicit_tables(self.workspace, self.uri, &self.resolver, node)
     }
 
     /// Whether the name at `node` is an argument that names a field of the
@@ -414,7 +422,8 @@ impl<'a> File<'a> {
         let position = self.position(node);
         let Some(receiver) = argument.receiver_text(self.source()) else {
             // `SetRange(Amount)` on the implicit record.
-            return self.resolver.resolve_type("Rec", position.into()).is_some()
+            return with_records(node).next().is_some()
+                || ancestors(node).any(is_table)
                 || !self.implicit_tables(node).is_empty();
         };
         resolution::resolve_expression_type(
@@ -487,12 +496,18 @@ fn declared<'a>(file: &File<'a>, decl: &BindKey) -> Option<Declared<'a>> {
     None
 }
 
+struct RecordMember {
+    name: String,
+    callable: bool,
+    key: BindKey,
+}
+
 /// What the edited and the other files have to be checked against.
 pub(super) struct Reachable {
     reach: Option<Reach>,
     /// The tables whose record carries the renamed symbol, and whether it is
     /// a procedure.
-    tables: Vec<(String, bool)>,
+    tables: Vec<RecordMember>,
 }
 
 /// Checks the object of each declaration in `targets`, and returns what the
@@ -520,7 +535,11 @@ pub(super) fn check_declarations(
         declared.check(&file, names)?;
         reachable.reach = Some(declared.reach);
         if let Some(table) = declared.table {
-            reachable.tables.push((table, declared.callable));
+            reachable.tables.push(RecordMember {
+                name: table,
+                callable: declared.callable,
+                key: target.clone(),
+            });
         }
     }
     Ok(reachable)
@@ -554,8 +573,8 @@ impl Reachable {
         file: &File<'_>,
         names: Names<'_>,
     ) -> Result<(), RenameError> {
-        for (table, callable) in &self.tables {
-            file.check_record_uses(table, *callable, names)?;
+        for table in &self.tables {
+            file.check_record_uses(table, names)?;
         }
         Ok(())
     }

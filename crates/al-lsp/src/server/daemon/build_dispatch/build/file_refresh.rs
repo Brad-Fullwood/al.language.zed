@@ -474,7 +474,22 @@ mod tests {
         let second = app_with_symbols(tmp.path(), "Second", &["SECOND"]);
         let old = first.join("Moved.al");
         let new = second.join("Moved.al");
-        let content = r#"codeunit 50101 "Moved" { }"#.to_string();
+        let content = r#"codeunit 50101 "Moved"
+{
+#if FIRST
+    procedure FromFirst() begin end;
+#endif
+#if SECOND
+    procedure FromSecond() begin end;
+#endif
+}"#
+        .to_string();
+        let outline = |uri: &url::Url| {
+            let symbols = al_analysis::queries::symbols::document_symbols(&ws, uri).unwrap();
+            let methods = symbols[0].children.as_deref().unwrap();
+            assert_eq!(methods.len(), 1);
+            methods[0].name.clone()
+        };
         std::fs::write(&old, &content).unwrap();
         ws.file_index.add_file(old.clone(), content.clone());
         let old_uri = url::Url::from_file_path(&old).unwrap();
@@ -482,10 +497,12 @@ mod tests {
         ws.documents.open(old_uri.clone(), content).unwrap();
         crate::server::daemon::set_document_symbols(&ws, &old_uri, &old);
         assert_eq!(&*ws.documents.preprocessor_symbols(&old_uri), ["FIRST"]);
+        assert_eq!(outline(&old_uri), "FromFirst");
 
         rename_al_file_and_refresh(&ws, &old, &new).unwrap();
 
         assert_eq!(&*ws.documents.preprocessor_symbols(&new_uri), ["SECOND"]);
+        assert_eq!(outline(&new_uri), "FromSecond");
         assert!(ws.documents.preprocessor_symbols(&old_uri).is_empty());
     }
 

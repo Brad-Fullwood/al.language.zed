@@ -847,9 +847,13 @@ internal class CodeAnalysisBridge
             methods = t.Methods.Select(m => new
             {
                 name = m.Name,
-                parameters = m.Params.Select(p => new { name = p.Name, typeName = p.TypeName, isVar = p.IsVar }).ToArray(),
+                parameters = m.Params.Select(p => new {
+                    name = p.Name, typeName = p.TypeName, isVar = p.IsVar,
+                    isOptional = p.IsOptional, isParams = p.IsParams
+                }).ToArray(),
                 returnType = m.ReturnType,
                 isStatic = m.IsStatic,
+                onPremOnly = m.OnPremOnly,
                 documentation = "",
             }).ToArray(),
             enumValues = t.EnumValues.ToArray(),
@@ -1800,8 +1804,13 @@ internal class CodeAnalysisBridge
         {
             if (type == null) return null;
             if (generic) return type.ToString();
-            return Prop<string>(type, type.GetType(), "Name")
-                ?? Prop(type, type.GetType(), "NavTypeKind")?.ToString() ?? type.ToString();
+            var name = Prop<string>(type, type.GetType(), "Name")
+                ?? Prop(type, type.GetType(), "NavTypeKind")?.ToString();
+            // Name is empty for arrays and erases collection arguments on
+            // ordinary methods like Text.Split. Use the compiler's AL type
+            // spelling before de-duplicating overloads.
+            if (name is "" or "List" or "Dictionary") return type.ToString() ?? name;
+            return name ?? type.ToString();
         }
         var rv = Prop(ms, mst, "ReturnValueSymbol");
         var retType = (rv == null ? null : Display(Prop(rv, rv.GetType(), "ReturnType")))
@@ -1818,7 +1827,10 @@ internal class CodeAnalysisBridge
                 var ptp = pt.GetProperty("ParameterType", BindingFlags.Instance | BindingFlags.Public)?.GetValue(p);
                 var ptn = Display(ptp) ?? "Variant";
                 var isVar = false; try { isVar = Prop<bool>(p, pt, "IsVar"); } catch { }
-                parms.Add(new BParamInfo { Name = Prop<string>(p, pt, "Name") ?? "param", TypeName = ptn, IsVar = isVar });
+                parms.Add(new BParamInfo {
+                    Name = Prop<string>(p, pt, "Name") ?? "param", TypeName = ptn, IsVar = isVar,
+                    IsOptional = Prop<bool>(p, pt, "IsOptional"), IsParams = Prop<bool>(p, pt, "IsParams")
+                });
             }
         }
 
@@ -1826,7 +1838,15 @@ internal class CodeAnalysisBridge
         var ti = types[typeName];
         if (!ti.Methods.Any(m => m.Name == name && m.IsStatic == isStatic &&
             m.Params.Select(p => (p.TypeName, p.IsVar)).SequenceEqual(parms.Select(p => (p.TypeName, p.IsVar)))))
-            ti.Methods.Add(new BMethodInfo { Name = name, IsStatic = isStatic, Params = parms, ReturnType = retType });
+        {
+            // Scope is per overload. Keep every method in the shared catalog
+            // so nested applications can have different deployment targets.
+            var onPremOnly = Prop(ms, mst, "CompilationScope")?.ToString() == "OnPrem";
+            ti.Methods.Add(new BMethodInfo
+            {
+                Name = name, IsStatic = isStatic, OnPremOnly = onPremOnly, Params = parms, ReturnType = retType
+            });
+        }
     }
 
     private object ExtractCompletions(object comp, object sm, object root, int pos)
@@ -2059,5 +2079,12 @@ internal class CodeAnalysisBridge
 }
 
 internal class BTypeInfo { public string Name = ""; public List<BMethodInfo> Methods = new(); public List<string> EnumValues = new(); }
-internal class BMethodInfo { public string Name = ""; public bool IsStatic; public List<BParamInfo> Params = new(); public string? ReturnType; }
-internal class BParamInfo { public string Name = ""; public string TypeName = "Variant"; public bool IsVar; }
+internal class BMethodInfo { public string Name = ""; public bool IsStatic; public bool OnPremOnly; public List<BParamInfo> Params = new(); public string? ReturnType; }
+internal class BParamInfo
+{
+    public string Name = "";
+    public string TypeName = "Variant";
+    public bool IsVar;
+    public bool IsOptional;
+    public bool IsParams;
+}

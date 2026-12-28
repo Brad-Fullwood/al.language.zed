@@ -118,10 +118,17 @@ impl AlParser {
         symbols: &[S],
         previous: Option<(&str, Tree)>,
     ) -> Tree {
-        let edited = previous.map(|(old, mut tree)| {
-            tree.edit(&changed_span(old, text));
-            tree
-        });
+        let edited = if let Some((old, mut tree)) = previous {
+            let edit = changed_span(old, text);
+            if let Some(token) = token_preserving_edit(&tree, old, text, &edit) {
+                tree.edit(&token);
+                return tree;
+            }
+            tree.edit(&edit);
+            Some(tree)
+        } else {
+            None
+        };
         tree_sitter_al::with_preprocessor_symbols(symbols, || {
             PARSER.with_borrow_mut(|parser| parser.parse_tree(text, edited.as_ref()))
         })
@@ -169,6 +176,106 @@ impl AlParser {
     pub fn parse_quick_with_symbols<S: AsRef<str>>(text: &str, symbols: &[S]) -> ParseResult {
         tree_sitter_al::with_preprocessor_symbols(symbols, || Self::parse_quick(text))
     }
+}
+
+// Tree-sitter's incremental parser can still walk much of a large codeunit.
+// When a clean leaf keeps exactly the same token kind, Tree::edit alone can
+// move the rest of the tree. Edits touching syntax go through the parser.
+fn token_preserving_edit(tree: &Tree, old: &str, new: &str, edit: &InputEdit) -> Option<InputEdit> {
+    use crate::binding::ancestors;
+
+    fn word_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn plain_identifier(word: &str) -> bool {
+        // The scanner can also emit metadata and property keywords, which
+        // are legal names in some contexts and absent from is_keyword.
+        let kw = crate::language_data::keywords();
+        !word.is_empty()
+            && !word.as_bytes()[0].is_ascii_digit()
+            && word.bytes().all(word_byte)
+            && !crate::language_data::is_keyword(word)
+            && !kw
+                .metadata
+                .iter()
+                .chain(&kw.property)
+                .any(|k| k.keyword.eq_ignore_ascii_case(word))
+    }
+
+    let root = tree.root_node();
+    // A zero-width insertion can be on either edge of a name. Ask for
+    // a byte inside the old token so punctuation does not win the lookup.
+    let (mut start, mut stop) = (edit.start_byte, edit.old_end_byte);
+    if start == stop {
+        if start > 0 && word_byte(old.as_bytes()[start - 1]) {
+            start -= 1;
+        } else {
+            stop += 1;
+        }
+    }
+    let leaf = root.descendant_for_byte_range(start, stop)?;
+    if leaf.child_count() != 0
+        || leaf.kind() != leaf.grammar_name()
+        || leaf.start_byte() > edit.start_byte
+        || leaf.end_byte() < edit.old_end_byte
+    {
+        return None;
+    }
+    if root.has_error() {
+        // Keep parser recovery for damaged members. A separate, intact
+        // procedure body can still use the same leaf checks as a clean file.
+        let procedure = ancestors(leaf)
+            .skip_while(|node| node.kind() != "begin_end_block")
+            .find(|node| matches!(node.kind(), "procedure_declaration" | "trigger_declaration"))?;
+        if procedure.has_error()
+            || procedure.parent()?.kind() != "object_body"
+            || ancestors(procedure).any(|node| node.is_error())
+        {
+            return None;
+        }
+    }
+    let end = edit.new_end_byte + (leaf.end_byte() - edit.old_end_byte);
+    let before = old.get(leaf.byte_range())?;
+    let after = new.get(leaf.start_byte()..end)?;
+    match leaf.kind() {
+        "identifier" => {
+            let boundary = |b: &u8| b.is_ascii() && !word_byte(*b);
+            if !plain_identifier(before)
+                || !plain_identifier(after)
+                || !old.as_bytes()[..leaf.start_byte()]
+                    .last()
+                    .is_none_or(boundary)
+                || !new.as_bytes().get(end).is_none_or(boundary)
+            {
+                return None;
+            }
+        }
+        "quoted_identifier" | "string" => {
+            let quote = if leaf.kind() == "string" { '\'' } else { '"' };
+            let simple = |s: &str| {
+                s.strip_prefix(quote)
+                    .and_then(|s| s.strip_suffix(quote))
+                    .is_some_and(|s| !s.contains([quote, '\r', '\n', '\0']))
+            };
+            if !simple(before) || !simple(after) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+
+    // Inserting at the end of a leaf normally edits the next token's
+    // padding. Replace the whole leaf so both boundaries move correctly.
+    let pos = leaf.start_position();
+    Some(InputEdit {
+        start_byte: leaf.start_byte(),
+        old_end_byte: leaf.end_byte(),
+        new_end_byte: end,
+        start_position: pos,
+        old_end_position: leaf.end_position(),
+        new_end_position: Point::new(pos.row, pos.column + after.len()),
+    })
 }
 
 // LSP ranges address the rope in UTF-16 and a batch can span several

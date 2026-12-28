@@ -1,9 +1,12 @@
 //! If-to-case conversion source action.
 
+use al_syntax::IdentifierText;
 use url::Url;
 
+#[cfg(test)]
+use super::Range;
 use super::{detect_indent, single_edit_ws};
-use super::{CodeActionEntry, CodeActionKind, Range, TextEdit};
+use super::{CodeActionEntry, CodeActionKind, TextEdit};
 
 /// [`source_action_if_to_case_in`] with the document's current text and tree, for tests.
 #[cfg(test)]
@@ -13,52 +16,78 @@ pub(super) fn source_action_if_to_case(
     text: &str,
     range: Range,
 ) -> Option<CodeActionEntry> {
-    match al_source::parsing::get_or_parse(&workspace.documents, uri) {
-        Some((_, tree)) => source_action_if_to_case_in(uri, text, &tree, range),
-        None => None,
-    }
+    let (_, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
+    let cursor = super::ActionCursor::at(text, range.start)?;
+    source_action_if_to_case_in(uri, text, &tree, cursor.point)
 }
 
 pub(super) fn source_action_if_to_case_in(
     uri: &Url,
     text: &str,
     tree: &tree_sitter::Tree,
-    range: Range,
+    point: tree_sitter::Point,
 ) -> Option<CodeActionEntry> {
     let root = tree.root_node();
     let source = text.as_bytes();
-
-    // Find the if_statement node at the cursor position.
-    // LSP positions use UTF-16 code units for character offset; tree-sitter uses byte offsets.
-    // Bounds-check the line index: a stale range from the client (sent before
-    // the document was edited) could point past the end of the document. Without
-    // the check, lines().nth() returns None and unwrap_or("") silently makes
-    // col_bytes = 0, yielding a Point at (start_line, 0) that does not
-    // correspond to the user's cursor — the action would either misfire or
-    // attach to the wrong if_statement at the document start.
-    let cursor_line = text.lines().nth(range.start.line as usize)?;
-    let col_bytes =
-        crate::resolution::utf16_col_to_byte_offset(cursor_line, range.start.character as usize);
-    let point = tree_sitter::Point::new(range.start.line as usize, col_bytes);
     let if_node = find_outermost_if_at_point(root, point)?;
 
-    let mut branches: Vec<(String, String, String)> = Vec::new();
-    let mut else_body: Option<String> = None;
-    let mut common_var: Option<String> = None;
-
-    walk_if_chain(
-        if_node,
-        source,
-        &mut branches,
-        &mut else_body,
-        &mut common_var,
-    );
-
-    if branches.len() < 3 || common_var.is_none() {
+    if if_node.has_error() || al_syntax::binding::with_records(if_node).next().is_some() {
         return None;
     }
 
-    let var_name = common_var?;
+    let mut branches = Vec::new();
+    let mut current = if_node;
+    let else_body = loop {
+        let condition = current.child_by_field_name("condition")?;
+        let (selector, label) = extract_equality_operands(condition, source)?;
+        let body = current.child_by_field_name("consequence")?;
+        branches.push((selector, label, body));
+
+        let Some(alt) = current.child_by_field_name("alternative") else {
+            break None;
+        };
+        // Only follow the alternative, never an if nested in the consequence.
+        let inner = alt.child(0)?;
+        if alt.child_count() != 1 || inner.kind() != "if_statement" {
+            break Some(alt);
+        }
+        current = inner;
+    };
+    if branches.len() < 3 {
+        return None;
+    }
+
+    // A bare AL name can call a parameterless procedure. Only collapse
+    // repeated evaluations when the name resolves to a variable.
+    let var_name = branches[0].0;
+    let name = var_name.unquote_identifier();
+    let range = al_syntax::ts_range_to_syntax(&if_node.range(), source);
+    let resolver = al_syntax::TypeResolver::new(tree, text);
+    let variable = resolver.resolve_type(&name, range.start)?;
+    if variable.scope == al_syntax::VariableScope::Global
+        && !resolver.implicit_records(if_node).is_empty()
+    {
+        return None;
+    }
+    let selector_type = variable.type_keyword().to_ascii_lowercase();
+    let mut seen = std::collections::HashSet::new();
+    for &(selector, label, _) in &branches {
+        if !name.is_identifier(&selector.unquote_identifier())
+            || !seen.insert(label_key(label, &selector_type)?)
+        {
+            return None;
+        }
+    }
+
+    // Rebuilding the chain discards interstitial comments and directives,
+    // and reindenting multiline verbatim strings changes their contents.
+    if !al_syntax::walk_tree_until(if_node, &mut |n| {
+        !n.is_extra()
+            && (n.kind() != "verbatim_string" || n.start_position().row == n.end_position().row)
+    }) {
+        return None;
+    }
+
     let indent = detect_indent(text, if_node.start_position().row as u32);
     let inner_indent = format!("{}    ", indent);
     let body_indent = format!("{}        ", indent);
@@ -66,41 +95,22 @@ pub(super) fn source_action_if_to_case_in(
     // The first line replaces the `if` in place, so it must not re-emit the
     // statement's own indentation.
     let mut case_text = format!("case {} of\n", var_name);
-    for (_, value, body) in &branches {
+    for (_, value, body) in branches {
         case_text.push_str(&format!("{}{}:\n", inner_indent, value));
-        push_branch_body(&mut case_text, body, &body_indent);
+        push_branch_body(&mut case_text, text, body, &body_indent)?;
     }
-    if let Some(ref eb) = else_body {
+    if let Some(eb) = else_body {
         case_text.push_str(&format!("{}else\n", inner_indent));
-        push_branch_body(&mut case_text, eb, &body_indent);
+        push_branch_body(&mut case_text, text, eb, &body_indent)?;
     }
     // No trailing newline: the replaced range stops at the end of the
     // `if_statement` node, so the statement's own `;` (which the grammar puts
     // *outside* the node) and anything else on that line stay intact.
     case_text.push_str(&format!("{}end", indent));
 
-    let start_row = if_node.start_position().row;
-    let end_row = if_node.end_position().row;
-    let start_line_text = text.lines().nth(start_row).unwrap_or("");
-    let end_line_text = text.lines().nth(end_row).unwrap_or("");
     let edit = TextEdit {
-        range: Range {
-            start: super::Position {
-                line: start_row as u32,
-                character: al_syntax::byte_col_to_utf16_col(
-                    start_line_text,
-                    if_node.start_position().column,
-                ),
-            },
-            end: super::Position {
-                line: end_row as u32,
-                character: al_syntax::byte_col_to_utf16_col(
-                    end_line_text,
-                    if_node.end_position().column,
-                ),
-            },
-        },
-        new_text: case_text,
+        range: range.into(),
+        new_text: case_text.replace('\n', super::doc_region::line_ending(text)),
     };
 
     Some(CodeActionEntry {
@@ -114,55 +124,42 @@ pub(super) fn source_action_if_to_case_in(
 /// Append one case-branch body to `out`, re-indented under `body_indent` and
 /// terminated with `;`.
 ///
-/// The branch body is copied out of the source verbatim, so every line after
-/// the first still carries its original file indentation while the first line
-/// (which started at the node position) carries none. Emitting
-/// `body_indent + line.trim()` for every line — as this used to — flattened all
-/// nested `begin/end` and `if` structure inside the branch. Relative
-/// indentation is therefore preserved by shifting each continuation line by its
-/// offset from the block's own minimum indentation.
-///
-/// AL separates case branches with `;`, and the grammar puts a statement's
-/// terminating `;` *outside* the `if_statement` node, so the extracted body
-/// never carries one. Append it when it is missing, otherwise the generated
-/// `case` does not compile.
-fn push_branch_body(out: &mut String, body: &str, body_indent: &str) {
-    let lines: Vec<&str> = body.trim_end().lines().collect();
-    if lines.is_empty() {
-        return;
-    }
-    let min_indent = lines
-        .iter()
-        .skip(1)
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| line.len() - line.trim_start().len())
-        .min()
-        .unwrap_or(0);
-
-    let mut rendered: Vec<String> = Vec::with_capacity(lines.len());
-    for (index, line) in lines.iter().enumerate() {
-        if line.trim().is_empty() {
-            rendered.push(String::new());
-            continue;
+/// The node starts after its indentation, or after an inline `then`. Shift
+/// continuation lines by the indentation of that source line. The shallowest
+/// continuation may itself be nested (e.g. the sole statement of a loop).
+fn push_branch_body(
+    out: &mut String,
+    text: &str,
+    node: tree_sitter::Node,
+    body_indent: &str,
+) -> Option<()> {
+    let start = node.start_byte();
+    let prefix = &text[start - node.start_position().column..start];
+    let body = node.utf8_text(text.as_bytes()).ok()?.trim_end();
+    // An inline block may close further left than the line it starts on.
+    let indent = std::iter::once(prefix)
+        .chain(body.lines().skip(1).filter(|line| !line.trim().is_empty()))
+        .map(|line| &line[..line.len() - line.trim_start().len()])
+        .min_by_key(|indent| indent.len())?;
+    for (index, line) in body.lines().enumerate() {
+        if index != 0 {
+            out.push('\n');
         }
-        let extra = if index == 0 {
-            0
-        } else {
-            (line.len() - line.trim_start().len()).saturating_sub(min_indent)
-        };
-        rendered.push(format!("{body_indent}{}{}", " ".repeat(extra), line.trim()));
-    }
-
-    if let Some(last) = rendered.iter_mut().rev().find(|line| !line.is_empty()) {
-        if !last.trim_end().ends_with(';') {
-            last.push(';');
+        if !line.trim().is_empty() {
+            out.push_str(body_indent);
+            out.push_str(
+                line.strip_prefix(indent)
+                    .unwrap_or_else(|| line.trim_start())
+                    .trim_end(),
+            );
         }
     }
-
-    for line in rendered {
-        out.push_str(&line);
-        out.push('\n');
+    // The surrounding statement list normally owns the terminating semicolon.
+    if !body.ends_with(';') {
+        out.push(';');
     }
+    out.push('\n');
+    Some(())
 }
 
 fn find_outermost_if_at_point(
@@ -198,147 +195,75 @@ fn find_outermost_if_at_point(
     Some(node)
 }
 
-/// Each branch is (variable_text, value_text, body_text).  Sets
-/// `common_var` to `None` if variables differ across branches.  An iterative
-/// loop avoids unbounded recursion on deeply nested if/else chains.
-fn walk_if_chain(
+/// The grammar stores all binary operators in a flat expression. Accept
+/// exactly one equality, with a bare name on either side and a literal opposite.
+fn extract_equality_operands<'a>(
     node: tree_sitter::Node,
-    source: &[u8],
-    branches: &mut Vec<(String, String, String)>,
-    else_body: &mut Option<String>,
-    common_var: &mut Option<String>,
-) {
-    let mut current = node;
-    loop {
-        if current.kind() != "if_statement" {
-            return;
+    source: &'a [u8],
+) -> Option<(&'a str, &'a str)> {
+    if node.child_count() != 3 || node.child(1)?.utf8_text(source).ok()? != "=" {
+        return None;
+    }
+    let left = node.child(0)?;
+    let right = node.child(2)?;
+    for (mut selector, label) in [(left, right), (right, left)] {
+        while selector.child_count() == 1 {
+            selector = selector.child(0)?;
         }
+        if matches!(selector.kind(), "identifier" | "quoted_identifier") {
+            return Some((
+                selector.utf8_text(source).ok()?,
+                label.utf8_text(source).ok()?,
+            ));
+        }
+    }
+    None
+}
 
-        if let Some(condition) = current.child_by_field_name("condition") {
-            if let Some((var, val)) = extract_equality_operands(condition, source) {
-                match common_var {
-                    Some(ref cv) if !cv.eq_ignore_ascii_case(&var) => {
-                        *common_var = None;
-                        return;
-                    }
-                    None if branches.is_empty() => {
-                        *common_var = Some(var.clone());
-                    }
-                    _ => {}
-                }
-
-                let body = current
-                    .child_by_field_name("consequence")
-                    .and_then(|n| n.utf8_text(source).ok())
-                    .unwrap_or("")
-                    .to_string();
-                branches.push((var, val, body));
+/// Keep the original spelling in the edit. Compare numbers without rounding
+/// so 01, 1.0 and 1 cannot produce overlapping case arms.
+fn label_key(label: &str, selector_type: &str) -> Option<String> {
+    // Rust integer parsing accepts a leading plus, but the AL scanner
+    // only recognises a minus as the sign of a case label.
+    if label.starts_with('+') {
+        return None;
+    }
+    match selector_type {
+        "char" if al_syntax::is_char_literal(label) => Some(label.to_owned()),
+        "text" | "code" => {
+            let value = label.strip_prefix('\'')?.strip_suffix('\'')?;
+            Some(if selector_type == "code" {
+                value.trim().to_uppercase()
             } else {
-                *common_var = None;
-                return;
+                value.to_owned()
+            })
+        }
+        "integer" => Some(label.parse::<i32>().ok()?.to_string()),
+        "biginteger" => Some(
+            label
+                .trim_end_matches(['L', 'l'])
+                .parse::<i64>()
+                .ok()?
+                .to_string(),
+        ),
+        "decimal" => {
+            let unsigned = label.strip_prefix('-').unwrap_or(label);
+            let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+            if whole.is_empty()
+                || !whole
+                    .bytes()
+                    .chain(fraction.bytes())
+                    .all(|b| b.is_ascii_digit())
+            {
+                return None;
             }
+            let whole = whole.trim_start_matches('0');
+            let fraction = fraction.trim_end_matches('0');
+            let negative = label.starts_with('-') && !(whole.is_empty() && fraction.is_empty());
+            Some(format!("{negative}:{whole}.{fraction}"))
         }
-
-        let Some(alt) = current.child_by_field_name("alternative") else {
-            return;
-        };
-        // The alternative is a `statement` node wrapping the actual node.
-        let inner = if alt.kind() == "statement" && alt.child_count() == 1 {
-            alt.child(0).unwrap_or(alt)
-        } else {
-            alt
-        };
-        if inner.kind() == "if_statement" {
-            current = inner;
-        } else {
-            *else_body = alt.utf8_text(source).ok().map(|s| s.to_string());
-            return;
-        }
+        _ => None,
     }
-}
-
-/// Extract (left, right) from an equality expression `left = right`.
-/// Tree-sitter structure: expression -> unary_expression, binary_operator(operator "="), unary_expression
-fn extract_equality_operands(node: tree_sitter::Node, source: &[u8]) -> Option<(String, String)> {
-    // Iteratively unwrap single-child wrapper nodes to avoid recursion on
-    // deeply nested AST wrappers.
-    let mut node = node;
-    while node.child_count() == 1 {
-        node = node.child(0)?;
-    }
-
-    let child_count = node.child_count();
-    if child_count < 3 {
-        return None;
-    }
-
-    // Find the `=` operator — can be `binary_operator` wrapping `operator`, or direct `operator`
-    let mut eq_idx = None;
-    for i in 0..child_count {
-        let child = node.child(i)?;
-        let is_eq = match child.kind() {
-            "binary_operator" | "operator" => child
-                .utf8_text(source)
-                .ok()
-                .map(|t| t.trim() == "=")
-                .unwrap_or(false),
-            _ => false,
-        };
-        if is_eq {
-            eq_idx = Some(i);
-            break;
-        }
-    }
-
-    let eq_idx = eq_idx?;
-    if eq_idx == 0 || eq_idx + 1 >= child_count {
-        return None;
-    }
-
-    let left_start = node.child(0)?.start_byte();
-    let left_end = node.child(eq_idx)?.start_byte();
-    let left = std::str::from_utf8(&source[left_start..left_end])
-        .ok()?
-        .trim()
-        .to_string();
-
-    let right_start = node.child(eq_idx)?.end_byte();
-    let right_end = node.child(child_count - 1)?.end_byte();
-    let right = std::str::from_utf8(&source[right_start..right_end])
-        .ok()?
-        .trim()
-        .to_string();
-
-    if left.is_empty() || right.is_empty() {
-        return None;
-    }
-
-    // Normalize Yoda-style conditions: if the left side is a literal (number, quoted
-    // string, keyword), swap so the variable is always the first element.
-    if is_literal(&left) && !is_literal(&right) {
-        Some((right, left))
-    } else {
-        Some((left, right))
-    }
-}
-
-/// Handles: integer/decimal numbers, single-quoted AL strings, `true`/`false`.
-fn is_literal(s: &str) -> bool {
-    let t = s.trim();
-    if t.chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit() || c == '-')
-        && t.chars().skip(1).all(|c| c.is_ascii_digit() || c == '.')
-    {
-        return true;
-    }
-    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-        return true;
-    }
-    if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false") {
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -718,6 +643,148 @@ mod tests {
             "Out-of-range line must not yield an if-to-case action; got: {:?}",
             action
         );
+    }
+
+    fn chain(conditions: [&str; 3]) -> String {
+        let [a, b, c] = conditions;
+        format!(
+            "codeunit 50100 Probe\n{{\n    procedure RunIt(x: Integer; y: Integer; ok: Boolean)\n    begin\n        if {a} then Message('one') else if {b} then Message('two') else if {c} then Message('three') else Message('other'); Message('tail');\n    end;\n    local procedure NextValue(): Integer begin exit(1); end;\n}}\n"
+        )
+    }
+
+    #[test]
+    fn if_to_case_requires_one_stable_selector_and_distinct_literal_labels() {
+        let unsafe_chains = [
+            ["NextValue() = 1", "NextValue() = 2", "NextValue() = 3"],
+            ["NextValue = 1", "NextValue = 2", "NextValue = 3"],
+            ["x = 1", "X = 2", "1 = x"],
+            ["x = 1", "x = 2", "x = 01"],
+            ["x = 1", "x = 2 and ok", "x = 3"],
+            ["x = 1", "x = 2", "x = 3 or ok"],
+            ["x = 1", "x = y", "x = 3"],
+            ["x = 1", "\"Y\" = 2", "x = 3"],
+            ["x = 1", "x = 2", "x = 3 /*keep*/"],
+        ]
+        .map(chain);
+        let stable = chain(["x = 1", "x = 2", "x = 3"]);
+        for code in unsafe_chains.into_iter().chain([
+            stable.replacen("then Message", "then /*keep*/ Message", 1),
+            stable.replace("'one'", "@'one\n  two'"),
+            stable
+                .replace("x: Integer", "x: Decimal")
+                .replace("x = 3", "x = 1.00"),
+        ]) {
+            let ws = Workspace::new();
+            let uri = Url::parse("file:///test/Unsafe.al").unwrap();
+            open_doc(&ws, &uri, &code);
+            let pos = super::super::Position {
+                line: 4,
+                character: 8,
+            };
+            assert!(
+                source_action_if_to_case(
+                    &ws,
+                    &uri,
+                    &code,
+                    Range {
+                        start: pos,
+                        end: pos
+                    }
+                )
+                .is_none(),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn if_to_case_declines_unary_plus_labels() {
+        let code = chain(["x = +1", "x = 2", "x = 3"]);
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/Plus.al").unwrap();
+        open_doc(&ws, &uri, &code);
+        let pos = super::super::Position {
+            line: 4,
+            character: 8,
+        };
+        let range = Range {
+            start: pos,
+            end: pos,
+        };
+        assert!(source_action_if_to_case(&ws, &uri, &code, range).is_none());
+    }
+
+    #[test]
+    fn if_to_case_keeps_loop_indentation_with_and_without_a_block() {
+        let code = chain(["x = 1", "x = 2", "x = 3"])
+            .replace(" else if ", "\n        else if ")
+            .replace(
+                "then Message('one')",
+                "then\n            while ok do\n                Message('one')",
+            )
+            .replace(
+                "then Message('two')",
+                "then begin\n            while ok do\n                Message('two');\n        end",
+            );
+        let (updated, _) = convert(&code, "file:///test/Loops.al", 4);
+        let expected = [
+            "            1:",
+            "                while ok do",
+            "                    Message('one');",
+            "            2:",
+            "                begin",
+            "                    while ok do",
+            "                        Message('two');",
+            "                end;",
+            "            3:",
+        ]
+        .join("\n");
+        assert!(updated.contains(&expected), "{updated}");
+    }
+
+    #[test]
+    fn if_to_case_applies_at_utf16_cursor_preserving_literals_else_and_crlf() {
+        let prefix = "        Message('🙂'); ";
+        let code = chain(["x = 'a'", "'b' = \"X\"", "X = 'c''d'"])
+            .replace("x: Integer", "x: Text")
+            .replace("        if", &format!("{prefix}if"))
+            .replace("'other'", "'🙂'")
+            .replace('\n', "\r\n");
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/Stable.al").unwrap();
+        open_doc(&ws, &uri, &code);
+        let pos = super::super::Position {
+            line: 4,
+            character: prefix.encode_utf16().count() as u32,
+        };
+        let action = source_action_if_to_case(
+            &ws,
+            &uri,
+            &code,
+            Range {
+                start: pos,
+                end: pos,
+            },
+        )
+        .unwrap();
+        let updated =
+            super::super::test_support::assert_action_applies_cleanly(&code, &action, "if_to_case");
+        let (before, _) = code.split_once("if x").unwrap();
+        let (_, after) = code.split_once("; Message('tail')").unwrap();
+        let expected = [
+            "case x of",
+            "            'a':",
+            "                Message('one');",
+            "            'b':",
+            "                Message('two');",
+            "            'c''d':",
+            "                Message('three');",
+            "            else",
+            "                Message('🙂');",
+            "        end; Message('tail')",
+        ]
+        .join("\r\n");
+        assert_eq!(updated, format!("{before}{expected}{after}"));
     }
 
     fn convert(al_code: &str, uri_str: &str, cursor_line: u32) -> (String, String) {

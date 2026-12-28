@@ -21,6 +21,9 @@ use super::{diagnostics, AlServer, WorkspaceInitState};
 pub(crate) struct InitControls {
     /// True while a settings prompt is open. One prompt at a time per server.
     pub(crate) settings_prompt_open: Arc<AtomicBool>,
+    /// A reindex can replace the caller while the editor still shows its
+    /// question. Keep at most one unanswered download prompt per server.
+    download_prompt: Arc<tokio::sync::Mutex<()>>,
     /// Held by each blocking source scan or package load, so at most one runs per server.
     pub(crate) index_build: Arc<tokio::sync::Mutex<()>>,
     /// The gaps [`warn_incomplete_index`] last told the user about.
@@ -283,6 +286,7 @@ pub(crate) async fn initialize_workspace(
         }
         Err(e) => {
             warn!(error = %e, "AL toolchain not found (continuing without)");
+            refresh_offline_builtins(&workspace, &e).await;
             client
                 .show_message(MessageType::WARNING, format!("AL toolchain not found: {e}"))
                 .await;
@@ -526,7 +530,8 @@ pub(crate) async fn initialize_workspace(
         if session_cancelled(&session) {
             return Ok(());
         }
-        if download_missing_symbols(&workspace, &client, &session, &project, &deps).await {
+        if download_missing_symbols(&workspace, &client, &session, &project, &deps, controls).await
+        {
             if session_cancelled(&session) {
                 return Ok(());
             }
@@ -578,9 +583,11 @@ async fn download_missing_symbols(
     session: &Option<LspSessionState>,
     project: &al_project::project::AlProject,
     deps: &[al_project::project::AppDependency],
+    controls: &InitControls,
 ) -> bool {
     let has_server = !project.server_configs.is_empty();
-    let Some(source) = prompt_download_symbols(client, deps, has_server).await else {
+    let Some(source) = prompt_download_symbols(client, deps, has_server, controls, session).await
+    else {
         return false;
     };
     // Resolve the whole dependency closure: a downloaded package's own
@@ -637,6 +644,38 @@ async fn download_missing_symbols(
     }
 }
 
+/// Discovery can finish after another initialization has selected a real
+/// compiler. Hold the selection through publication, just like bridge results.
+async fn refresh_offline_builtins(
+    workspace: &Workspace,
+    error: &al_project::errors::DiscoveryError,
+) {
+    let selected = workspace.toolchain.read().await;
+    if selected.is_some() {
+        return;
+    }
+    if !matches!(
+        error,
+        al_project::errors::DiscoveryError::AlToolNotInstalled { .. }
+    ) {
+        // Reindex could no longer inspect a previously empty tool store.
+        // Replace both offline indexes atomically with an unversioned cache.
+        crate::semantic::set_builtins(workspace, Vec::new(), "");
+        return;
+    }
+    if workspace
+        .builtins
+        .read()
+        .is_ok_and(|types| !types.is_empty())
+    {
+        return;
+    }
+    if let Some((version, types)) = crate::semantic::cache::offline_builtins() {
+        info!(%version, count = types.len(), "Loaded offline built-in types");
+        crate::semantic::set_builtins(workspace, types, &version);
+    }
+}
+
 /// Load built-ins from the cache or a matching bundled catalog and error codes from disk.
 ///
 /// Extracted from `AlServer::load_caches_from_disk` to be callable from the background init task.
@@ -681,8 +720,7 @@ async fn publish_complete_generation(
     packages: &[al_symbols::model::SymbolPackage],
     failures: Vec<al_symbols::PackageLoadFailure>,
 ) {
-    // didOpen/didChange take a generation read guard. Once this write guard is
-    // acquired, the document store and its corresponding file-index overlays
+    // didOpen and didChange take the same write guard, so editor overlays
     // cannot advance until publication finishes.
     let _publication = workspace.generation_lock.write().await;
     // The project guard is taken before the first index swap, so the mutation
@@ -698,11 +736,15 @@ async fn publish_complete_generation(
         else {
             continue;
         };
-        // The scan already parsed saved tabs with the new project settings.
-        // Only new or changed overlays need parsing under the generation lock.
-        if !staged_files.holds_text(&path, &text) {
-            staged_files.add_file(path, Arc::unwrap_or_clone(text));
+        if al_workspace::is_virtual_package_file(&path) {
+            continue;
         }
+        // The staged workspace and the open tab must switch branches of
+        // #if together. Reparse unsaved overlays with the new app settings.
+        if !staged_files.holds_text(&path, &text) {
+            staged_files.add_file(path.clone(), Arc::unwrap_or_clone(text));
+        }
+        al_workspace::reuse_indexed_parse(workspace, &staged_files, &uri, &path);
     }
 
     workspace.file_index.replace_with(staged_files);
@@ -1137,7 +1179,12 @@ async fn prompt_download_symbols(
     client: &tower_lsp::Client,
     deps: &[al_project::project::AppDependency],
     has_server_config: bool,
+    controls: &InitControls,
+    session: &Option<LspSessionState>,
 ) -> Option<DownloadSource> {
+    let permit = Arc::clone(&controls.download_prompt)
+        .try_lock_owned()
+        .ok()?;
     let message = missing_symbol_prompt(deps);
 
     let mut actions = Vec::new();
@@ -1152,10 +1199,18 @@ async fn prompt_download_symbols(
         properties: Default::default(),
     });
 
-    match client
-        .show_message_request(MessageType::INFO, message, Some(actions))
-        .await
-    {
+    let editor = client.clone();
+    let reply = super::cancel::editor_request(async move {
+        let _permit = permit;
+        editor
+            .show_message_request(MessageType::INFO, message, Some(actions))
+            .await
+    })
+    .await;
+    if session_cancelled(session) {
+        return None;
+    }
+    match reply {
         Ok(Some(action)) if action.title == "From Server" => {
             info!("User chose to download from BC server");
             Some(DownloadSource::Server)

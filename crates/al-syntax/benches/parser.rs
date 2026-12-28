@@ -219,6 +219,61 @@ fn bench_large_file(c: &mut Criterion) {
     });
 }
 
+// A field list has few calls or nested statements. Rebuilding the outline
+// after a keystroke in a posting codeunit exercises a different hot path.
+fn bench_posting_codeunit(c: &mut Criterion) {
+    use std::fmt::Write;
+    let mut source = String::from("codeunit 50101 Posting\n{\n");
+    for i in 0..300 {
+        writeln!(
+            source,
+            r#"    local procedure Post{i}(var Header: Record "Sales Header"; PostingDate: Date)
+    var
+        Line: Record "Sales Line";
+    begin
+        Line.SetRange("Document Type", Header."Document Type");
+        Line.SetRange("Document No.", Header."No.");
+        if Line.FindSet() then
+            repeat
+                if Line.Quantity > 0 then begin
+                    Line.Validate("Shipment Date", PostingDate);
+                    Line.Modify(true);
+                end;
+            until Line.Next() = 0;
+    end;"#
+        )
+        .unwrap();
+    }
+    source.push_str("}\n");
+    let tree = AlParser::parse_quick(&source).tree;
+    assert!(!tree.root_node().has_error());
+    c.bench_function("symbols/posting_codeunit_300_procedures", |b| {
+        b.iter(|| extract_document_symbols(black_box(&tree), black_box(&source)));
+    });
+    // Leave the first procedure incomplete while editing the last one.
+    let broken = source.replacen("PostingDate);", ");", 1);
+    let recovering = AlParser::parse_quick(&broken).tree;
+    assert!(recovering.root_node().has_error());
+    for (label, text, initial) in [
+        ("parser/type_and_outline_posting_codeunit", &source, &tree),
+        ("parser/type_with_unfinished_sibling", &broken, &recovering),
+    ] {
+        let mut typed = text.clone();
+        let at = typed.rfind("PostingDate);").unwrap();
+        typed.replace_range(at..at + "PostingDate".len(), "Pos");
+        c.bench_function(label, |b| {
+            b.iter(|| {
+                let edited = AlParser::parse_editor_tree(
+                    black_box(&typed),
+                    &[] as &[String],
+                    Some((text, initial.clone())),
+                );
+                extract_document_symbols(&edited, black_box(&typed))
+            });
+        });
+    }
+}
+
 fn bench_format(c: &mut Criterion) {
     let opts = FormatOptions::default();
 
@@ -242,6 +297,7 @@ criterion_group!(
     bench_parse,
     bench_parse_incremental,
     bench_format,
-    bench_large_file
+    bench_large_file,
+    bench_posting_codeunit
 );
 criterion_main!(benches);

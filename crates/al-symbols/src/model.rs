@@ -685,7 +685,7 @@ pub(crate) struct ObjectJson {
     )]
     pub extends: Option<String>,
     /// Interface names from `implements` clause (codeunits only).
-    #[serde(alias = "Implements", default)]
+    #[serde(alias = "Implements", alias = "ImplementedInterfaces", default)]
     pub implements: Vec<String>,
     #[serde(alias = "Methods", default)]
     pub methods: Vec<MethodJson>,
@@ -744,7 +744,7 @@ pub(crate) struct MethodJson {
     #[serde(alias = "Parameters", default)]
     pub parameters: Vec<ParameterJson>,
     #[serde(alias = "ReturnType", alias = "ReturnTypeDefinition", default)]
-    pub return_type: Option<ReturnTypeJson>,
+    pub return_type: Option<TypeDefJson>,
     #[serde(alias = "Attributes", default)]
     pub attributes: Vec<AttributeJson>,
     #[serde(alias = "IsLocal", default)]
@@ -767,6 +767,10 @@ pub(crate) struct TypeDefJson {
     pub name: String,
     #[serde(alias = "Subtype", default)]
     pub subtype: Option<SubtypeJson>,
+    #[serde(alias = "ArrayDimensions", default)]
+    pub array_dimensions: Box<[u32]>,
+    #[serde(alias = "TypeArguments", default)]
+    pub type_arguments: Box<[TypeDefJson]>,
     /// For Option-typed system enums: the list of valid option values.
     #[serde(alias = "OptionMembers", default)]
     pub option_members: Vec<String>,
@@ -779,23 +783,45 @@ pub(crate) struct SubtypeJson {
 }
 
 impl TypeDefJson {
-    /// Full type string including subtype, e.g. `Record "Customer"` or `Code[20]`.
-    pub fn full_type(&self) -> String {
-        match &self.subtype {
-            Some(sub) if !sub.name.is_empty() => {
-                format!("{} \"{}\"", self.name, sub.name)
-            }
-            _ => self.name.clone(),
+    /// SymbolReference splits AL types across several properties. Reuse
+    /// the name allocation for the common case of a plain scalar.
+    fn into_full_type(self) -> String {
+        if self.subtype.is_none()
+            && self.array_dimensions.is_empty()
+            && self.type_arguments.is_empty()
+        {
+            return self.name;
         }
+        self.to_string()
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct ReturnTypeJson {
-    #[serde(alias = "Name", default)]
-    pub name: String,
-    #[serde(alias = "Subtype", default)]
-    pub subtype: Option<SubtypeJson>,
+impl fmt::Display for TypeDefJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((first, rest)) = self.array_dimensions.split_first() {
+            write!(f, "array[{first}")?;
+            for dimension in rest {
+                write!(f, ",{dimension}")?;
+            }
+            f.write_str("] of ")?;
+        }
+        f.write_str(&self.name)?;
+        if let Some(sub) = self.subtype.as_ref().filter(|s| !s.name.is_empty()) {
+            if sub.name.contains('"') {
+                write!(f, " \"{}\"", sub.name.replace('"', "\"\""))?;
+            } else {
+                write!(f, " \"{}\"", sub.name)?;
+            }
+        }
+        if let Some((first, rest)) = self.type_arguments.split_first() {
+            write!(f, " of [{first}")?;
+            for argument in rest {
+                write!(f, ", {argument}")?;
+            }
+            f.write_str("]")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1191,10 +1217,7 @@ impl MethodJson {
                 .into_iter()
                 .map(|p| p.into_param())
                 .collect(),
-            return_type: self.return_type.map(|r| match &r.subtype {
-                Some(sub) if !sub.name.is_empty() => format!("{} \"{}\"", r.name, sub.name),
-                _ => r.name,
-            }),
+            return_type: self.return_type.map(TypeDefJson::into_full_type),
             attributes: self.attributes.into_iter().map(|a| a.into_attr()).collect(),
             is_local: self.is_local,
         }
@@ -1207,7 +1230,7 @@ impl ParameterJson {
             name: self.name,
             type_name: self
                 .type_definition
-                .map(|t| t.full_type())
+                .map(TypeDefJson::into_full_type)
                 .unwrap_or_default(),
             is_var: self.is_var,
         }
@@ -1230,7 +1253,7 @@ impl FieldJson {
             name: self.name,
             type_name: self
                 .type_definition
-                .map(|t| t.full_type())
+                .map(TypeDefJson::into_full_type)
                 .unwrap_or_default(),
             properties: self
                 .properties
@@ -1267,7 +1290,7 @@ impl VariableJson {
             name: self.name,
             type_name: self
                 .type_definition
-                .map(|t| t.full_type())
+                .map(TypeDefJson::into_full_type)
                 .unwrap_or_default(),
             is_protected: self.protected,
         }
@@ -1366,6 +1389,42 @@ mod tests {
                 ot.keyword
             );
         }
+    }
+
+    #[test]
+    fn compiled_types_keep_array_rank_and_nested_collection_arguments() {
+        // The compiler stores the element name separately from the rank and
+        // arguments. Both spellings of the result property occur in packages.
+        let json = r#"{"Codeunits":[{
+            "Id":50100, "Name":"Dispatch",
+            "Variables":[{"Name":"Rows","TypeDefinition":{
+                "Name":"Record", "Subtype":{"Name":"Posted \"Order\""}, "ArrayDimensions":[5]}}],
+            "Methods":[
+                {"Name":"ReadGrid", "Parameters":[
+                    {"Name":"Entries","IsVar":true,
+                     "TypeDefinition":{"Name":"Boolean","ArrayDimensions":[2]}},
+                    {"Name":"Data","TypeDefinition":{"Name":"Dictionary","TypeArguments":[
+                        {"Name":"Text"},{"Name":"List","TypeArguments":[{"Name":"Date"}]}
+                    ]}}
+                ],"ReturnTypeDefinition":{"Name":"Code[20]","ArrayDimensions":[2,3]}},
+                {"Name":"ReadTags","ReturnType":{"Name":"List","TypeArguments":[{"Name":"Text"}]}}
+            ]
+        }]}"#;
+        let symbols: SymbolReferenceJson = serde_json::from_str(json).unwrap();
+        let entries = symbols.into_entries("Dispatch");
+        let codeunit = &entries[0];
+        assert_eq!(
+            codeunit.variables[0].type_name,
+            r#"array[5] of Record "Posted ""Order""""#
+        );
+        assert_eq!(
+            codeunit.methods[0].to_string(),
+            "ReadGrid(var Entries: array[2] of Boolean; Data: Dictionary of [Text, List of [Date]]): array[2,3] of Code[20]"
+        );
+        assert_eq!(
+            codeunit.methods[1].to_string(),
+            "ReadTags(): List of [Text]"
+        );
     }
 
     #[test]

@@ -1,28 +1,63 @@
 //! Pick a workspace overload only when the argument count identifies it.
 
-use al_syntax::binding::{ancestors, outermost_name};
+use al_syntax::binding::{ancestors, next_non_comment, outermost_name};
 use std::ops::RangeInclusive;
 use tree_sitter::Node;
 
-/// The arguments of this name's call. Nested calls have their own expression
-/// lists. A comment can come before the list or between the name and `(`.
-pub(crate) fn argument_count(node: Node<'_>) -> Option<usize> {
-    let name = outermost_name(node);
-    let parent = name.parent()?;
-    let call = match parent.kind() {
-        "member_call_suffix" | "scope_call_suffix"
-            if parent.child_by_field_name("member") == Some(name) =>
-        {
-            parent
+/// A bare value and a call with empty parentheses can both take zero
+/// arguments but resolve to different declarations. Preserve the syntax
+/// even when the argument list is incomplete and the arity is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CallSyntax {
+    Explicit(Option<usize>),
+    Implicit,
+    Other,
+}
+
+impl CallSyntax {
+    pub(crate) fn at(node: Node<'_>) -> Self {
+        let name = outermost_name(node);
+        let Some(parent) = name.parent() else {
+            return Self::Other;
+        };
+        let call = match parent.kind() {
+            "member_call_suffix" | "scope_call_suffix"
+                if parent.child_by_field_name("member") == Some(name) =>
+            {
+                parent
+            }
+            "primary_expression" => match next_non_comment(parent) {
+                Some(suffix) if suffix.kind() == "call_suffix" => suffix,
+                None => return implicit_call(parent),
+                _ => return Self::Other,
+            },
+            "member_suffix" | "scope_suffix" => return implicit_call(parent),
+            "parenthesized_block" | "bracketed_block" if al_syntax::binding::is_call(name) => {
+                return Self::Explicit(None)
+            }
+            _ => return Self::Other,
+        };
+        Self::Explicit(count_arguments(call))
+    }
+
+    pub(crate) fn is_explicit(self) -> bool {
+        matches!(self, Self::Explicit(_))
+    }
+
+    pub(crate) fn argument_count(self) -> Option<usize> {
+        match self {
+            Self::Explicit(count) => count,
+            Self::Implicit => Some(0),
+            Self::Other => None,
         }
-        "primary_expression" => match next_sibling(parent) {
-            Some(suffix) if suffix.kind() == "call_suffix" => suffix,
-            None => return implicit_call(parent),
-            _ => return None,
-        },
-        "member_suffix" | "scope_suffix" => return implicit_call(parent),
-        _ => return None,
-    };
+    }
+}
+
+pub(crate) fn argument_count(node: Node<'_>) -> Option<usize> {
+    CallSyntax::at(node).argument_count()
+}
+
+fn count_arguments(call: Node<'_>) -> Option<usize> {
     let arguments = call.child_by_field_name("call")?;
     if arguments.has_error() {
         return None;
@@ -37,10 +72,6 @@ pub(crate) fn argument_count(node: Node<'_>) -> Option<usize> {
     }))
 }
 
-fn next_sibling(node: Node<'_>) -> Option<Node<'_>> {
-    std::iter::successors(node.next_sibling(), |n| n.next_sibling()).find(|n| n.kind() != "comment")
-}
-
 /// With no closing parenthesis or semicolon, recovery can put the opening
 /// parenthesis directly under ERROR and lose the receiver's scope entirely.
 /// A name-only workspace search would then pick the first matching procedure.
@@ -51,36 +82,43 @@ pub(crate) fn is_recovered_call(node: Node<'_>) -> bool {
         .filter(|n| n.kind() == "primary_expression")
         .unwrap_or(name);
     callee.parent().is_some_and(|parent| parent.is_error())
-        && next_sibling(callee).is_some_and(|next| next.kind() == "(")
+        && next_non_comment(callee).is_some_and(|next| next.kind() == "(")
 }
 
 /// AL allows `Post;`, `P.Post;` and values such as `P.Amount + 1`. Require
 /// an expression boundary. Recovery can leave the opening parenthesis of
 /// `P.Post(;` in an adjacent error node.
-fn implicit_call(callee: Node<'_>) -> Option<usize> {
-    let postfix = callee.parent()?;
+fn implicit_call(callee: Node<'_>) -> CallSyntax {
+    let Some(postfix) = callee.parent() else {
+        return CallSyntax::Other;
+    };
     if postfix.kind() != "postfix_expression" || postfix.end_byte() != callee.end_byte() {
-        return None;
+        return CallSyntax::Other;
     }
     let next = ancestors(callee)
         .take_while(|parent| parent.end_byte() == callee.end_byte())
-        .find_map(next_sibling)?;
-    matches!(
-        next.kind(),
-        "semicolon"
-            | "kw_end"
-            | "kw_then"
-            | "kw_else"
-            | "kw_do"
-            | "kw_until"
-            | "kw_to"
-            | "kw_downto"
-            | "kw_of"
-            | "binary_operator"
-            | "comma"
-            | ")"
-    )
-    .then_some(0)
+        .find_map(next_non_comment);
+    if next.is_some_and(|next| {
+        matches!(
+            next.kind(),
+            "semicolon"
+                | "kw_end"
+                | "kw_then"
+                | "kw_else"
+                | "kw_do"
+                | "kw_until"
+                | "kw_to"
+                | "kw_downto"
+                | "kw_of"
+                | "binary_operator"
+                | "comma"
+                | ")"
+        )
+    }) {
+        CallSyntax::Implicit
+    } else {
+        CallSyntax::Other
+    }
 }
 
 /// A same-name group exists, but choosing a declaration would require

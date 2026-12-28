@@ -1,13 +1,19 @@
+namespace ALTest.WorkOrders;
+
+/// <summary>Processes a staged work order in a background task.</summary>
 codeunit 50131 "Work Order Post Task"
 {
     TableNo = "Work Order Staging";
+    Permissions = tabledata "Work Order Staging" = m;
 
     trigger OnRun()
     begin
-        Run(Rec);
+        this.PostOrder(Rec);
     end;
 
-    procedure Run(var Staging: Record "Work Order Staging")
+    /// <summary>Checks a work order and records any failure.</summary>
+    /// <param name="Staging">The staging record to process.</param>
+    procedure PostOrder(var Staging: Record "Work Order Staging")
     var
         ErrorText: Text;
     begin
@@ -15,29 +21,39 @@ codeunit 50131 "Work Order Post Task"
             exit;
 
         Staging.SetRange(Status, Staging.Status::Posted);
-        if not InsertJournalLine(Staging, ErrorText, 0) then
-            MarkStagingFailed(Staging, ErrorText);
+        if not this.InsertJournalLine(Staging, ErrorText, 0) then
+            this.MarkStagingFailed(Staging, ErrorText);
     end;
 
+    /// <summary>Checks the input for a journal line.</summary>
+    /// <param name="Staging">The staging record to process.</param>
+    /// <param name="ErrorText">The error message if the line is invalid.</param>
+    /// <param name="PostedEntryNo">The previous entry number.</param>
+    /// <returns>True if the line is valid.</returns>
     procedure InsertJournalLine(var Staging: Record "Work Order Staging"; var ErrorText: Text; PostedEntryNo: Integer): Boolean
     var
         LocalCounter: Integer;
     begin
         LocalCounter := PostedEntryNo + 1;
-        if Staging.Amount = 0 then begin
+        if (LocalCounter < 1) or (Staging.Amount = 0) then begin
             ErrorText := 'Amount must not be zero';
             exit(false);
         end;
         exit(true);
     end;
 
+    /// <summary>Marks the work order as failed.</summary>
+    /// <param name="Staging">The staging record to process.</param>
+    /// <param name="ErrorText">The message returned by the journal check.</param>
     procedure MarkStagingFailed(var Staging: Record "Work Order Staging"; ErrorText: Text)
     begin
-        Staging.Status := Staging.Status::Failed;
+        Staging.Validate(Status, Staging.Status::Failed);
         ErrorText := GetLastErrorText();
-        Staging.Modify();
+        Staging.Modify(true);
     end;
 
+    /// <summary>Schedules a background check for the work order.</summary>
+    /// <param name="Staging">The staging record to process.</param>
     procedure ScheduleBackgroundTask(var Staging: Record "Work Order Staging")
     var
         TaskId: Guid;
@@ -48,6 +64,6 @@ codeunit 50131 "Work Order Post Task"
             true,
             CompanyName(),
             CurrentDateTime(),
-            Staging.RecordId);
+            Staging.RecordId());
     end;
 }

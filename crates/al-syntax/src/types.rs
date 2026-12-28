@@ -47,7 +47,7 @@ pub enum SyntaxSymbolKind {
     Key,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxDocumentSymbol {
     pub name: std::string::String,
     pub detail: Option<std::string::String>,

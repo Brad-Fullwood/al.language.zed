@@ -130,19 +130,32 @@ fn collect_immediate_executable_scopes(
     if depth >= super::MAX_SYMBOL_DEPTH {
         return;
     }
+    // TreeCursor keeps source order without allocating a child Vec at every
+    // token. Only statement wrappers can contain another scope in valid AL.
+    // Keep walking damaged syntax, where recovery can put a statement under
+    // an unexpected node while the user types.
     let mut cursor = root.walk();
-    let mut stack: Vec<Node> = root.children(&mut cursor).collect();
-    stack.reverse();
-
-    while let Some(node) = stack.pop() {
-        if executable_scope_metadata(node.kind()).is_some() {
+    if !cursor.goto_first_child() {
+        return;
+    }
+    loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        if executable_scope_metadata(kind).is_some() {
             symbols.push(extract_executable_scope(node, source, depth));
+        } else if (matches!(
+            kind,
+            "statement_list" | "statement" | "case_branch" | "asserterror_statement"
+        ) || node.has_error())
+            && cursor.goto_first_child()
+        {
             continue;
         }
-
-        let mut child_cursor = node.walk();
-        let children: Vec<_> = node.children(&mut child_cursor).collect();
-        stack.extend(children.into_iter().rev());
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
 
@@ -194,6 +207,65 @@ mod tests {
     use crate::symbols::test_support::*;
     use crate::types::SyntaxSymbolKind as SymbolKind;
     use crate::AlParser;
+
+    #[test]
+    fn outline_keeps_case_arms_else_and_asserterror_while_typing() {
+        // A full walk is the reference, including the ranges Zed uses for
+        // breadcrumbs. Compare both sides of completing a broken call.
+        fn visit(node: Node, out: &mut Vec<tree_sitter::Range>) {
+            if executable_scope_metadata(node.kind()).is_some() {
+                out.push(node.range());
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                visit(child, out);
+            }
+        }
+        fn outline(symbols: &[DocumentSymbol], out: &mut Vec<crate::types::SyntaxRange>) {
+            for symbol in symbols {
+                if symbol.detail.as_deref() == Some("executable scope") {
+                    out.push(symbol.range);
+                }
+                if let Some(children) = &symbol.children {
+                    outline(children, out);
+                }
+            }
+        }
+        let source = r#"codeunit 50100 Example
+{
+    procedure Post()
+    begin
+        case Choice of
+            1: asserterror begin
+                if Ready then
+                    RunCheck('🙂');
+            end;
+            2: repeat
+                NextLine();
+            until Done;
+            else
+                while More do begin
+                    RunCheck('🙂');
+                end;
+                if Ready then Finish();
+        end;
+    end;
+}"#;
+        for text in [source.to_owned(), source.replacen("'🙂');", "'🙂', );", 1)] {
+            let tree = AlParser::parse_quick(&text).tree;
+            assert_eq!(tree.root_node().has_error(), text != source);
+            let mut scopes = Vec::new();
+            visit(tree.root_node(), &mut scopes);
+            assert!(scopes.len() >= 8, "fixture lost a scope: {scopes:?}");
+            let expected: Vec<_> = scopes
+                .iter()
+                .map(|range| ts_range_to_lsp(range, text.as_bytes()))
+                .collect();
+            let mut actual = Vec::new();
+            outline(&extract_document_symbols(&tree, &text), &mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn executable_scopes_are_named_by_their_own_expression() {

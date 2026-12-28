@@ -5,47 +5,6 @@
 
 use al_test_harness::*;
 
-/// Apply LSP `TextEdit`s to `original`, last edit first so earlier ranges stay
-/// valid. Used to check that formatting a formatted document changes nothing.
-fn apply_edits(original: &str, edits: &[serde_json::Value]) -> String {
-    let mut text = original.to_string();
-    for edit in edits.iter().rev() {
-        let range = &edit["range"];
-        let start = utf8_offset(
-            &text,
-            range["start"]["line"].as_u64().expect("edit start line") as usize,
-            range["start"]["character"]
-                .as_u64()
-                .expect("edit start character") as usize,
-        );
-        let end = utf8_offset(
-            &text,
-            range["end"]["line"].as_u64().expect("edit end line") as usize,
-            range["end"]["character"]
-                .as_u64()
-                .expect("edit end character") as usize,
-        );
-        text.replace_range(start..end, edit["newText"].as_str().expect("edit newText"));
-    }
-    text
-}
-
-fn utf8_offset(text: &str, line: usize, character: usize) -> usize {
-    let mut offset = 0usize;
-    for (index, current) in text.split_inclusive('\n').enumerate() {
-        if index == line {
-            return offset
-                + current
-                    .char_indices()
-                    .nth(character)
-                    .map(|(byte, _)| byte)
-                    .unwrap_or(current.len());
-        }
-        offset += current.len();
-    }
-    text.len()
-}
-
 fn completion_labels(items: &[serde_json::Value]) -> Vec<String> {
     items
         .iter()
@@ -815,9 +774,19 @@ end;
     client.open_file("objects/test.al", code).await;
 
     let edits = client.format("objects/test.al").await;
-    assert!(
-        !edits.is_empty(),
-        "Should produce formatting edits for unindented code"
+    assert_eq!(
+        apply_edits(code, &edits),
+        r#"codeunit 50200 "IJL API Helper"
+{
+    procedure Precheck(var Staging: Record "Item Journal Staging")
+    begin
+        if not Staging.FindSet(false) then
+            exit;
+        repeat
+            this.PrecheckRecord(Staging);
+        until Staging.Next() = 0;
+    end;
+}"#
     );
 
     client.shutdown().await;
@@ -831,16 +800,13 @@ async fn test_formatting_idempotent() {
     client.open_file("objects/codeunit.al", CODEUNIT_AL).await;
     let once = apply_edits(CODEUNIT_AL, &client.format("objects/codeunit.al").await);
 
-    // Format the formatted text: a second pass must be a no-op.
     client
-        .open_file("objects/codeunit_formatted.al", &once)
+        .change_file_no_wait("objects/codeunit.al", &once)
         .await;
-    let second_pass = client.format("objects/codeunit_formatted.al").await;
-    let twice = apply_edits(&once, &second_pass);
-
-    assert_eq!(
-        once, twice,
-        "formatting is not idempotent: the second pass returned {second_pass:?}"
+    let second_pass = client.format("objects/codeunit.al").await;
+    assert!(
+        second_pass.is_empty(),
+        "formatting an already formatted buffer should produce no edits: {second_pass:?}"
     );
 
     client.shutdown().await;

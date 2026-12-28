@@ -4,11 +4,11 @@
 //! The core logic for quick-fix edits lives here; al-lsp wraps these with
 //! the full LSP CodeAction/Diagnostic types.
 
-use al_syntax::IdentifierText;
+use std::sync::Arc;
+
 use url::Url;
 
-use super::parse_detail_params;
-use super::{AlDocumentSymbol, AlSymbolKind, Position, Range, TextEdit, WorkspaceEdit};
+use super::{Position, Range, TextEdit, WorkspaceEdit};
 use al_workspace::Workspace;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -51,6 +51,92 @@ fn single_edit_ws(uri: &Url, edits: Vec<TextEdit>) -> WorkspaceEdit {
     }
 }
 
+/// Read the line and translate the LSP column once per refactor request.
+/// A client can send a stale range for a line removed by an intervening edit.
+#[derive(Clone, Copy)]
+struct ActionCursor<'a> {
+    line: &'a str,
+    point: tree_sitter::Point,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActionScope<'tree> {
+    property: Option<tree_sitter::Node<'tree>>,
+    section: Option<tree_sitter::Node<'tree>>,
+    object: Option<tree_sitter::Node<'tree>>,
+    procedure: Option<tree_sitter::Node<'tree>>,
+}
+
+impl<'a> ActionCursor<'a> {
+    fn at(text: &'a str, position: Position) -> Option<Self> {
+        let row = position.line as usize;
+        let line = text.lines().nth(row)?;
+        let column = al_syntax::utf16_col_to_byte_offset(line, position.character as usize);
+        Some(Self {
+            line,
+            point: tree_sitter::Point::new(row, column),
+        })
+    }
+
+    /// The usual cursor conversion clamps stale columns and split surrogate
+    /// pairs. An object-wide edit needs exact endpoints in the same object.
+    fn selects_object(self, text: &'a str, range: Range, object: tree_sitter::Node<'_>) -> bool {
+        let Range { start, end } = range;
+        if (end.line, end.character) < (start.line, start.character)
+            || al_syntax::byte_col_to_utf16_col(self.line, self.point.column) != start.character
+        {
+            return false;
+        }
+        if start == end {
+            return true; // scope already located the object, including its indent
+        }
+
+        let last = object.end_position();
+        // A whole-line selection ends at column zero of the following
+        // line, including the empty line after a file's final newline.
+        if end.line as usize > last.row {
+            return end.line as usize == last.row + 1
+                && end.character == 0
+                && text
+                    .get(object.end_byte()..)
+                    .and_then(|rest| rest.split_once('\n'))
+                    .is_some_and(|(tail, _)| tail.trim().is_empty());
+        }
+        let Some(cursor) = Self::at(text, end) else {
+            return false;
+        };
+        al_syntax::byte_col_to_utf16_col(cursor.line, cursor.point.column) == end.character
+            && (node_contains_point(object, cursor.point)
+                || (cursor.point.row == last.row
+                    && cursor
+                        .line
+                        .get(last.column..cursor.point.column)
+                        .is_some_and(|tail| tail.trim().is_empty())))
+    }
+
+    /// Select declarations from this exact tree. A whole-line selection
+    /// starts in the indent, and a file can contain more than one object.
+    fn scope(self, tree: &tree_sitter::Tree) -> ActionScope<'_> {
+        let indent = self.line.len() - self.line.trim_start().len();
+        let point = tree_sitter::Point::new(self.point.row, self.point.column.max(indent));
+        let node = tree.root_node().descendant_for_point_range(point, point);
+        let mut scope = ActionScope::default();
+        for parent in std::iter::successors(node, |n| n.parent()) {
+            match parent.kind() {
+                "property_assignment" if scope.property.is_none() => scope.property = Some(parent),
+                "object_section" if scope.section.is_none() => scope.section = Some(parent),
+                "procedure_declaration" => scope.procedure = Some(parent),
+                "object_declaration" => {
+                    scope.object = Some(parent);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        scope
+    }
+}
+
 /// Get code actions for a range in a document.
 ///
 /// This handles diagnostic-independent source actions (doc comment, region).
@@ -72,28 +158,113 @@ pub fn source_actions_filtered(
     range: Range,
     wants: impl Fn(CodeActionKind) -> bool,
 ) -> Vec<CodeActionEntry> {
+    source_actions_with_targets(workspace, uri, range, wants).0
+}
+
+/// The exact buffers used by actions that edit another file. A client
+/// version alone cannot detect reopening a tab or a new disk snapshot.
+#[derive(Default)]
+pub struct ActionTargets {
+    tooltip: Option<tooltip::Candidates>,
+    tooltip_index: usize,
+}
+
+enum EditInput {
+    Buffer(Arc<String>),
+    Disk(Arc<(String, tree_sitter::Tree)>),
+}
+
+impl ActionTargets {
+    /// Check after assigning document versions, so a concurrent change
+    /// cannot give an old range the new version. Skip unrelated files.
+    pub fn is_current(&self, workspace: &Workspace, uri: &Url) -> bool {
+        self.tooltip.as_ref().is_some_and(|set| {
+            set.inputs.iter().any(|(target, _)| target == uri)
+                && set
+                    .inputs
+                    .iter()
+                    .filter(|(target, _)| target == uri)
+                    .all(|(_, input)| input.is_current(workspace, uri))
+        })
+    }
+
+    /// Check the entire read set only for the move, including moves within
+    /// one file. Unrelated page actions survive a changed dependency.
+    pub fn dependencies_current(
+        &self,
+        index: usize,
+        workspace: &Workspace,
+        mut restored: impl FnMut(&Url, &dyn Fn() -> bool) -> bool,
+    ) -> bool {
+        index != self.tooltip_index
+            || self.tooltip.as_ref().is_none_or(|set| {
+                set.inputs
+                    .iter()
+                    .all(|(uri, input)| restored(uri, &|| input.is_current(workspace, uri)))
+                    && set.is_current(workspace)
+            })
+    }
+}
+
+impl EditInput {
+    fn is_current(&self, workspace: &Workspace, uri: &Url) -> bool {
+        match self {
+            Self::Buffer(text) => workspace
+                .documents
+                .get_text_arc(uri)
+                .is_some_and(|now| Arc::ptr_eq(text, &now)),
+            Self::Disk(pair) => {
+                !workspace.documents.contains(uri)
+                    && uri
+                        .to_file_path()
+                        .ok()
+                        .and_then(|path| workspace.file_index.cached_parse_entry(&path))
+                        .is_some_and(|now| Arc::ptr_eq(pair, &now))
+            }
+        }
+    }
+}
+
+/// Also retain the inputs needed to validate multi-file edits when the
+/// caller computes code actions without locking the workspace.
+pub fn source_actions_with_targets(
+    workspace: &Workspace,
+    uri: &Url,
+    range: Range,
+    wants: impl Fn(CodeActionKind) -> bool,
+) -> (Vec<CodeActionEntry>, ActionTargets) {
     // honor the `enableCodeActions` setting (VS Code parity) at
     // the query level so both the LSP and daemon transports respect it.
     if !code_actions_enabled(workspace) {
-        return Vec::new();
+        return Default::default();
     }
     let quick_fix = wants(CodeActionKind::QuickFix);
     let refactor = wants(CodeActionKind::Refactor);
     if !quick_fix && !refactor {
-        return Vec::new();
+        return Default::default();
     }
     // One read of the text and its tree for every producer, so no producer
     // computes an edit from a tree of a newer version than the text.
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
-        return Vec::new();
+        return Default::default();
     };
     #[cfg(test)]
     tests_hook::after_read(workspace, uri);
     let mut actions = Vec::new();
+    let mut targets = ActionTargets::default();
 
+    let cursor = if refactor {
+        ActionCursor::at(&text, range.start)
+    } else {
+        None
+    };
+    let scope = cursor.map(|c| c.scope(&tree)).unwrap_or_default();
+    let ActionScope {
+        procedure, object, ..
+    } = scope;
     if refactor {
         if let Some(action) =
-            doc_region::source_action_add_doc_comment(workspace, uri, &text, &tree, range)
+            procedure.and_then(|p| doc_region::source_action_add_doc_comment(uri, &text, p))
         {
             actions.push(action);
         }
@@ -109,57 +280,78 @@ pub fn source_actions_filtered(
             workspace, uri, &text, range,
         ));
     }
-    if !refactor {
-        return actions;
+    let Some(cursor) = cursor else {
+        return (actions, targets);
+    };
+
+    if let Some(action) = if_to_case::source_action_if_to_case_in(uri, &text, &tree, cursor.point) {
+        actions.push(action);
     }
 
-    if let Some(action) = if_to_case::source_action_if_to_case_in(uri, &text, &tree, range) {
+    if let Some(action) = with_elimination::source_action_eliminate_with_in(
+        workspace,
+        uri,
+        &text,
+        &tree,
+        cursor.point,
+    ) {
         actions.push(action);
     }
 
     if let Some(action) =
-        with_elimination::source_action_eliminate_with_in(workspace, uri, &text, &tree, range)
-    {
-        actions.push(action);
-    }
-
-    if let Some(action) =
-        make_local::source_action_make_local_in(workspace, uri, &text, &tree, range)
+        make_local::source_action_make_local_in(workspace, uri, &text, &tree, cursor.point)
     {
         actions.push(action);
     }
 
     actions.extend(implement_interface::source_action_implement_interface_in(
-        workspace, uri, &text, &tree, range,
+        workspace,
+        uri,
+        &text,
+        &tree,
+        cursor.point,
     ));
 
-    if let Some(action) = add_parens::source_action_add_parens(workspace, uri, &text, range) {
-        actions.push(action);
-    }
-
-    if let Some(action) =
-        events::source_action_convert_event_subscriber(workspace, uri, &text, range)
+    if let Some(action) = add_parens::source_action_add_parens(workspace, uri, cursor, &text, &tree)
     {
         actions.push(action);
     }
 
-    if let Some(action) = events::source_action_move_tooltip(workspace, uri, &text, range) {
-        actions.push(action);
+    // Only look up the owning manifest when a producer has an action.
+    // Standalone buffers keep the default compiler's full feature set.
+    let runtime =
+        std::cell::LazyCell::new(|| workspace.file_index.runtime_for(&uri.to_file_path().ok()?));
+    let supports = |major| runtime.is_none_or(|target| target >= (major, 0));
+    actions.extend(
+        procedure
+            .and_then(|p| events::source_action_convert_event_subscriber(uri, &text, p))
+            .filter(|_| supports(11)),
+    );
+    if let Some(action) = tooltip::move_to_table(workspace, uri, &text, &tree, scope, &mut targets)
+    {
+        if supports(13) {
+            targets.tooltip_index = actions.len();
+            actions.push(action);
+        } else {
+            targets.tooltip = None;
+        }
+    }
+    actions.extend(action_ref::convert(uri, &text, scope).filter(|_| supports(10)));
+    // On older clients removing explicit overrides can hide controls,
+    // even when the compiler accepts an ApplicationArea on the object.
+    actions.extend(
+        object
+            .and_then(|o| {
+                application_area::source_action_set_application_area(uri, &text, o)
+                    .filter(|_| cursor.selects_object(&text, range, o))
+            })
+            .filter(|_| supports(10)),
+    );
+    if let Some(layouts) = report_layout::convert(uri, &text, scope).filter(|_| supports(9)) {
+        actions.extend(layouts);
     }
 
-    actions.extend(promoted::source_action_convert_promoted_actions(
-        uri, &text, range,
-    ));
-
-    if let Some(action) = promoted::source_action_set_application_area(uri, &text, range) {
-        actions.push(action);
-    }
-
-    if let Some(action) = promoted::source_action_fix_report_layout(uri, &text, range) {
-        actions.push(action);
-    }
-
-    actions
+    (actions, targets)
 }
 
 /// Generate namespace quick-fix actions for a diagnostic (e.g. AL0185 "Type not found").
@@ -193,52 +385,7 @@ pub fn namespace_quick_fix_for_diagnostic(
         None => return Vec::new(),
     };
 
-    let matches = workspace.symbols.get_by_name(&type_name);
-    if matches.is_empty() {
-        return Vec::new();
-    }
-
-    let mut candidate_namespaces: Vec<String> = matches
-        .iter()
-        .filter(|e| !e.namespace.is_empty())
-        .map(|e| e.namespace.clone())
-        .collect();
-    candidate_namespaces.sort();
-    candidate_namespaces.dedup();
-
-    if candidate_namespaces.is_empty() {
-        return Vec::new();
-    }
-
-    let (existing_usings, insert_line) = namespace::parse_using_directives(text);
-    candidate_namespaces.retain(|ns| !existing_usings.iter().any(|u| u.eq_ignore_ascii_case(ns)));
-
-    let ns_count = candidate_namespaces.len();
-    candidate_namespaces
-        .into_iter()
-        .map(|ns| {
-            let new_text = format!("using {};\n", ns);
-            let edit = TextEdit {
-                range: Range {
-                    start: super::Position {
-                        line: insert_line,
-                        character: 0,
-                    },
-                    end: super::Position {
-                        line: insert_line,
-                        character: 0,
-                    },
-                },
-                new_text,
-            };
-            CodeActionEntry {
-                title: format!("Add using {}", ns),
-                kind: CodeActionKind::QuickFix,
-                edit: Some(single_edit_ws(uri, vec![edit])),
-                is_preferred: ns_count == 1,
-            }
-        })
-        .collect()
+    namespace::add_using_actions(workspace, uri, text, diag.range, Some(&type_name))
 }
 
 /// Generate a quick-fix action for a specific diagnostic code.
@@ -466,23 +613,21 @@ fn node_contains_point(node: tree_sitter::Node<'_>, point: tree_sitter::Point) -
 }
 
 fn whole_declaration_range(text: &str, range: tree_sitter::Range) -> Range {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let start_line = lines.get(range.start_point.row).copied().unwrap_or("");
-    let end_line = lines.get(range.end_point.row).copied().unwrap_or("");
-    let start_col = range.start_point.column.min(start_line.len());
-    let end_col = range.end_point.column.min(end_line.len());
-
-    if start_line[..start_col].trim().is_empty() && end_line[end_col..].trim().is_empty() {
-        let end = if range.end_point.row + 1 < lines.len() {
+    // The tree already carries byte offsets. Splitting the entire file for
+    // every removed field makes a card with many fields quadratic.
+    let prefix = &text[range.start_byte - range.start_point.column..range.start_byte];
+    let suffix = &text[range.end_byte..];
+    let tail = suffix.split('\n').next().unwrap_or_default();
+    if prefix.trim().is_empty() && tail.trim().is_empty() {
+        let end = if tail.len() < suffix.len() {
             Position {
-                line: (range.end_point.row + 1) as u32,
+                line: range.end_point.row as u32 + 1,
                 character: 0,
             }
         } else {
-            Position {
-                line: range.end_point.row as u32,
-                character: al_syntax::byte_col_to_utf16_col(end_line, end_line.len()),
-            }
+            al_syntax::ts_range_to_syntax(&range, text.as_bytes())
+                .end
+                .into()
         };
         return Range {
             start: Position {
@@ -492,7 +637,6 @@ fn whole_declaration_range(text: &str, range: tree_sitter::Range) -> Range {
             end,
         };
     }
-
     al_syntax::ts_range_to_syntax(&range, text.as_bytes()).into()
 }
 
@@ -593,44 +737,6 @@ fn unquoted_brace(line: &str) -> Option<(usize, char)> {
     None
 }
 
-/// `line` with the parts that must not be read as structure neutralised: the
-/// interior of a single-quoted literal becomes spaces, a `{` or `}` inside a
-/// double-quoted identifier becomes a space, and a line comment is dropped.
-///
-/// AL text is full of braces that are not structure — `Caption = 'Open }'`,
-/// `action("Value { old }")`, `// rework the { } layout` — and counting them
-/// walks a depth counter off the real block, which lands a block's last line
-/// on the wrong row.
-///
-/// Double-quoted text keeps its characters (only its braces go) because
-/// callers read quoted identifiers out of the result, for example the field
-/// name in `field(1; "No."; Code[20])`.
-pub(super) fn strip_literals_and_comment(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.char_indices().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-    while let Some((_, ch)) = chars.next() {
-        if !in_single && !in_double && ch == '/' && chars.peek().is_some_and(|(_, n)| *n == '/') {
-            break;
-        }
-        match ch {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                out.push(ch);
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                out.push(ch);
-            }
-            _ if in_single => out.push(' '),
-            '{' | '}' if in_double => out.push(' '),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 /// Whether code actions are enabled in the workspace config
 /// (`enableCodeActions`, default true). Checked at the query level so the
 /// LSP and daemon transports both honor the setting.
@@ -644,26 +750,19 @@ fn code_actions_enabled(workspace: &Workspace) -> bool {
         .unwrap_or(true)
 }
 
-/// Wrap `name` in `"` when it is not a bare AL identifier.
-///
-/// Generated AL (interface stubs, `actionref` targets, …) must quote any name
-/// containing spaces/punctuation or colliding with a keyword; emitting those
-/// unquoted produces source the compiler rejects.
-pub(super) fn quote_al_identifier(name: &str) -> String {
-    let trimmed = name.unquote_identifier();
-    let is_bare = !trimmed.is_empty()
-        && trimmed
+/// A decoded string can contain actual double quotes at both ends.
+fn quote_identifier_value(name: &str) -> String {
+    let is_bare = !name.is_empty()
+        && name
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !al_syntax::language_data::is_keyword(&trimmed);
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !al_syntax::language_data::is_keyword(name);
     if is_bare {
-        trimmed.to_string()
+        name.to_string()
     } else {
-        format!("\"{}\"", trimmed.replace('"', "\"\""))
+        format!("\"{}\"", name.replace('"', "\"\""))
     }
 }
 
@@ -676,59 +775,7 @@ fn detect_indent(text: &str, line: u32) -> String {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum AlObjectKind {
-    Page,
-    PageExtension,
-    Table,
-    TableExtension,
-    Codeunit,
-    Report,
-    ReportExtension,
-    Query,
-    XmlPort,
-    Enum,
-    EnumExtension,
-    Interface,
-    PermissionSet,
-    PermissionSetExtension,
-    Profile,
-    ControlAddIn,
-    PageCustomization,
-    /// Recognised AL object keyword that doesn't have its own variant yet.
-    /// Distinct from "no recognised keyword".
-    Other,
-}
-
-fn detect_object_kind(text: &str) -> Option<AlObjectKind> {
-    let first = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("//"))?;
-    let token = first.split(|c: char| c.is_whitespace()).next()?;
-    let object_type = al_syntax::language_data::object_type_by_keyword(token)?;
-    Some(match object_type.keyword.as_str() {
-        "page" => AlObjectKind::Page,
-        "pageextension" => AlObjectKind::PageExtension,
-        "table" => AlObjectKind::Table,
-        "tableextension" => AlObjectKind::TableExtension,
-        "codeunit" => AlObjectKind::Codeunit,
-        "report" => AlObjectKind::Report,
-        "reportextension" => AlObjectKind::ReportExtension,
-        "query" => AlObjectKind::Query,
-        "xmlport" => AlObjectKind::XmlPort,
-        "enum" => AlObjectKind::Enum,
-        "enumextension" => AlObjectKind::EnumExtension,
-        "interface" => AlObjectKind::Interface,
-        "permissionset" => AlObjectKind::PermissionSet,
-        "permissionsetextension" => AlObjectKind::PermissionSetExtension,
-        "profile" => AlObjectKind::Profile,
-        "controladdin" => AlObjectKind::ControlAddIn,
-        "pagecustomization" => AlObjectKind::PageCustomization,
-        _ => AlObjectKind::Other,
-    })
-}
-
+mod action_ref;
 mod add_parens;
 mod doc_region;
 mod events;
@@ -736,12 +783,15 @@ mod if_to_case;
 mod implement_interface;
 mod make_local;
 pub(in crate::queries) use make_local::contains_identifier_ignore_ascii_case;
+mod application_area;
 mod namespace;
-mod promoted;
+mod report_layout;
+mod sections;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod tests_hook;
+mod tooltip;
 mod with_elimination;
 
 #[cfg(test)]
@@ -1074,118 +1124,6 @@ mod tests {
     }
 
     #[test]
-    fn detect_object_kind_routes_known_types() {
-        assert_eq!(
-            detect_object_kind("page 50 X { }"),
-            Some(AlObjectKind::Page)
-        );
-        assert_eq!(
-            detect_object_kind("table 50 X { }"),
-            Some(AlObjectKind::Table)
-        );
-        assert_eq!(
-            detect_object_kind("codeunit 50 X { }"),
-            Some(AlObjectKind::Codeunit)
-        );
-        assert_eq!(
-            detect_object_kind("report 50 X { }"),
-            Some(AlObjectKind::Report)
-        );
-    }
-
-    #[test]
-    fn detect_object_kind_routes_extensions_and_extras_distinctly() {
-        for (txt, expected, label) in [
-            (
-                "pageextension 50 X extends Y { }",
-                AlObjectKind::PageExtension,
-                "pageextension",
-            ),
-            (
-                "tableextension 50 X extends Y { }",
-                AlObjectKind::TableExtension,
-                "tableextension",
-            ),
-            ("xmlport 50 X { }", AlObjectKind::XmlPort, "xmlport"),
-            ("query 50 X { }", AlObjectKind::Query, "query"),
-            ("enum 50 X { }", AlObjectKind::Enum, "enum"),
-            ("interface IX { }", AlObjectKind::Interface, "interface"),
-            (
-                "permissionset 50 X { }",
-                AlObjectKind::PermissionSet,
-                "permissionset",
-            ),
-            ("profile X { }", AlObjectKind::Profile, "profile"),
-            (
-                "controladdin X { }",
-                AlObjectKind::ControlAddIn,
-                "controladdin",
-            ),
-            (
-                "reportextension 50 X extends Y { }",
-                AlObjectKind::ReportExtension,
-                "reportextension",
-            ),
-            (
-                "enumextension 50 X extends Y { }",
-                AlObjectKind::EnumExtension,
-                "enumextension",
-            ),
-        ] {
-            assert_eq!(
-                detect_object_kind(txt),
-                Some(expected),
-                "{label} routed to wrong variant"
-            );
-        }
-    }
-
-    #[test]
-    fn detect_object_kind_recognises_supported_types() {
-        for (txt, label) in [
-            ("permissionset 50 X { }", "permissionset"),
-            ("profile X { }", "profile"),
-            ("controladdin X { }", "controladdin"),
-            ("entitlement X { }", "entitlement"),
-            ("reportextension 50 X extends Y { }", "reportextension"),
-            ("enumextension 50 X extends Y { }", "enumextension"),
-        ] {
-            assert!(
-                detect_object_kind(txt).is_some(),
-                "{label}: regression — should be recognised by LanguageData"
-            );
-        }
-    }
-
-    #[test]
-    fn detect_object_kind_returns_none_for_unknown_or_blank() {
-        assert!(detect_object_kind("").is_none());
-        assert!(detect_object_kind("// comment only\n").is_none());
-        assert!(detect_object_kind("garbage 99 X").is_none());
-    }
-
-    #[test]
-    fn page_only_actions_do_not_match_query_or_xmlport() {
-        let query_kind = detect_object_kind("query 50 X { }").unwrap();
-        let xmlport_kind = detect_object_kind("xmlport 50 X { }").unwrap();
-        for k in [query_kind, xmlport_kind] {
-            assert_ne!(k, AlObjectKind::Page);
-            assert_ne!(k, AlObjectKind::PageExtension);
-            assert_ne!(
-                k,
-                AlObjectKind::Other,
-                "known object kinds must not use the catch-all variant"
-            );
-        }
-    }
-
-    #[test]
-    fn detect_object_kind_skips_leading_comments_and_blank_lines() {
-        let text = "// header\n\n   \npage 50 MyPage { }";
-        assert_eq!(detect_object_kind(text), Some(AlObjectKind::Page));
-    }
-
-    #[test]
     fn code_action_kind_serializes_to_lsp_string() {
         assert_eq!(
             serde_json::to_value(CodeActionKind::QuickFix).unwrap(),
@@ -1203,6 +1141,57 @@ mod tests {
 
     fn open_doc(ws: &al_workspace::Workspace, uri: &Url, al_code: &str) {
         ws.documents.open(uri.clone(), al_code.to_string()).unwrap();
+    }
+
+    #[test]
+    fn application_area_requires_a_valid_selection_in_one_object() {
+        let page = concat!(
+            "    page 50100 Fixture\r\n",
+            "    {\r\n",
+            "    /* 📦 */ layout { area(Content) { field(A; A) { ApplicationArea = All; } } }\r\n",
+            "    }  ",
+        );
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/Select.al").unwrap();
+        let pos = |(line, character)| Position { line, character };
+        let offered = |a, b| {
+            let range = Range {
+                start: pos(a),
+                end: pos(b),
+            };
+            source_actions_filtered(&ws, &uri, range, |k| k == CodeActionKind::Refactor)
+                .into_iter()
+                .any(|a| a.title.starts_with("Set ApplicationArea"))
+        };
+
+        open_doc(&ws, &uri, &format!("{page}\r\npage 50101 Other {{ }}\r\n"));
+        for (start, end, expected) in [
+            ((2, 15), (2, 15), true),
+            ((2, 7), (2, 9), true), // both sides of the emoji
+            ((0, 0), (3, 5), true),
+            ((0, 0), (3, 7), true),
+            ((0, 0), (4, 0), true), // exclusive end at next object
+            ((2, 8), (2, 8), false),
+            ((2, 8), (2, 15), false),
+            ((2, 1), (2, 8), false),
+            ((2, 999), (2, 999), false),
+            ((2, 5), (2, 999), false),
+            ((2, 5), (999, 0), false),
+            ((2, 15), (2, 4), false),
+            ((3, 1), (2, 12), false),
+            ((0, 0), (4, 1), false),
+            ((2, 15), (4, 10), false),
+        ] {
+            assert_eq!(offered(start, end), expected, "{start:?}..{end:?}");
+        }
+
+        open_doc(&ws, &uri, &format!("{page}page 50101 Other {{ }}\r\n"));
+        assert!(!offered((0, 0), (3, 9)));
+        assert!(!offered((0, 0), (4, 0)));
+        open_doc(&ws, &uri, &format!("{page}\r\n"));
+        assert!(offered((0, 0), (4, 0)));
+        open_doc(&ws, &uri, page);
+        assert!(!offered((0, 0), (4, 0)));
     }
 
     #[test]

@@ -29,6 +29,173 @@ fn counts(ws: &Workspace, doc: &Url) -> Vec<usize> {
 }
 
 #[test]
+fn direct_calls_reuse_the_same_declaration_as_individual_jumps() {
+    use crate::queries::{
+        definition::{definition, DefinitionSource},
+        Position,
+    };
+    let ws = Workspace::new();
+    let doc = uri("LocalCalls");
+    let text = r#"codeunit 50100 Posting {
+    /* 📦 */ local procedure Total(): Integer begin exit(5); end;
+    local procedure ProcessQty(Qty: Integer) begin end;
+    local procedure ProcessQty() begin end;
+    procedure Verify(Total: Boolean; Cust: Record Customer)
+    begin
+        if Total then
+            ProcessQty(Total());
+        ProcessQty();
+        Message('%1', "Total"());
+        Message('%1', this.Total());
+        Message('%1', Total /* receipt */ ());
+        with Cust do begin Message('%1', Total()); end;
+    end;
+} codeunit 50101 Summary {
+    local procedure Total(): Integer begin exit(20); end;
+    trigger OnRun() begin if Total() = 20 then Message('Ok'); end;
+}"#;
+    open_and_index(&ws, &doc, text);
+    let (source, tree) = al_source::parsing::get_or_parse(&ws.documents, &doc).unwrap();
+    let mut file = DefinitionSource::batch(&tree, &source);
+    let mut accelerated = Vec::new();
+    al_syntax::traversal::walk_with_ancestors(tree.root_node(), |node, path| {
+        if let Some(decl) = file.direct_call(node, path) {
+            let at: Position = al_syntax::ts_range_to_syntax(&node.range(), text.as_bytes())
+                .start
+                .into();
+            let jump = definition(&ws, &doc, at).unwrap().unwrap();
+            assert_eq!(jump.len(), 1);
+            assert_eq!(jump[0].uri, doc);
+            assert_eq!(
+                jump[0].range,
+                al_syntax::ts_range_to_syntax(&decl, text.as_bytes()).into()
+            );
+            accelerated.push((at.line, jump[0].range.start.line));
+        }
+        true
+    });
+    // Overloads, member calls, quoted names and bare reads use the general
+    // binder. The two unqualified calls reach different objects on one tree.
+    assert_eq!(accelerated, [(7, 1), (16, 15)]);
+    assert_eq!(counts(&ws, &doc), [5, 1, 1, 0, 1, 0]);
+}
+
+#[test]
+fn sparse_name_walk_keeps_overlapping_calls_inside_the_right_object() {
+    use al_syntax::IdentifierText;
+
+    let text = format!(
+        r#"codeunit 50100 Earlier {{ trigger OnRun() begin Post(); end; }}
+        // 🐦
+        codeunit 50101 Posting {{
+            trigger OnRun()
+            begin
+                POST();
+                {}
+                // Post Invoice
+                "post Invoice"(1);
+                "Invoice"(2);
+            end;
+        }}
+        codeunit 50102 Later {{ trigger OnRun() begin Invoice(); end; }}"#,
+        "Message('Done');\n".repeat(150)
+    );
+    let tree = al_syntax::AlParser::parse_quick(&text).tree;
+    let root = tree.root_node();
+    assert!(!root.has_error());
+    let mut cursor = root.walk();
+    let object = root
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "object_declaration")
+        .nth(1)
+        .unwrap();
+    let names = ["post", "post invoice", "invoice"];
+    let collect = |matcher| {
+        let mut visited = 0;
+        let mut calls = Vec::new();
+        super::walk_candidates(object, &text, matcher, |node| {
+            visited += 1;
+            if matches!(node.kind(), "identifier" | "quoted_identifier") {
+                let value = node
+                    .utf8_text(text.as_bytes())
+                    .unwrap()
+                    .unquote_identifier();
+                if names.iter().any(|name| value.is_identifier(name)) {
+                    calls.push(node.byte_range());
+                }
+            }
+        });
+        (visited, calls)
+    };
+    let matcher = crate::queries::identifier_matcher(&names).unwrap();
+    let (all, expected) = collect(None);
+    let (visited, calls) = collect(Some(&matcher));
+    assert_eq!(expected.len(), 3);
+    assert_eq!(calls, expected);
+    assert!(visited < all / 2, "visited {visited} of {all}");
+}
+
+#[test]
+fn uncertain_zeroes_follow_calls_to_local_overloads_with_or_without_quotes() {
+    let ws = Workspace::new();
+    let doc = uri("Posting");
+    for (name, call) in [
+        ("Dispatch", "Dispatch"),
+        (r#""Dispatch""#, "dispatch"),
+        (r#""Post Sale""#, r#""POST SALE""#),
+        (r#""Post ""Sale""""#, r#""Post ""Sale""""#),
+        (r#""Réception""#, r#""RÉCEPTION""#),
+    ] {
+        let text = format!(
+            r#"codeunit 50101 Posting
+{{
+    local procedure {name}(Qty: Integer) begin end;
+    procedure {name}(ItemNo: Code[20]) begin end;
+    procedure RunPosting()
+    begin
+        {call}(42);
+    end;
+}}"#
+        );
+        open_and_index(&ws, &doc, &text);
+        // The arity-based binder cannot prove which overload is unused.
+        // Only RunPosting is known to have zero callers.
+        for _ in 0..2 {
+            assert_eq!(counts(&ws, &doc), [0], "{name}");
+        }
+        let commented = text.replace(&format!("{call}(42);"), &format!("// {call}(42);"));
+        open_and_index(&ws, &doc, &commented);
+        assert_eq!(counts(&ws, &doc), [0, 0, 0], "{name}");
+    }
+}
+
+#[test]
+fn local_overload_uncertainty_respects_object_scope_and_argument_count() {
+    let ws = Workspace::new();
+    let doc = uri("Two");
+    let text = r#"codeunit 50101 A
+{
+    local procedure Post(Count: Integer) begin end;
+    procedure Post(Customer: Text) begin end;
+    procedure Invoke() begin Post(4); end;
+}
+codeunit 50102 B
+{
+    local procedure Post(Count: Integer) begin end;
+    procedure Post(Customer: Text) begin end;
+    procedure Invoke() begin Post(4, 5); end;
+}"#;
+    open_and_index(&ws, &doc, text);
+    let lines: Vec<_> = code_lens(&ws, &doc)
+        .unwrap()
+        .into_iter()
+        .filter(|lens| lens.kind == CodeLensKind::Reference(0))
+        .map(|lens| lens.range.start.line)
+        .collect();
+    assert_eq!(lines, [4, 8, 9, 10]);
+}
+
+#[test]
 fn first_request_walks_only_possible_callers_and_tracks_edits() {
     let ws = Workspace::new();
     let doc = uri("Posting");

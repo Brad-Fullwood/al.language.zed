@@ -89,7 +89,7 @@ pub struct SymbolIndex {
     /// Package paths keyed by canonical identity (`package_identity_key`).
     app_paths: DashMap<String, AppPathRecord>,
     source_path_cache: DashMap<(String, ObjectKind, i32), String>,
-    composed_cache: DashMap<(ObjectKind, String), Arc<crate::model::ComposedObject>>,
+    composed_cache: DashMap<caches::ComposedKey, Arc<crate::model::ComposedObject>>,
     /// Moved by every invalidation of `composed_cache`, after the entry
     /// writes it follows. A view composed while the counter moved was read
     /// from entries that changed, so it is returned and not stored.

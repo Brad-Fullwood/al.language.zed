@@ -188,3 +188,42 @@ fn section_names_and_literal_properties_are_not_calls() {
     let table = "table 50100 T { fields { field(1; A; Code[20]) { CaptionClass = B; } field(2; C; Integer) { CalcFormula = count(T where(A = field(A))); FieldClass = FlowField; } } keys { key(PK; A) { } } procedure A() begin end; procedure B(): Text begin end; }";
     assert_eq!(calls(table), ["B"]);
 }
+
+#[test]
+fn dataset_source_binding_requires_a_single_field_in_the_second_argument() {
+    let src = r#"report 50100 R {
+    dataset {
+        dataitem(D; Demo."Sales Header") {
+            column(Amount; /* description */ Amount) { }
+            column(Other; Format(Amount)) { }
+            column(Qualified; D.Amount) { }
+            column(Calculated; Amount + 1) { }
+            column(Literal; 'Amount') { }
+        }
+    }
+}"#;
+    let tree = crate::AlParser::new().parse(src).tree;
+    assert!(!tree.root_node().has_error());
+    let mut targets = Vec::new();
+    for name in descendants(tree.root_node(), "identifier") {
+        let Some(binding) = dataitem_binding(name, src.as_bytes()) else {
+            continue;
+        };
+        let target = match binding {
+            DataItemBinding::Name => None,
+            DataItemBinding::Source { table } => Some(table),
+        };
+        targets.push((name.utf8_text(src.as_bytes()).unwrap(), target));
+    }
+    assert_eq!(
+        targets,
+        [
+            ("Amount", None),
+            ("Amount", Some("Sales Header".into())),
+            ("Other", None),
+            ("Qualified", None),
+            ("Calculated", None),
+            ("Literal", None),
+        ]
+    );
+}

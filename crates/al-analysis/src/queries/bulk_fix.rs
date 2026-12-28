@@ -234,6 +234,7 @@ where
 #[derive(Debug, Clone)]
 pub(crate) struct AstObjectSection {
     pub header_segments: Vec<String>,
+    record_field: Option<String>,
     pub properties: std::collections::BTreeMap<String, String>,
     pub line: u32,
     close_byte: usize,
@@ -371,14 +372,16 @@ fn parse_ast_section(
     }
 
     let mut node_cursor = node.walk();
-    let header_segments = node
+    let header = node
         .named_children(&mut node_cursor)
-        .find(|child| child.kind() == "parenthesized_block")
+        .find(|child| child.kind() == "parenthesized_block");
+    let header_segments = header
         .map(|header| split_header_segments(header, source))
         .transpose()?
         .unwrap_or_default();
     Ok(AstObjectSection {
         header_segments,
+        record_field: header.and_then(|head| record_field_source(head, source)),
         properties,
         line: u32::try_from(node.start_position().row + 1)
             .map_err(|_| "section line exceeds u32".to_string())?,
@@ -403,28 +406,27 @@ fn split_header_segments(
         .ok_or_else(|| "section header has no closing parenthesis".to_string())?;
     let mut start = open.end_byte();
     let mut segments = Vec::new();
+    let mut segment = String::new();
     for index in 0..header.child_count() {
         let child = header
             .child(index)
             .ok_or_else(|| "section header child disappeared".to_string())?;
-        if child.kind() == "semicolon" {
-            segments.push(
+        // A comment separates tokens. Keep directives and inactive text intact.
+        if child.kind() == "comment" || child.kind() == "semicolon" || child == close {
+            segment.push_str(
                 source
                     .get(start..child.start_byte())
-                    .ok_or_else(|| "section header byte range is invalid".to_string())?
-                    .trim()
-                    .to_string(),
+                    .ok_or_else(|| "section header byte range is invalid".to_string())?,
             );
+            if child.kind() == "comment" {
+                segment.push(' ');
+            } else {
+                segments.push(segment.trim().to_string());
+                segment.clear();
+            }
             start = child.end_byte();
         }
     }
-    segments.push(
-        source
-            .get(start..close.start_byte())
-            .ok_or_else(|| "section header byte range is invalid".to_string())?
-            .trim()
-            .to_string(),
-    );
     Ok(segments)
 }
 
@@ -540,12 +542,26 @@ fn with_specifies_prefix(value: &str) -> String {
     }
 }
 
-fn parse_record_field_source(expression: &str) -> Option<String> {
-    let (receiver, field) = expression.split_once('.')?;
-    if !receiver.trim().eq_ignore_ascii_case("rec") {
+fn record_field_source(header: tree_sitter::Node<'_>, source: &str) -> Option<String> {
+    // section_source sees only the active branch. A shared body must not
+    // acquire a tooltip derived from one of several possible sources.
+    // tree-sitter attaches a conditional around the entire parenthesized
+    // header to the field itself. A conditional property can also hide a
+    // tooltip in the body. Stay within this field so sibling branches work.
+    let field = header.parent()?;
+    let body = field.child_by_field_name("body")?;
+    if [field, header, body].into_iter().any(|part| {
+        part.named_children(&mut part.walk())
+            .any(|child| matches!(child.kind(), "directive" | "inactive_code"))
+    }) {
         return None;
     }
-    parse_identifier(field)
+    let binding = al_syntax::binding::section_source(field, source.as_bytes())?;
+    let receiver = binding.receiver?.utf8_text(source.as_bytes()).ok()?;
+    if !receiver.eq_ignore_ascii_case("rec") {
+        return None;
+    }
+    al_syntax::node_text_clean(binding.member, source.as_bytes())
 }
 
 pub(crate) fn parse_identifier(source: &str) -> Option<String> {
@@ -599,11 +615,11 @@ fn inject_tooltips(
         if section.properties.contains_key("tooltip") {
             continue;
         }
-        let source_expression = section
+        section
             .header_segments
             .get(1)
             .ok_or_else(|| format!("field on line {} has no source expression", section.line))?;
-        let Some(field_name) = parse_record_field_source(source_expression) else {
+        let Some(field_name) = section.record_field.as_deref() else {
             continue;
         };
         let Some(tooltip) = tooltips.get(&field_name.to_ascii_lowercase()) else {
@@ -918,17 +934,110 @@ page 50100 P { layout { area(Content) { field(Id; Rec.Id) { } } } }\n";
 
     #[test]
     fn record_field_source_requires_a_simple_rec_member() {
-        assert_eq!(
-            parse_record_field_source("Rec.\"No.\""),
-            Some("No.".to_string())
-        );
-        assert_eq!(
-            parse_record_field_source("rec.Name"),
-            Some("Name".to_string())
-        );
-        assert_eq!(parse_record_field_source("SomeVariable"), None);
-        assert_eq!(parse_record_field_source("Other.Name"), None);
-        assert_eq!(parse_record_field_source("Rec.Name.ToString()"), None);
+        for (expression, expected) in [
+            ("Rec.\"No.\"", Some("No.")),
+            ("rec.Name", Some("Name")),
+            ("SomeVariable", None),
+            ("Other.Name", None),
+            ("Rec.Name.ToString()", None),
+            (r#"Rec."A""B""#, Some("A\"B")),
+        ] {
+            let source = format!(
+                "page 50100 P {{ layout {{ area(Content) {{ field(F; {expression}) {{}} }} }} }}"
+            );
+            let sections =
+                collect_sections_in_objects(&parse(&source), &source, is_page_kind, &["field"])
+                    .unwrap();
+            assert_eq!(sections.len(), 1);
+            assert_eq!(
+                sections[0].record_field.as_deref(),
+                expected,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn tooltips_skip_conditional_sources_and_computed_quoted_members() {
+        let source = r#"page 50100 P {
+    layout { area(Content) {
+        field(Display;
+#if ALT
+            Rec.Address
+#else
+            Rec.Name
+#endif
+        ) {}
+        field
+#if ALT
+            (Shared; /* keep */ Rec.Address)
+#else
+            (Shared; /* keep */ Rec.Name)
+#endif
+        {}
+        field(ConditionalTip; /* keep */ Rec.Name) {
+#if ALT
+            ToolTip = 'Address';
+#endif
+        }
+        field(OtherTotal; Rec."A"+Rec."B") {}
+        field(Total; /*c*/ Rec."A"+Rec."B") {}
+    } }
+}
+"#;
+        let mut tips = tooltip_map("Name", "the name.");
+        tips.extend(tooltip_map("Address", "the address."));
+        tips.extend(tooltip_map(r#"A"+Rec."B"#, "a different field."));
+        for symbols in [vec![], vec!["ALT".to_string()]] {
+            let parsed = al_syntax::AlParser::parse_quick_with_symbols(source, &symbols);
+            assert!(!parsed.tree.root_node().has_error(), "{:?}", parsed.errors);
+            let (updated, count) = inject_tooltips(source, &parsed.tree, &tips).unwrap();
+            assert_eq!(count, 0);
+            assert_eq!(updated, source);
+        }
+    }
+
+    #[test]
+    fn tooltips_match_commented_members_without_changing_trivia_or_other_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Demo.Page.al");
+        let source = r#"page 50100 "Demo Card" {
+    SourceTable = Demo;
+    layout { area(Content) { group("Details") {
+#if DISABLED
+        field("Disabled"; Rec."No.") {}
+#else
+        field("Inline 🎯"; /* ; */ Rec."No.") {}
+        field("Split";
+            Rec. // keep
+            "No.") {
+        }
+        field("Existing"; Rec."No.") { ToolTip = 'Mine'; }
+        field("Calculated"; Rec."No." + 'x') {}
+#endif
+    } } }
+}
+"#
+        .replace('\n', "\r\n");
+        std::fs::write(&path, &source).unwrap();
+        let tips = [("No.".to_string(), "the number.".to_string())];
+        let plan = plan_tooltips(dir.path(), &tips).unwrap();
+        assert_eq!(plan.changes.len(), 1);
+        let change = &plan.changes[0];
+        assert_eq!(change.changes_count, 2);
+        let property = "            ToolTip = 'Specifies the number.';\r\n        ";
+        let expected = source
+            .replace(
+                "*/ Rec.\"No.\") {}",
+                &format!("*/ Rec.\"No.\") {{\r\n{property}}}"),
+            )
+            .replace(
+                "\"No.\") {\r\n        }",
+                &format!("\"No.\") {{\r\n{property}}}"),
+            );
+        assert_eq!(change.updated, expected);
+        std::fs::write(&path, &change.updated).unwrap();
+        assert!(plan_tooltips(dir.path(), &tips).unwrap().changes.is_empty());
     }
 
     #[test]

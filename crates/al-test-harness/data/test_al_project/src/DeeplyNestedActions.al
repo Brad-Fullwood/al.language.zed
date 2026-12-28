@@ -19,7 +19,9 @@ pageextension 50101 "Sales Order Pageext" extends "Sales Order"
 
                         action("Deep Action 1")
                         {
+                            ApplicationArea = All;
                             Caption = 'Deep Action 1';
+                            ToolTip = 'Shows the numbers from one to five.';
                             Image = Refresh;
 
                             trigger OnAction()
@@ -35,27 +37,33 @@ pageextension 50101 "Sales Order Pageext" extends "Sales Order"
 
                         action("Deep Action 2")
                         {
+                            ApplicationArea = All;
                             Caption = 'Deep Action 2';
+                            ToolTip = 'Shows three numbered items.';
                             Image = Calculate;
 
                             trigger OnAction()
                             var
                                 Buffer: Text;
                                 Idx: Integer;
+                                ItemLbl: Label 'item %1; ', Comment = '%1 = item number';
                             begin
                                 Idx := 0;
                                 while Idx < 3 do begin
-                                    Buffer := Buffer + StrSubstNo('item %1; ', Idx);
+                                    Buffer := Buffer + StrSubstNo(ItemLbl, Idx);
                                     Idx := Idx + 1;
                                 end;
                                 Message(Buffer);
                             end;
                         }
                     }
-
-                    actionref("Deep Action 1 Ref"; "Deep Action 1") { }
                 }
             }
+        }
+
+        addlast(Promoted)
+        {
+            actionref("Deep Action 1 Ref"; "Deep Action 1") { }
         }
 
         addlast(Processing)
@@ -66,7 +74,10 @@ pageextension 50101 "Sales Order Pageext" extends "Sales Order"
 
                 action(LongRunningProcess)
                 {
+                    ApplicationArea = All;
                     Caption = 'Long Running Process';
+                    ToolTip = 'Calculates the total customer balance in local currency.';
+                    Image = Calculate;
                     InFooterBar = true;
 
                     trigger OnAction()
@@ -75,7 +86,8 @@ pageextension 50101 "Sales Order Pageext" extends "Sales Order"
                         Total: Decimal;
                         Count: Integer;
                     begin
-                        Customer.Reset();
+                        Customer.SetLoadFields("No.");
+                        Customer.SetAutoCalcFields("Balance (LCY)");
                         if Customer.FindSet() then
                             repeat
                                 Total += Customer."Balance (LCY)";
@@ -92,7 +104,7 @@ pageextension 50101 "Sales Order Pageext" extends "Sales Order"
     var
         UserSetup: Record "User Setup";
     begin
-        if UserSetup.Get(UserId) then
-            CurrPage.Caption := UserSetup."Salespers./Purch. Code";
+        if UserSetup.Get(UserId()) then
+            CurrPage.Caption(UserSetup."Salespers./Purch. Code");
     end;
 }

@@ -611,6 +611,9 @@ pub(super) struct NativePassCache {
     pub(super) lens_declarations: std::sync::Mutex<
         super::pass_rows::PerFile<(), super::code_lens::references::FileDeclarations>,
     >,
+    /// Literal event subscriptions, independent of the publisher's current name.
+    pub(super) subscriptions:
+        std::sync::Mutex<super::pass_rows::PerFile<(), Vec<super::events::Subscription>>>,
     /// The call sites of each file the code lens counts read.
     pub(super) lens_sites: std::sync::Mutex<
         super::pass_rows::PerFile<
@@ -620,12 +623,8 @@ pub(super) struct NativePassCache {
     >,
     /// The transaction effects of each workspace file. See
     /// `compute_transaction_lints`.
-    pub(super) effects: std::sync::Mutex<
-        super::pass_rows::PerFile<
-            super::pass_rows::Same<al_insight::graph::InsightGraph>,
-            Vec<super::transaction_lint::ProcedureEffects<'static>>,
-        >,
-    >,
+    pub(super) effects:
+        std::sync::Mutex<super::pass_rows::PerFile<(), Vec<super::transaction_lint::ObjectSites>>>,
 }
 
 /// Run a workspace-wide pass once per stamp. Publishing diagnostics for N

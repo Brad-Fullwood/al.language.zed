@@ -46,6 +46,7 @@ const OBJECTS: &[(&str, &str, usize)] = &[
         9,
     ),
     ("src/WorkOrderStatus.Enum.al", "Work Order Status", 1),
+    ("src/WorkOrderTest.PermissionSet.al", "Work Order Test", 1),
     ("src/XmlPort50122.al", "Customer Export", 2),
 ];
 
@@ -203,8 +204,8 @@ async fn hover_definition_completion_signature_and_references_match_fixture_cont
             "WorkOrderHelper.Codeunit.al",
         ),
         (
-            "this.PostTask.Run(Staging);",
-            "Run",
+            "this.PostTask.PostOrder(Staging);",
+            "PostOrder",
             "WorkOrderPostTask.Codeunit.al",
         ),
         (

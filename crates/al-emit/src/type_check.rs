@@ -226,6 +226,7 @@ const CLOSED_TYPES: &[&str] = &[
     "outstream",
     "recordref",
     "fieldref",
+    "errorinfo",
 ];
 
 impl Type {
@@ -338,6 +339,32 @@ fn accepts_by_reference(target: &Type, source: &Type) -> Option<bool> {
 }
 
 impl TypeShape {
+    // Containers are invariant. An overload key drops text lengths, but
+    // alc rejects List of [Text[8]] as an argument of type List of [Text].
+    fn same_storage_type(&self, value: &Self) -> Option<bool> {
+        if !self.keyword().eq_ignore_ascii_case(value.keyword()) {
+            return Some(false);
+        }
+        if !self.name.eq_ignore_ascii_case(&value.name) {
+            let symbolic = |ty: &Self| ty.name.contains('[') && ty.length().is_none();
+            return (!symbolic(self) && !symbolic(value)).then_some(false);
+        }
+        match (&self.subject, &value.subject) {
+            (Some(left), Some(right)) => return left.same_object(right),
+            (None, None) => {}
+            _ => return None,
+        }
+        if self.arguments.len() != value.arguments.len() {
+            return None;
+        }
+        for (left, right) in self.arguments.iter().zip(&value.arguments) {
+            if !left.same_storage_type(right)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// Apply the same compiler-derived conversions as the native checker.
     /// `None` means the conversion depends on other information, or the
     /// checker does not model these types. A `var` argument must also be
@@ -345,10 +372,31 @@ impl TypeShape {
     pub fn accepts_value(&self, value: &Self, context: ConversionContext) -> Option<bool> {
         let target = Type::of(self)?;
         let source = Type::of(value)?;
-        if matches!((&target, &source), (Type::Closed(_), Type::Closed(_)))
-            && self.overload_key() == value.overload_key()
+        if matches!((&target, &source), (Type::Closed(_), Type::Closed(_))) {
+            // alc 18.1 allows Record <-> RecordRef by value, but neither
+            // direction binds a var parameter. Assignment remains separate.
+            if context == ConversionContext::Argument
+                && matches!(
+                    (self.keyword(), value.keyword()),
+                    ("Record", "RecordRef") | ("RecordRef", "Record")
+                )
+            {
+                return Some(true);
+            }
+            let same = self.same_storage_type(value);
+            return if context == ConversionContext::Assignment {
+                same.filter(|same| *same)
+            } else {
+                same
+            };
+        }
+        if context == ConversionContext::VarArgument
+            && matches!(
+                (&target, &source),
+                (Type::Closed(_), _) | (_, Type::Closed(_))
+            )
         {
-            return Some(true);
+            return Some(false);
         }
         match context {
             ConversionContext::Assignment => accepts(&target, &source, false),
@@ -700,7 +748,7 @@ struct Checker<'a, 'p, 's> {
     out: &'a mut Vec<VerificationDiagnostic>,
 }
 
-impl Checker<'_, '_, '_> {
+impl<'project> Checker<'_, 'project, '_> {
     fn report(
         &mut self,
         node: Node,
@@ -1055,7 +1103,8 @@ impl Checker<'_, '_, '_> {
         {
             return;
         }
-        let Some(ty) = self.type_of_operand(operand, body) else {
+        let ty = self.expressions(body).type_of_operand(operand);
+        let Some(ty) = ty else {
             return;
         };
         if ty.is_number()
@@ -1110,7 +1159,8 @@ impl Checker<'_, '_, '_> {
         let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
             return;
         };
-        let Some(source) = self.type_of_parts(parts, body) else {
+        let source = self.expressions(body).type_of_parts(parts);
+        let Some(source) = source else {
             return;
         };
         if accepts(target, &source, false) == Some(false) {
@@ -1189,11 +1239,36 @@ impl Checker<'_, '_, '_> {
         variable.ty
     }
 
+    fn expressions<'a>(
+        &'a self,
+        body: &'a Body,
+    ) -> ExpressionTypes<'a, impl Fn(Node, Node) -> Option<Type> + 'a + use<'a, 'project>> {
+        ExpressionTypes {
+            src: self.src,
+            resolve: move |postfix: Node, name: Node| {
+                if name.kind() != "name" {
+                    return None;
+                }
+                self.type_of_name(postfix, name, body)
+            },
+        }
+    }
+}
+
+/// The verifier resolves names against its project snapshot. Editor queries
+/// work on unsaved syntax and supply their own lookup. Both use the same
+/// literal, operator and parenthesis rules.
+struct ExpressionTypes<'a, F> {
+    src: &'a [u8],
+    resolve: F,
+}
+
+impl<F: Fn(Node, Node) -> Option<Type>> ExpressionTypes<'_, F> {
     /// The type of `operand (operator operand)*`, the flat form the grammar
     /// gives an expression.
-    fn type_of_parts(&self, parts: &[Node], body: &Body) -> Option<Type> {
+    fn type_of_parts(&self, parts: &[Node]) -> Option<Type> {
         if let [operand] = parts {
-            return self.type_of_operand(*operand, body);
+            return self.type_of_operand(*operand);
         }
         let mut operators = Vec::new();
         let mut operands = Vec::new();
@@ -1223,7 +1298,7 @@ impl Checker<'_, '_, '_> {
         }
         let types: Vec<Type> = operands
             .iter()
-            .map(|operand| self.type_of_operand(*operand, body))
+            .map(|operand| self.type_of_operand(*operand))
             .collect::<Option<_>>()?;
         if all(LOGIC) {
             return types
@@ -1233,9 +1308,10 @@ impl Checker<'_, '_, '_> {
         }
         if all(&["+"])
             && types.iter().all(|ty| ty.is_text() || *ty == Type::Char)
-            && types
-                .iter()
-                .any(|ty| ty.is_text() && *ty != Type::OneCharacter)
+            // Two one-unit literals concatenate. Mixing a Char variable
+            // with a single-unit literal instead performs integer addition.
+            && (types.iter().all(|ty| *ty == Type::OneCharacter)
+                || types.iter().any(|ty| ty.is_text() && *ty != Type::OneCharacter))
         {
             return Some(Type::Text(None));
         }
@@ -1257,13 +1333,13 @@ impl Checker<'_, '_, '_> {
         None
     }
 
-    fn type_of(&self, expression: Node, body: &Body) -> Option<Type> {
+    fn type_of(&self, expression: Node) -> Option<Type> {
         let mut cursor = expression.walk();
         let parts: Vec<Node> = expression.named_children(&mut cursor).collect();
-        self.type_of_parts(&parts, body)
+        self.type_of_parts(&parts)
     }
 
-    fn type_of_operand(&self, mut operand: Node, body: &Body) -> Option<Type> {
+    fn type_of_operand(&self, mut operand: Node) -> Option<Type> {
         let mut signs = Vec::new();
         while operand.kind() == "unary_expression" {
             let first = operand.named_child(0)?;
@@ -1277,7 +1353,7 @@ impl Checker<'_, '_, '_> {
         if operand.kind() != "postfix_expression" {
             return None;
         }
-        let ty = self.type_of_postfix(operand, body)?;
+        let ty = self.type_of_postfix(operand)?;
         signs
             .iter()
             .rev()
@@ -1290,20 +1366,21 @@ impl Checker<'_, '_, '_> {
             })
     }
 
-    fn type_of_postfix(&self, postfix: Node, body: &Body) -> Option<Type> {
+    fn type_of_postfix(&self, postfix: Node) -> Option<Type> {
         let primary = postfix.named_child(0)?;
         let value = primary.named_child(0)?;
         let alone = postfix.named_child_count() == 1;
         match value.kind() {
-            "parenthesized_expression" if alone => self.type_of(value.named_child(0)?, body),
+            "parenthesized_expression" if alone => self.type_of(value.named_child(0)?),
             "string" if alone => {
                 let text = value.utf8_text(self.src).ok()?;
-                let text = text.strip_prefix('\'')?.strip_suffix('\'')?;
-                Some(match text.replace("''", "'").chars().count() {
-                    1 => Type::OneCharacter,
-                    _ => Type::Text(None),
+                Some(if al_syntax::is_char_literal(text) {
+                    Type::OneCharacter
+                } else {
+                    Type::Text(None)
                 })
             }
+            "string" | "parenthesized_expression" if !alone => (self.resolve)(postfix, value),
             "integer" if alone => {
                 let text = value.utf8_text(self.src).ok()?;
                 Some(if text.parse::<i32>().is_ok() {
@@ -1316,19 +1393,53 @@ impl Checker<'_, '_, '_> {
             "date_literal" if alone => Some(Type::Date),
             "time_literal" if alone => Some(Type::Time),
             "datetime_literal" if alone => Some(Type::DateTime),
-            "name" => self.type_of_name(postfix, value, body),
+            // Static calls such as ErrorInfo.Create() also start with a
+            // keyword. Let the workspace resolve their return types.
+            "type_keyword" if !alone => (self.resolve)(postfix, value),
+            // Enum::Status::Ready starts with a keyword, not a name. The
+            // caller with access to the workspace resolves its declared type.
+            "object_keyword" if !alone && value.utf8_text(self.src).ok()?.is_identifier("Enum") => {
+                (self.resolve)(postfix, value)
+            }
+            "name" => {
+                let raw = value.utf8_text(self.src).ok()?;
+                if alone && (raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false"))
+                {
+                    return Some(Type::Boolean);
+                }
+                (self.resolve)(postfix, value)
+            }
             _ => None,
         }
     }
+}
 
+impl TypeShape {
+    /// Infer a complete argument expression inside an otherwise unfinished
+    /// call. The caller resolves a named postfix (variable, field or call)
+    /// using the same snapshot as the syntax node. Leave unknowns open.
+    pub fn infer_expression(
+        expression: Node,
+        source: &[u8],
+        resolve: impl Fn(Node) -> Option<Self>,
+    ) -> Option<Self> {
+        if expression.has_error() || expression.kind() != "expression" {
+            return None;
+        }
+        let types = ExpressionTypes {
+            src: source,
+            resolve: |postfix: Node, _: Node| Type::of(&resolve(postfix)?),
+        };
+        let ty = types.type_of(expression)?;
+        // A one-character literal can be text or Char depending on the
+        // parameter. No single declaration type describes its conversions.
+        (!matches!(ty, Type::OneCharacter)).then(|| Self::parse(&ty.name()))
+    }
+}
+
+impl Checker<'_, '_, '_> {
     /// A variable, an element of one, or the result of a call.
     fn type_of_name(&self, postfix: Node, name: Node, body: &Body) -> Option<Type> {
-        let raw = name.utf8_text(self.src).ok()?;
-        if postfix.named_child_count() == 1
-            && (raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false"))
-        {
-            return Some(Type::Boolean);
-        }
         let key = self.text(name).identifier_key();
         if body.has_with {
             return None;
@@ -1461,7 +1572,7 @@ impl Checker<'_, '_, '_> {
         let Some(target) = parameter.variable.whole() else {
             return;
         };
-        let source = self.type_of(argument, body);
+        let source = self.expressions(body).type_of(argument);
         let refused = |source: &Type, prefix: &str| {
             format!(
                 "Argument {position}: cannot convert from '{}' to '{prefix}{}'",

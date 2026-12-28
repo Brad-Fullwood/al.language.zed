@@ -7,7 +7,7 @@ use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Location, Position, Range};
-use crate::resolution::calls::{argument_count, select_overload, Ambiguous, ProcedureLookup};
+use crate::resolution::calls::{select_overload, Ambiguous, CallSyntax, ProcedureLookup};
 use crate::resolution::{self, ResolvedMemberKind};
 use al_workspace::{Workspace, WorkspaceStateError};
 
@@ -16,22 +16,41 @@ pub fn definition(
     uri: &Url,
     position: Position,
 ) -> Result<Option<Vec<Location>>, WorkspaceStateError> {
-    // Open buffers are authoritative, but cross-workspace callers also resolve
-    // positions in indexed files that have never been opened in the editor.
-    let Some((text, tree)) =
-        al_source::parsing::get_or_parse(&workspace.documents, uri).or_else(|| {
-            uri.to_file_path()
-                .ok()
-                .and_then(|path| workspace.file_index.get_cached_parse(&path))
-                .map(|(text, tree)| (text.into(), tree))
-        })
-    else {
+    lookup_definition(workspace, uri, position, true)
+}
+
+// Rename binds subscriber strings independently of editor navigation.
+pub(super) fn binding_definition(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+) -> Result<Option<Vec<Location>>, WorkspaceStateError> {
+    lookup_definition(workspace, uri, position, false)
+}
+
+fn lookup_definition(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    navigate: bool,
+) -> Result<Option<Vec<Location>>, WorkspaceStateError> {
+    let Some((text, tree)) = super::binding::binding_source(workspace, uri) else {
         return Ok(None);
     };
 
     let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
         return Ok(None);
     };
+    if navigate && node.kind() == "string" {
+        return Ok(
+            subscriber_binding(workspace, uri, node, &tree, &text).and_then(|(target, _)| {
+                match target {
+                    SubscriberTarget::Source(location) => Some(vec![location]),
+                    SubscriberTarget::External(_) => None,
+                }
+            }),
+        );
+    }
     let mut file = DefinitionSource::single(&tree, &text);
     definition_at(workspace, uri, &mut file, node, position)
 }
@@ -85,17 +104,66 @@ impl<'tree> DefinitionSource<'tree> {
             .copied()
     }
 
-    fn local_procedure(
+    /// The overloads visible at a position in a batch query. A missing
+    /// batch table selects the single-lookup path. An empty slice means
+    /// the table has no declaration of this name in the enclosing object.
+    pub(super) fn batch_procedures(
         &mut self,
         target: &str,
         at: tree_sitter::Node<'tree>,
-        arguments: Option<usize>,
-    ) -> Result<Option<tree_sitter::Range>, Ambiguous> {
-        let source = self.text.as_bytes();
-        let Some(scopes) = &mut self.by_object else {
-            return find_same_file_procedure_decl(self.tree, source, target, at, arguments);
+    ) -> Option<&[tree_sitter::Node<'tree>]> {
+        self.by_object.as_ref()?;
+        self.procedures_in(procedure_scope(self.tree, at), target)
+    }
+
+    /// A tree walk already knows the enclosing object of a direct call.
+    /// Parentheses rule out values and an unambiguous method needs no
+    /// argument count. Leave every other shape to the ordinary binder.
+    pub(super) fn direct_call(
+        &mut self,
+        node: tree_sitter::Node<'tree>,
+        ancestors: &[tree_sitter::Node<'tree>],
+    ) -> Option<tree_sitter::Range> {
+        let [outer @ .., postfix, primary, name] = ancestors else {
+            return None;
         };
-        let root = procedure_scope(self.tree, at);
+        if node.kind() != "identifier"
+            || name.kind() != "name"
+            || primary.kind() != "primary_expression"
+            || primary.byte_range() != node.byte_range()
+            || postfix.kind() != "postfix_expression"
+            || postfix.has_error()
+            || postfix.child(0)? != *primary
+            || postfix.child(1)?.kind() != "call_suffix"
+        {
+            return None;
+        }
+        let mut in_block = false;
+        let object = outer.iter().rev().find(|n| match n.kind() {
+            "begin_end_block" => {
+                in_block = true;
+                false
+            }
+            "with_statement" | "object_declaration" => true,
+            _ => false,
+        })?;
+        if !in_block || object.kind() != "object_declaration" {
+            return None;
+        }
+        let target = node.utf8_text(self.text.as_bytes()).ok()?;
+        let [only] = self.procedures_in(*object, target)? else {
+            return None;
+        };
+        Some(only.range())
+    }
+
+    fn procedures_in(
+        &mut self,
+        root: tree_sitter::Node<'tree>,
+        target: &str,
+    ) -> Option<&[tree_sitter::Node<'tree>]> {
+        let source = self.text.as_bytes();
+        let scopes = self.by_object.as_mut()?;
         let members = scopes
             .entry(root.id())
             .or_default()
@@ -107,13 +175,30 @@ impl<'tree> DefinitionSource<'tree> {
                 });
                 names
             });
-        let candidates = members
-            .get(&target.identifier_key())
-            .into_iter()
-            .flatten()
-            .copied();
+        Some(
+            members
+                .get(&target.identifier_key())
+                .map_or(&[], Vec::as_slice),
+        )
+    }
+
+    fn local_procedure(
+        &mut self,
+        target: &str,
+        at: tree_sitter::Node<'tree>,
+        arguments: Option<usize>,
+    ) -> Result<Option<tree_sitter::Range>, Ambiguous> {
+        let Some(candidates) = self.batch_procedures(target, at) else {
+            return find_same_file_procedure_decl(
+                self.tree,
+                self.text.as_bytes(),
+                target,
+                at,
+                arguments,
+            );
+        };
         Ok(select_overload(
-            candidates,
+            candidates.iter().copied(),
             ProcedureLookup::Call(arguments),
             false,
             |name| name.parent(),
@@ -129,7 +214,6 @@ pub(super) fn definition_at<'tree>(
     node: tree_sitter::Node<'tree>,
     position: Position,
 ) -> Result<Option<Vec<Location>>, WorkspaceStateError> {
-    let tree = file.tree;
     let text = file.text;
     let source = text.as_bytes();
     let Some(clean_name) = super::node_clean_name(node, source) else {
@@ -147,25 +231,34 @@ pub(super) fn definition_at<'tree>(
             range: field.range,
         }]));
     }
-    let arguments = argument_count(node);
-
-    if let Some(access) = resolution::access_path::access_path_at_node(node, text, position) {
-        if let Some(receiver) = resolution::resolve_expression_type(
+    if let Some(reference) = type_reference_at(node, source) {
+        return Ok(object_location(
             workspace,
-            uri,
-            text,
-            tree,
-            &access.receiver,
-            position,
-        )? {
-            if let Some(member) = resolution::resolve_member_at(
-                workspace,
-                uri,
-                &receiver,
-                &access.member,
-                ProcedureLookup::Call(arguments),
-                Some(position.line),
-            )? {
+            reference.resolve(workspace, uri, clean_name),
+        ));
+    }
+    let call = CallSyntax::at(node);
+    let arguments = call.argument_count();
+
+    match resolution::access_target(
+        workspace,
+        uri,
+        text,
+        file.tree,
+        &file.resolver,
+        node,
+        position,
+    )? {
+        Some(resolution::AccessTarget::SectionName) => return Ok(None),
+        Some(resolution::AccessTarget::Member {
+            receiver,
+            name,
+            via,
+        }) => {
+            let local_source = via.allows_local_source();
+            if let Some(member) =
+                via.resolve(workspace, uri, &receiver, &name, arguments, position)?
+            {
                 match member.kind {
                     ResolvedMemberKind::Variable {
                         range: Some(range), ..
@@ -183,14 +276,13 @@ pub(super) fn definition_at<'tree>(
                     _ => {
                         if let Some(entry) = find_package_entry_for_type(
                             workspace,
+                            uri,
                             &receiver.type_name,
                             receiver.type_subtype.as_deref(),
                         ) {
-                            if let Some((file_uri, range)) = super::get_or_create_virtual_file(
-                                workspace,
-                                &entry,
-                                Some(&access.member),
-                            ) {
+                            if let Some((file_uri, range)) =
+                                super::get_or_create_virtual_file(workspace, &entry, Some(&name))
+                            {
                                 return Ok(Some(vec![Location {
                                     uri: file_uri,
                                     range,
@@ -204,18 +296,16 @@ pub(super) fn definition_at<'tree>(
             // its own. The name-only stages below would jump to any
             // same-named procedure in the workspace: `Cust.Refresh()` on a
             // record landed on a page extension's `Refresh`.
-            if receiver.type_subtype.is_some() && is_object_type(&receiver.type_name) {
+            if !local_source
+                && receiver.type_subtype.is_some()
+                && is_object_type(&receiver.type_name)
+            {
                 return Ok(None);
             }
         }
+        None => {}
     }
 
-    // The most common object reference in AL is a variable's declared type —
-    // `Record Customer`, `Page CustomerCard`, `Codeunit Foo`. The subtype token
-    // (`Customer`) is a plain unquoted identifier, so the quoted/spaced checks
-    // below miss it; detect the type-subtype position explicitly and carry the
-    // leading type keyword so the object resolves kind-correctly.
-    // `Codeunit::Foo` and `Database::Foo` carry it before the `::`.
     // An enum value's own name in its header is that value. The object-name
     // stage below would bind `value(15; "Bank Deposits")` to a page of the
     // same name.
@@ -226,18 +316,19 @@ pub(super) fn definition_at<'tree>(
         }]));
     }
 
-    let type_subtype_kw = type_reference_subtype_keyword(node, source)
-        .or_else(|| object_scope_keyword(text, node.start_byte()));
+    if let Some(keyword) = object_scope_keyword(text, node.start_byte()) {
+        let target = resolution::workspace_objects::declared_object(
+            workspace, uri, clean_name, &keyword, None,
+        );
+        return Ok(object_location(workspace, target));
+    }
     let looks_like_object_name = node.kind() == "quoted_identifier"
         || clean_name.contains(' ')
-        || is_object_modifier_target(node)
-        || type_subtype_kw.is_some();
-    if looks_like_object_name {
-        if let Some((obj_uri, range)) = resolution::resolve_workspace_object_definition_of_type(
-            workspace,
-            clean_name,
-            type_subtype_kw.as_deref(),
-        ) {
+        || is_object_modifier_target(node);
+    if looks_like_object_name && !call.is_explicit() {
+        if let Some((obj_uri, range)) =
+            resolution::resolve_workspace_object_definition(workspace, clean_name)
+        {
             return Ok(Some(vec![Location {
                 uri: obj_uri,
                 range,
@@ -261,27 +352,13 @@ pub(super) fn definition_at<'tree>(
         }
     }
 
-    let resolver = &file.resolver;
-    if let Some(decl) = resolver.resolve_type(clean_name, position.into()) {
-        let def_range: Range = al_syntax::ts_range_to_syntax(&decl.range, text.as_bytes()).into();
-        if def_range.start != position {
-            return Ok(Some(vec![Location {
-                uri: uri.clone(),
-                range: def_range,
-            }]));
-        }
-    }
-
-    // A table's own procedures and triggers reach its fields through the
-    // implicit `Rec`, so a bare name matching a field of the enclosing object
-    // is that field. Without this the bare use resolved through the
-    // last-resort same-name scan below, which lands on whichever occurrence
-    // comes first in the file, so `rename` saw the bare use and the
-    // declaration as two different symbols and left the bare use behind.
-    // Locals and parameters shadow a field, which is why this sits below the
-    // type resolver.
-    if let Some(object) = enclosing_record_object(node) {
-        if let Some(def_range) = file.local_field(object, clean_name) {
+    // An explicit call skips variables, including same-named parameters
+    // and named return values. A bare read can still denote the variable.
+    if !call.is_explicit() {
+        let resolver = &file.resolver;
+        if let Some(decl) = resolver.resolve_type(clean_name, position.into()) {
+            let def_range: Range =
+                al_syntax::ts_range_to_syntax(&decl.range, text.as_bytes()).into();
             if def_range.start != position {
                 return Ok(Some(vec![Location {
                     uri: uri.clone(),
@@ -301,6 +378,19 @@ pub(super) fn definition_at<'tree>(
                 uri: uri.clone(),
                 range: def_range,
             }]));
+        }
+    }
+
+    // Within a table the object's own methods precede its fields. A
+    // field declaration still identifies itself via field_header_at.
+    if let Some(object) = enclosing_record_object(node) {
+        if let Some(def_range) = file.local_field(object, clean_name) {
+            if def_range.start != position {
+                return Ok(Some(vec![Location {
+                    uri: uri.clone(),
+                    range: def_range,
+                }]));
+            }
         }
     }
 
@@ -360,25 +450,248 @@ pub(super) fn definition_at<'tree>(
         }
     }
 
-    // Last-resort fallback: jump to the first *other* same-named reference in
-    // this file. This sits BELOW the workspace-object/procedure/package stages
-    // so it can never shadow a real object lookup, and it skips
-    // any reference that contains the cursor — otherwise go-to-definition on an
-    // identifier with no resolvable declaration would return the cursor's own
-    // usage site.
-    let refs = al_syntax::find_variable_references(tree, text, clean_name);
-    for r in &refs {
-        let def_range: Range = al_syntax::ts_range_to_syntax(r, text.as_bytes()).into();
-        if range_contains(def_range, position) {
-            continue;
-        }
-        return Ok(Some(vec![Location {
-            uri: uri.clone(),
-            range: def_range,
-        }]));
-    }
-
+    // A second occurrence is not evidence of a declaration. Rename and
+    // references share this result, including during an incomplete edit.
     Ok(None)
+}
+
+pub(super) enum SubscriberTarget {
+    Source(Location),
+    External(ExternalEvent),
+}
+
+/// A platform or package event can have subscribers but no source location.
+/// The event name is compared by the reference walk, separately from its owner.
+#[derive(PartialEq, Eq)]
+pub(super) struct ExternalEvent {
+    kind: al_symbols::ObjectKind,
+    namespace: String,
+    object: String,
+    id: Option<i64>,
+    element: String,
+}
+
+/// Resolve a subscriber literal in either direction. The lens lookup by
+/// short name alone cannot distinguish namespace or numeric-ID namesakes.
+pub(super) fn subscriber_binding(
+    workspace: &Workspace,
+    uri: &Url,
+    node: tree_sitter::Node<'_>,
+    tree: &tree_sitter::Tree,
+    text: &str,
+) -> Option<(SubscriberTarget, String)> {
+    use resolution::workspace_objects::{declared_namespace, visible_namespace};
+    let attribute = ancestor_of_kind(node, "attribute")?;
+    let subscriber = al_syntax::event_subscriber_attribute(attribute, text.as_bytes())?;
+    let event = subscriber.event?;
+    if event.range != node.range() || event.name.is_empty() {
+        return None;
+    }
+    let kind = subscriber
+        .object_type
+        .parse::<al_symbols::ObjectKind>()
+        .ok()?;
+    let selector = subscriber.object?;
+    let index = &workspace.file_index;
+    let (mut paths, namespace, packages) = if let Some(id) = selector.numeric_id {
+        let paths = index
+            .object_infos
+            .iter()
+            .filter(|infos| {
+                infos.value().iter().any(|info| {
+                    info.id == Some(id) && info.kind.eq_ignore_ascii_case(kind.al_keyword())
+                })
+            })
+            .map(|infos| infos.key().clone())
+            .collect::<Vec<_>>();
+        (
+            paths,
+            None,
+            workspace.symbols.get_by_id(kind, i32::try_from(id).ok()?),
+        )
+    } else {
+        let namespace = selector_namespace(attribute, text.as_bytes(), &selector, kind)?;
+        (
+            index.object_paths(&selector.name),
+            namespace,
+            workspace.symbols.get_by_name(&selector.name),
+        )
+    };
+    // The insight graph's platform list is private. Limit the no-declaration
+    // fallback to table trigger events, never arbitrary missing procedures.
+    let platform = kind == al_symbols::ObjectKind::Table
+        && matches!(
+            event.name.identifier_key().as_str(),
+            "onafterinsertevent"
+                | "onbeforeinsertevent"
+                | "onaftermodifyevent"
+                | "onbeforemodifyevent"
+                | "onafterdeleteevent"
+                | "onbeforedeleteevent"
+                | "onafterrenameevent"
+                | "onbeforerenameevent"
+                | "onaftervalidateevent"
+                | "onbeforevalidateevent"
+        );
+    let external = |ns: &str, name: &str, id| {
+        SubscriberTarget::External(ExternalEvent {
+            kind,
+            namespace: ns.identifier_key(),
+            object: name.identifier_key(),
+            id,
+            element: subscriber
+                .element
+                .as_ref()
+                .map(|arg| arg.name.identifier_key())
+                .unwrap_or_default(),
+        })
+    };
+    // Choose the owner before accepting its event. An ordinary method or
+    // absent event on the visible owner must shadow namesakes elsewhere.
+    let mut candidates = Vec::new();
+    for entry in packages.iter().filter(|entry| {
+        entry.kind == kind && !al_symbols::source_availability::is_workspace_package(&entry.package)
+    }) {
+        let mut methods = entry
+            .methods
+            .iter()
+            .filter(|method| method.name.is_identifier(&event.name));
+        let published = match methods.next() {
+            Some(method) => {
+                methods.next().is_none()
+                    && method
+                        .attributes
+                        .iter()
+                        .any(|attr| al_symbols::EventType::from_attribute(&attr.name).is_some())
+            }
+            None => platform,
+        };
+        candidates.push((
+            entry.namespace.clone(),
+            published.then(|| external(&entry.namespace, &entry.name, Some(i64::from(entry.id)))),
+        ));
+    }
+    // An open document can declare its own publisher before indexing.
+    if let Ok(path) = uri.to_file_path() {
+        paths.push(path);
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    for path in paths {
+        let owner = Url::from_file_path(path).ok()?;
+        let (source, tree) = super::binding::binding_source(workspace, &owner)?;
+        for info in al_syntax::find_object_declarations(&tree, &source) {
+            let matches_selector = match selector.numeric_id {
+                Some(id) => info.id == Some(id),
+                None => info.name.is_identifier(&selector.name),
+            };
+            if !matches_selector || !info.kind.eq_ignore_ascii_case(kind.al_keyword()) {
+                continue;
+            }
+            let symbols = super::source_symbols(workspace, &owner, &tree, &source);
+            let ns = declared_namespace(&symbols).unwrap_or_default();
+            let root = tree
+                .root_node()
+                .descendant_for_byte_range(info.range.start_byte, info.range.end_byte)?;
+            let mut names = Vec::new();
+            visit_procedure_names(root, source.as_bytes(), |value, name| {
+                if value.is_identifier(&event.name) {
+                    names.push(name);
+                }
+            });
+            let target = match names.as_slice() {
+                [] if platform => Some(external(ns, &info.name, info.id)),
+                [name]
+                    if matches!(
+                        super::events::event_role_at_node(&source, *name),
+                        Some(super::events::EventRole::Publisher { .. })
+                    ) =>
+                {
+                    Some(SubscriberTarget::Source(Location {
+                        uri: owner.clone(),
+                        range: al_syntax::ts_range_to_syntax(&name.range(), source.as_bytes())
+                            .into(),
+                    }))
+                }
+                _ => None,
+            };
+            candidates.push((ns.to_owned(), target));
+        }
+    }
+    if candidates.is_empty() && platform && selector.numeric_id.is_none() {
+        // With no object metadata, never infer an ID or bridge an unknown
+        // import. Only identical selectors in the same scope can agree.
+        let symbols = super::source_symbols(workspace, uri, tree, text);
+        let scope = match namespace {
+            Some(ns) => ns,
+            None => {
+                if symbols.iter().any(|symbol| {
+                    symbol
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.eq_ignore_ascii_case("using"))
+                }) {
+                    return None;
+                }
+                declared_namespace(&symbols).unwrap_or_default().to_owned()
+            }
+        };
+        return Some((external(&scope, &selector.name, None), event.name));
+    }
+    if let Some(ns) = namespace {
+        candidates.retain(|(owner, _)| owner.is_identifier(&ns));
+    } else if selector.numeric_id.is_none() && candidates.len() > 1 {
+        let symbols = super::source_symbols(workspace, uri, tree, text);
+        let ns = visible_namespace(&symbols, candidates.iter().map(|(owner, _)| owner.as_str()))?;
+        candidates.retain(|(owner, _)| owner.is_identifier(ns));
+    }
+    if candidates.len() != 1 {
+        return None;
+    }
+    Some((candidates.pop()?.1?, event.name))
+}
+
+/// The syntax API supplies the final object token. Read the grammar's
+/// suffixes to retain the scope and namespace, including quoted dots.
+fn selector_namespace(
+    attribute: tree_sitter::Node<'_>,
+    source: &[u8],
+    selector: &al_syntax::SubscriberArgument,
+    kind: al_symbols::ObjectKind,
+) -> Option<Option<String>> {
+    let token =
+        attribute.descendant_for_byte_range(selector.range.start_byte, selector.range.end_byte)?;
+    let expression = ancestor_of_kind(token, "postfix_expression")?;
+    if expression.end_byte() != selector.range.end_byte {
+        return None;
+    }
+    let mut cursor = expression.walk();
+    let mut parts = expression
+        .named_children(&mut cursor)
+        .filter(|part| !part.is_extra());
+    let scope = parts.next()?.utf8_text(source).ok()?;
+    if !scope.eq_ignore_ascii_case(kind.al_keyword())
+        && !(kind == al_symbols::ObjectKind::Table && scope.eq_ignore_ascii_case("Database"))
+    {
+        return None;
+    }
+    let mut namespace = Vec::new();
+    for (i, suffix) in parts.enumerate() {
+        let expected = if i == 0 {
+            "scope_suffix"
+        } else {
+            "member_suffix"
+        };
+        if suffix.kind() != expected {
+            return None;
+        }
+        let member = suffix.child_by_field_name("member")?;
+        if member.range() == selector.range {
+            return Some((!namespace.is_empty()).then(|| namespace.join(".")));
+        }
+        namespace.push(member.utf8_text(source).ok()?);
+    }
+    None
 }
 
 /// Whether `type_name` (`Record`, `Codeunit`, ...) is a type whose subtype
@@ -407,7 +720,9 @@ pub(super) fn is_object_type(type_name: &str) -> bool {
 /// and a property value is not an expression), inside a `type_reference` (the
 /// subtype `Customer` in `Record Customer` is an object, not a field), and for
 /// any object kind without an implicit `Rec`.
-fn enclosing_record_object(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+pub(super) fn enclosing_record_object(
+    node: tree_sitter::Node<'_>,
+) -> Option<tree_sitter::Node<'_>> {
     let mut in_member = false;
     let mut current = Some(node);
     while let Some(n) = current {
@@ -457,18 +772,9 @@ fn ancestor_of_kind<'tree>(
     None
 }
 
-/// True when `position` falls inside `range` (inclusive of start, exclusive of
-/// end on the same line; multi-line ranges compare by line then column).
-fn range_contains(range: Range, position: Position) -> bool {
-    let after_start =
-        (position.line, position.character) >= (range.start.line, range.start.character);
-    let before_end = (position.line, position.character) < (range.end.line, range.end.character);
-    after_start && before_end
-}
-
 /// The object type before `::` of an object name that starts at `byte`:
 /// `Codeunit` in `Codeunit::Foo`, `Record` in `Database::Foo`.
-fn object_scope_keyword(text: &str, byte: usize) -> Option<String> {
+pub(super) fn object_scope_keyword(text: &str, byte: usize) -> Option<String> {
     if !text.get(..byte)?.trim_end().ends_with("::") {
         return None;
     }
@@ -479,45 +785,106 @@ fn object_scope_keyword(text: &str, byte: usize) -> Option<String> {
     is_object_type(&scope).then_some(scope)
 }
 
-/// If `node` is the subtype identifier of a `type_reference` (e.g. `Customer`
-/// in `Record Customer`), return the leading AL type keyword (`Record`). Used
-/// to resolve a variable's declared-type reference to its object definition,
-/// kind-correctly.
-pub(super) fn type_reference_subtype_keyword(
-    node: tree_sitter::Node,
-    source: &[u8],
-) -> Option<String> {
-    // The subtype token nests a few levels below the `type_reference`
-    // (`identifier` → `name` → `name_or_keyword` → … → `type_reference`), so
-    // walk up to the enclosing type_reference rather than checking only the
-    // immediate parent. Stop before crossing out of the declaration.
-    let mut type_ref = None;
-    let mut cur = node.parent();
-    while let Some(n) = cur {
-        match n.kind() {
-            "type_reference" => {
-                type_ref = Some(n);
-                break;
-            }
-            "begin_end_block" | "statement_list" | "object_body" | "procedure_declaration" => {
-                break;
-            }
-            _ => {}
+fn object_location(
+    workspace: &Workspace,
+    target: Option<resolution::ObjectTarget>,
+) -> Option<Vec<Location>> {
+    let (uri, range) = match target? {
+        resolution::ObjectTarget::Source { path, info, .. } => {
+            let file = workspace.file_index.cached_parse_entry(&path)?;
+            (
+                Url::from_file_path(path).ok()?,
+                al_syntax::ts_range_to_syntax(&info.range, file.0.as_bytes()).into(),
+            )
         }
-        cur = n.parent();
+        resolution::ObjectTarget::Package(entry) => {
+            super::get_or_create_virtual_file(workspace, &entry, None)?
+        }
+    };
+    Some(vec![Location { uri, range }])
+}
+
+/// Only the final token of a qualified name denotes the object. A namespace
+/// component may itself have the name of an unrelated AL object.
+pub(super) enum TypeReference<'a> {
+    Namespace,
+    Object {
+        keyword: &'a str,
+        namespace: Option<&'a str>,
+    },
+}
+
+impl TypeReference<'_> {
+    pub(super) fn resolve(
+        &self,
+        workspace: &Workspace,
+        uri: &Url,
+        name: &str,
+    ) -> Option<resolution::ObjectTarget> {
+        match self {
+            Self::Namespace => None,
+            Self::Object { keyword, namespace } => resolution::workspace_objects::declared_object(
+                workspace, uri, name, keyword, *namespace,
+            ),
+        }
     }
-    let type_ref = type_ref?;
-    // The leading child is the type keyword (`kw_record`, `kw_page`, …). The
-    // cursor node is a subtype only if it starts after that keyword ends.
-    let kw_node = type_ref.child(0)?;
-    if node.start_byte() < kw_node.end_byte() {
-        return None;
+
+    pub(super) fn binding_qualifier(&self) -> String {
+        match self {
+            Self::Namespace => "namespace".to_owned(),
+            Self::Object { keyword, namespace } => format!(
+                "{} {}",
+                keyword.to_ascii_lowercase(),
+                namespace.unwrap_or_default().identifier_key()
+            ),
+        }
     }
-    let kw = kw_node.utf8_text(source).ok()?.trim().to_string();
-    if kw.is_empty() {
-        return None;
+}
+
+pub(super) fn type_reference_at<'a>(
+    node: tree_sitter::Node<'_>,
+    source: &'a [u8],
+) -> Option<TypeReference<'a>> {
+    let mut name = al_syntax::binding::outermost_name(node);
+    let mut parent = name.parent()?;
+    if parent.kind() == "qualified_name" {
+        name = parent;
+        parent = parent.parent()?;
     }
-    Some(kw)
+    let keyword = match parent.kind() {
+        "namespace_or_using_declaration" => return Some(TypeReference::Namespace),
+        // The grammar parses SourceTable as a property, but its value
+        // denotes a Record subtype even when a page shares the name.
+        "property_assignment"
+            if parent.child_by_field_name("value")? == name
+                && parent
+                    .child_by_field_name("name")?
+                    .utf8_text(source)
+                    .ok()?
+                    .eq_ignore_ascii_case("SourceTable") =>
+        {
+            "Record"
+        }
+        "type_reference" => {
+            let leading = parent.child(0)?;
+            let keyword = leading.utf8_text(source).ok()?;
+            if name.start_byte() < leading.end_byte() || !is_object_type(keyword) {
+                return None;
+            }
+            keyword
+        }
+        _ => return None,
+    };
+    let namespace = if name.kind() == "qualified_name" {
+        if node.end_byte() != name.end_byte() {
+            return Some(TypeReference::Namespace);
+        }
+        let (prefix, _) = resolution::type_text::split_last(name.utf8_text(source).ok()?, ".")?;
+        Some(prefix.trim())
+    } else {
+        None
+    };
+    Some(TypeReference::Object { keyword, namespace })
 }
 
 pub(super) fn find_same_file_procedure_decl<'tree>(
@@ -566,16 +933,27 @@ fn visit_procedure_names<'tree>(
     source: &[u8],
     mut visit: impl FnMut(&str, tree_sitter::Node<'tree>),
 ) {
+    visit_procedure_headers(root, |_, name| {
+        if let Some(value) = al_syntax::node_text_clean(name, source) {
+            visit(&value, name);
+        }
+    });
+}
+
+/// Procedures and triggers can occur inside sections, controls and fields.
+/// Their parameter lists and statement blocks cannot declare more procedures.
+pub(super) fn visit_procedure_headers<'tree>(
+    root: tree_sitter::Node<'tree>,
+    mut visit: impl FnMut(tree_sitter::Node<'tree>, tree_sitter::Node<'tree>),
+) {
     al_syntax::traversal::walk_with_ancestors(root, |node, _| {
         match node.kind() {
             "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    if let Some(value) = al_syntax::node_text_clean(name, source) {
-                        visit(&value, name);
-                    }
+                    visit(node, name);
                 }
             }
-            "begin_end_block" | "parameter_list" => return false,
+            "begin_end_block" | "parameter_list" if !node.has_error() => return false,
             _ => {}
         }
         true
@@ -602,21 +980,20 @@ fn is_object_modifier_target(node: tree_sitter::Node) -> bool {
 
 fn find_package_entry_for_type(
     workspace: &Workspace,
+    uri: &Url,
     type_name: &str,
     subtype: Option<&str>,
 ) -> Option<std::sync::Arc<SymbolEntry>> {
-    let obj_name = subtype.or({
-        if al_syntax::language_data::object_type_by_keyword(type_name).is_none() {
-            Some(type_name)
-        } else {
-            None
+    let entries = if let Some(name) = subtype {
+        crate::resolution::members::package_objects(workspace, name, type_name, Some(uri))
+    } else {
+        // An explicit object reference can also arrive as just its name.
+        if al_syntax::language_data::object_type_by_keyword(type_name).is_some() {
+            return None;
         }
-    })?;
-    workspace
-        .symbols
-        .get_by_name(obj_name)
-        .into_iter()
-        .find(|e| !e.kind.is_extension())
+        workspace.symbols.get_by_name(type_name)
+    };
+    entries.into_iter().find(|e| !e.kind.is_extension())
 }
 
 #[cfg(test)]
@@ -928,6 +1305,206 @@ mod tests {
         }
     }
 
+    #[test]
+    fn subscriber_selects_the_visible_owner_before_checking_its_event() {
+        let ws = Workspace::new();
+        let publisher = "namespace Actual;\ncodeunit 50100 P\n{\n    [IntegrationEvent(false, false)]\n    procedure OnDone() begin end;\n}";
+        ws.file_index
+            .add_file("/ws/A.al".into(), publisher.to_string());
+        ws.file_index.add_file(
+            "/ws/B.al".into(),
+            publisher
+                .replace("Actual", "Other")
+                .replace("50100", "50101"),
+        );
+        let uri = Url::parse("file:///ws/Listener.al").unwrap();
+        let lookup = |scope: &str| {
+            let attr = "    [EventSubscriber(ObjectType::Codeunit, Codeunit::P, 'OnDone', '', false, false)]";
+            open_doc(&ws, &uri, &format!("{scope}\ncodeunit 50102 Listener\n{{\n{attr}\n    local procedure Handle() begin end;\n}}"));
+            definition(
+                &ws,
+                &uri,
+                Position {
+                    line: 3,
+                    character: attr.find("OnDone").unwrap() as u32,
+                },
+            )
+            .map(|locations| {
+                assert_eq!(locations.len(), 1);
+                let range = locations[0].range;
+                assert_eq!(
+                    (range.start.line, range.start.character, range.end.character),
+                    (4, 14, 20)
+                );
+                locations[0].uri.to_string()
+            })
+        };
+        assert_eq!(
+            lookup("namespace Actual;").as_deref(),
+            Some("file:///ws/A.al")
+        );
+        assert_eq!(
+            lookup("namespace Client; using Other;").as_deref(),
+            Some("file:///ws/B.al")
+        );
+        assert_eq!(
+            lookup("namespace Actual; using Other;").as_deref(),
+            Some("file:///ws/A.al")
+        );
+        assert!(lookup("namespace Client; using Other; using Actual;").is_none());
+        ws.file_index.add_file(
+            "/ws/A.al".into(),
+            publisher.replace("[IntegrationEvent(false, false)]", ""),
+        );
+        assert!(lookup("namespace Actual; using Other;").is_none());
+    }
+
+    #[test]
+    fn subscriber_navigation_preserves_the_selected_object_and_rename_binding() {
+        let ws = Workspace::new();
+        let publisher = "namespace Actual;\ntable 50100 P\n{\n    [IntegrationEvent(false, false)]\n    procedure OnDone() begin end;\n}\ncodeunit 50101 P\n{\n    [IntegrationEvent(false, false)]\n    procedure OnDone() begin end;\n    procedure RaiseIt() begin end;\n}";
+        ws.file_index
+            .add_file("/ws/Events.al".into(), publisher.to_string());
+        let uri = Url::parse("file:///ws/Listener.al").unwrap();
+        let lookup = |kind: &str, selector: &str| {
+            let attr = format!(
+                "    [EventSubscriber(ObjectType::{kind}, {selector}, 'onDONE', '', false, false)]"
+            );
+            open_doc(&ws, &uri, &format!("codeunit 50102 Listener\n{{\n{attr}\n    local procedure Handle() begin end;\n}}"));
+            let at = Position {
+                line: 2,
+                character: attr.find("onDONE").unwrap() as u32,
+            };
+            assert!(crate::queries::rename::rename(&ws, &uri, at, "RaiseIt")
+                .unwrap()
+                .is_none());
+            definition(&ws, &uri, at).map(|locations| {
+                assert_eq!(locations.len(), 1);
+                assert_eq!(locations[0].uri.as_str(), "file:///ws/Events.al");
+                let range = locations[0].range;
+                assert_eq!((range.start.character, range.end.character), (14, 20));
+                range.start.line
+            })
+        };
+        assert_eq!(lookup("Codeunit", "Codeunit::P"), Some(9));
+        assert_eq!(lookup("Table", "Database::P"), Some(4));
+        assert_eq!(lookup("Codeunit", "Page::P"), None);
+        assert_eq!(lookup("Codeunit", "Codeunit::Missing.P"), None);
+        ws.file_index.add_file(
+            "/ws/Other.al".into(),
+            publisher
+                .replace("Actual", "Other")
+                .replace("50100", "50110")
+                .replace("50101", "50111"),
+        );
+        assert_eq!(lookup("Codeunit", "Codeunit::P"), None);
+        assert_eq!(lookup("Codeunit", "coDEunit::aCTual.P"), Some(9));
+        assert_eq!(lookup("Codeunit", "50101"), Some(9));
+    }
+
+    #[test]
+    fn subscriber_literal_requires_one_published_event_on_the_selected_object() {
+        let ws = Workspace::new();
+        let publisher = "codeunit 50100 First\n{\n    [IntegrationEvent(false, false)]\n    local procedure OnDone() begin end;\n}";
+        ws.file_index
+            .add_file("/ws/First.al".into(), publisher.to_string());
+        let second = publisher.replace("50100 First", "50101 Second");
+        ws.file_index
+            .add_file("/ws/Second.al".into(), second.clone());
+        let lookup = |selector: &str, line: u32| {
+            let uri = Url::parse("file:///ws/Listener.al").unwrap();
+            let text = format!(
+                "codeunit 50102 Listener\n{{\n    [EventSubscriber(ObjectType::Codeunit, {selector}, 'OnDone', '', false, false)]\n    local procedure Handle()\n    begin\n        Message('OnDone');\n    end;\n}}"
+            );
+            open_doc(&ws, &uri, &text);
+            let character = text
+                .lines()
+                .nth(line as usize)
+                .unwrap()
+                .find("OnDone")
+                .unwrap() as u32;
+            definition(&ws, &uri, Position { line, character })
+        };
+        for selector in ["Codeunit::Second", "50101"] {
+            let locations = lookup(selector, 2).unwrap();
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].uri.as_str(), "file:///ws/Second.al");
+            let range = locations[0].range;
+            assert_eq!((range.start.line, range.start.character), (3, 20));
+            assert_eq!((range.end.line, range.end.character), (3, 26));
+        }
+        assert!(lookup("Codeunit::Second", 5).is_none());
+        assert!(lookup("Codeunit::Missing", 2).is_none());
+        ws.file_index.add_file(
+            "/ws/Second.al".into(),
+            second.replace("[IntegrationEvent(false, false)]", ""),
+        );
+        assert!(lookup("Codeunit::Second", 2).is_none());
+        ws.file_index
+            .add_file("/ws/Second.al".into(), second.clone());
+        ws.file_index
+            .add_file("/ws/Duplicate.al".into(), second.replace("50101", "50103"));
+        assert!(lookup("Codeunit::Second", 2).is_none());
+    }
+
+    #[test]
+    fn source_table_uses_the_table_namespace_and_never_falls_back_by_name() {
+        for (value, expected) in [
+            (r#"Sample.Right."Stock Item""#, Some("Right")),
+            (r#"Sample.Left."Stock Item""#, Some("Left")),
+            (r#""Stock Item""#, Some("Right")),
+            (r#"Sample.Missing."Stock Item""#, None),
+        ] {
+            let ws = Workspace::new();
+            for (id, namespace) in [(50100, "Left"), (50101, "Right")] {
+                ws.file_index.add_file(
+                    format!("/ws/{namespace}.al").into(),
+                    format!("namespace Sample.{namespace};\ntable {id} \"Stock Item\"\n{{\n}}\n"),
+                );
+            }
+            ws.file_index.add_file(
+                "/ws/Card.al".into(),
+                "namespace Sample.Right;\npage 50102 \"Stock Item\" { }".to_string(),
+            );
+            let uri = Url::parse("file:///ws/Consumer.al").unwrap();
+            let property = format!("    SourceTable = {value};");
+            open_doc(
+                &ws,
+                &uri,
+                &format!("namespace Sample.Right;\npage 50103 Consumer\n{{\n{property}\n}}"),
+            );
+            let position = Position {
+                line: 3,
+                character: property.find("Stock").unwrap() as u32,
+            };
+            let locations = definition(&ws, &uri, position);
+            if let Some(namespace) = expected {
+                let locations = locations.unwrap();
+                assert_eq!(locations.len(), 1);
+                assert_eq!(
+                    locations[0].uri.as_str(),
+                    format!("file:///ws/{namespace}.al")
+                );
+                assert_eq!(
+                    locations[0].range.start,
+                    Position {
+                        line: 1,
+                        character: 0
+                    }
+                );
+                assert_eq!(
+                    locations[0].range.end,
+                    Position {
+                        line: 3,
+                        character: 1
+                    }
+                );
+            } else {
+                assert!(locations.is_none(), "{value}: {locations:?}");
+            }
+        }
+    }
+
     /// A field a workspace table extension adds to a package table: the
     /// composed package members carry no location, so this landed on the
     /// package outline of the base table.
@@ -1152,7 +1729,7 @@ mod tests {
         let base = make_entry(ObjectKind::Table, 18, "Customer");
         ws.symbols.add_entries(&[ext, base]);
 
-        let result = find_package_entry_for_type(&ws, "Record", Some("Customer"));
+        let result = find_package_entry_for_type(&ws, &test_uri(), "Record", Some("Customer"));
         assert!(result.is_some());
         assert_eq!(
             result.unwrap().kind,
@@ -1162,9 +1739,34 @@ mod tests {
     }
 
     #[test]
+    fn qualified_package_member_definitions_use_the_receiver_kind_and_namespace() {
+        let ws = Workspace::new();
+        let mut page = make_entry(ObjectKind::Page, 18, "Customer");
+        page.namespace = "Sales.Customers".into();
+        let mut table = make_entry(ObjectKind::Table, 18, "Customer");
+        table.namespace = "Sales.Customers".into();
+        let mut mock = make_entry(ObjectKind::Table, 50118, "Customer");
+        mock.namespace = "Tests".into();
+        ws.symbols.add_entries(&[page, table, mock]);
+
+        for (name, expected) in [("Sales.customers.Customer", 18), ("Tests.Customer", 50118)] {
+            let entry =
+                find_package_entry_for_type(&ws, &test_uri(), "Record", Some(name)).unwrap();
+            assert_eq!((entry.kind, entry.id), (ObjectKind::Table, expected));
+        }
+        assert!(
+            find_package_entry_for_type(&ws, &test_uri(), "Page", Some("Tests.Customer")).is_none()
+        );
+        assert!(
+            find_package_entry_for_type(&ws, &test_uri(), "Record", Some("Customer"))
+                .is_some_and(|entry| entry.kind == ObjectKind::Table)
+        );
+    }
+
+    #[test]
     fn find_package_entry_returns_none_for_unknown() {
         let ws = Workspace::new();
-        let result = find_package_entry_for_type(&ws, "Record", Some("Nonexistent"));
+        let result = find_package_entry_for_type(&ws, &test_uri(), "Record", Some("Nonexistent"));
         assert!(result.is_none());
     }
 
@@ -1223,7 +1825,7 @@ mod tests {
         ws.symbols
             .add_entries(&[make_entry(ObjectKind::Codeunit, 50100, "MyHelper")]);
 
-        let result = find_package_entry_for_type(&ws, "MyHelper", None);
+        let result = find_package_entry_for_type(&ws, &test_uri(), "MyHelper", None);
         assert!(result.is_some());
         assert_eq!(result.unwrap().name, "MyHelper");
     }

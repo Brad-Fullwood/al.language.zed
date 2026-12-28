@@ -20,6 +20,81 @@ pub(crate) fn directive_parts(directive: &str) -> (String, &str) {
     (rest[..end].to_ascii_lowercase(), &rest[end..])
 }
 
+/// The last active `#pragma implicitwith` preceding the object header.
+/// alc applies one setting to the entire object, including its triggers.
+/// A directive in the body can still affect a subsequent object.
+pub(crate) fn implicit_with_override(
+    tree: &Tree,
+    source: &[u8],
+    header: usize,
+    symbols: impl FnOnce() -> std::sync::Arc<[String]>,
+) -> Option<bool> {
+    let prefix = source.get(..header)?;
+    if !prefix.contains(&b'#') {
+        return None;
+    }
+    let root = tree.root_node();
+    let mut conditions = String::new();
+    let mut modes = Vec::new();
+    let mut conditional = false;
+    for (byte, _) in std::str::from_utf8(prefix).ok()?.match_indices('#') {
+        let Some(node) = root.descendant_for_byte_range(byte, byte + 1) else {
+            continue;
+        };
+        if node.kind() != "directive" || node.start_byte() != byte {
+            continue;
+        }
+        let raw = node.utf8_text(source).ok()?;
+        let (word, rest) = directive_parts(raw);
+        match word.as_str() {
+            "pragma" => {
+                let mut args = rest.split("//").next()?.split_ascii_whitespace();
+                if !args
+                    .next()
+                    .is_some_and(|key| key.eq_ignore_ascii_case("implicitwith"))
+                {
+                    continue;
+                }
+                let mode = match args
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "enable" => Some(true),
+                    "disable" => Some(false),
+                    "restore" => None,
+                    _ => continue,
+                };
+                modes.push((conditions.len(), mode));
+                conditions.push_str("codeunit 1 Marker {}\n");
+            }
+            "if" | "elif" | "else" | "endif" | "define" | "undef" => {
+                conditional |= word == "if";
+                conditions.push_str(raw);
+                conditions.push('\n');
+            }
+            _ => {}
+        }
+    }
+    let &(_, last) = modes.last()?;
+    if !conditional {
+        return last;
+    }
+    // The scanner exposes directive nodes even inside disabled branches.
+    // Reuse its #if evaluator on just the directives, with a declaration for
+    // each switch. Only active declarations survive in the resulting tree.
+    let active = crate::parser::AlParser::parse_editor_tree(&conditions, &symbols(), None);
+    let mut cursor = active.walk();
+    let last_byte = active
+        .root_node()
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "object_declaration")
+        .last()?
+        .start_byte();
+    modes.into_iter().find(|(byte, _)| *byte == last_byte)?.1
+}
+
 /// Whether `text` defines or undefines a preprocessor symbol.
 pub fn defines_symbols(text: &str) -> bool {
     text.lines()
@@ -97,6 +172,44 @@ pub fn ambiguous_directives<S: AsRef<str>>(
 mod tests {
     use super::*;
     use crate::parser::AlParser;
+
+    #[test]
+    fn implicit_with_applies_at_the_header_and_respects_preprocessing() {
+        let text = r#"page 50100 One {
+#pragma implicitwith enable // applies to the following object
+        }
+page 50104 Later { }
+ #PrAgMa   ImPlIcItWiTh    DiSaBlE  // only the active branch counts
+#if MODERN
+#pragma implicitwith enable
+#endif
+/*
+#pragma implicitwith restore
+*/
+page 50101 Two { }
+page 50102 Three { }
+#pragma implicitwith restore
+page 50103 Four { }
+"#;
+        for (symbols, enabled) in [(vec!["MODERN"], true), (vec![], false)] {
+            let tree = AlParser::parse_quick_with_symbols(text, &symbols).tree;
+            let root = tree.root_node();
+            let mut cursor = root.walk();
+            let modes: Vec<_> = root
+                .children(&mut cursor)
+                .filter(|node| node.kind() == "object_declaration")
+                .map(|node| {
+                    implicit_with_override(&tree, text.as_bytes(), node.start_byte(), || {
+                        symbols.iter().map(|s| s.to_string()).collect()
+                    })
+                })
+                .collect();
+            assert_eq!(
+                modes,
+                [None, Some(true), Some(enabled), Some(enabled), None]
+            );
+        }
+    }
 
     fn reasons(symbols: &[&str], text: &str) -> Vec<String> {
         let tree = AlParser::parse_quick_with_symbols(text, symbols).tree;

@@ -192,7 +192,7 @@ fn collect_tokens<'tree>(
     tokens: &mut Vec<(u32, u32, u32, u32)>,
 ) {
     // Pre-build line offsets once so every per-token line lookup is O(1).
-    let line_index = crate::SourceLines::new(source);
+    let line_index = type_resolver.line_index();
 
     crate::traversal::walk_with_ancestors(node, |current, ancestors| {
         let kind = current.kind();
@@ -210,9 +210,7 @@ fn collect_tokens<'tree>(
                 return false;
             }
         }
-        if let Some(token_type) =
-            classify_node(kind, current, ancestors, source, &line_index, type_resolver)
-        {
+        if let Some(token_type) = classify_node(kind, current, ancestors, source, type_resolver) {
             let start = current.start_position();
             let end = current.end_position();
 
@@ -264,7 +262,6 @@ fn classify_node<'tree>(
     node: Node<'tree>,
     ancestors: &[Node<'tree>],
     source: &[u8],
-    line_index: &crate::SourceLines<'_>,
     type_resolver: &super::type_resolver::TypeResolver<'tree>,
 ) -> Option<u32> {
     use super::language_data::token_classification;
@@ -303,7 +300,7 @@ fn classify_node<'tree>(
         "operator" => Some(token_types::OPERATOR),
 
         "identifier" | "quoted_identifier" | "string" | "name" | "name_or_keyword" => {
-            classify_name_like_node(node, ancestors, source, line_index, type_resolver)
+            classify_name_like_node(node, ancestors, source, type_resolver)
         }
         "verbatim_string" => Some(token_types::STRING),
 
@@ -354,7 +351,6 @@ fn classify_name_like_node<'tree>(
     node: Node<'tree>,
     ancestors: &[Node<'tree>],
     source: &[u8],
-    line_index: &crate::SourceLines<'_>,
     type_resolver: &super::type_resolver::TypeResolver<'tree>,
 ) -> Option<u32> {
     let (&parent, above) = ancestors.split_last()?;
@@ -383,7 +379,7 @@ fn classify_name_like_node<'tree>(
         "member_call_suffix" | "scope_call_suffix" => {
             if parent.child_by_field_name("member").map(|n| n.id()) == Some(node.id()) {
                 if parent.kind() == "member_call_suffix"
-                    && (is_builtin_record_member(above, node, source, line_index, type_resolver)
+                    && (is_builtin_record_member(above, parent, node, source, type_resolver)
                         || has_object_kind_receiver(parent, source)
                         || is_enum_value_method(node, source))
                 {
@@ -883,6 +879,14 @@ fn is_global_builtin_call(node: Node<'_>, ancestors: &[Node], text: &str, source
         .any(|child| child.kind() == "call_suffix")
 }
 
+// Only the first suffix acts on the primary itself. Later calls may
+// target a field or a return value with a different type.
+fn direct_receiver(suffix: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(suffix.prev_named_sibling(), |n| n.prev_named_sibling())
+        .find(|n| !n.is_extra())
+        .filter(|n| n.kind() == "primary_expression")
+}
+
 /// Whether a member call is made on an object kind or a system scope,
 /// `Report.Run(…)`, `Codeunit.Run(…)`, `Page.RunModal(…)`, `Session.SessionId()`:
 /// every such method is built into the platform.
@@ -905,15 +909,7 @@ fn has_object_kind_receiver(suffix: Node<'_>, source: &[u8]) -> bool {
         "isolatedstorage",
         "productname",
     ];
-    let Some(postfix) = suffix
-        .parent()
-        .filter(|parent| parent.kind() == "postfix_expression")
-    else {
-        return false;
-    };
-    let receiver = (0..postfix.child_count())
-        .filter_map(|index| postfix.child(index))
-        .find(|child| child.kind() == "primary_expression")
+    let receiver = direct_receiver(suffix)
         .and_then(|primary| primary.utf8_text(source).ok())
         .map(|text| text.trim().to_ascii_lowercase());
     receiver.is_some_and(|receiver| RECEIVERS.contains(&receiver.as_str()))
@@ -921,9 +917,9 @@ fn has_object_kind_receiver(suffix: Node<'_>, source: &[u8]) -> bool {
 
 fn is_builtin_record_member<'tree>(
     above: &[Node<'tree>],
+    suffix: Node<'_>,
     member: Node<'_>,
     source: &[u8],
-    line_index: &crate::SourceLines<'_>,
     type_resolver: &super::type_resolver::TypeResolver<'tree>,
 ) -> bool {
     let Ok(member_name) = member.utf8_text(source) else {
@@ -933,46 +929,39 @@ fn is_builtin_record_member<'tree>(
         return false;
     }
 
-    let Some(postfix) = above
-        .last()
-        .filter(|parent| parent.kind() == "postfix_expression")
+    let Some(primary) = direct_receiver(suffix) else {
+        return false;
+    };
+    // Let the grammar recognise names, including spaces and escaped quotes.
+    let Some(receiver) = primary
+        .named_child(0)
+        .filter(|n| matches!(n.kind(), "name" | "object_keyword" | "type_keyword"))
+        .and_then(|name| crate::node_text_clean(name, source))
     else {
         return false;
     };
-    let Some(primary) = (0..postfix.child_count())
-        .filter_map(|index| postfix.child(index))
-        .find(|child| child.kind() == "primary_expression")
-    else {
-        return false;
-    };
-    let Ok(receiver) = primary.utf8_text(source) else {
-        return false;
-    };
-    let receiver = crate::clean_identifier(receiver);
-    if receiver.is_empty()
-        || !receiver
-            .chars()
-            .all(|character| character.is_alphanumeric() || character == '_')
-    {
-        return false;
-    }
 
-    // `Rec` and `xRec` are the current record wherever a page or table uses
-    // them, though their table is not declared in the file.
-    if receiver.eq_ignore_ascii_case("rec") || receiver.eq_ignore_ascii_case("xrec") {
+    if type_resolver.is_record_receiver(&receiver, above) {
         return true;
     }
 
-    // Tree-sitter columns are byte offsets, but the type resolver expects
-    // UTF-16 code units (LSP convention). Convert before resolving so lines
-    // containing non-ASCII text don't resolve at the wrong point.
-    let row = member.start_position().row;
-    let line = line_index.line(row);
-    let position = super::types::SyntaxPosition {
-        line: row as u32,
-        character: super::byte_col_to_utf16_col(line, member.start_position().column),
+    // A page extension inherits its source table from another object.
+    // Fall back to that implicit record only if no declaration shadows it.
+    if !(receiver.eq_ignore_ascii_case("rec") || receiver.eq_ignore_ascii_case("xrec"))
+        || !type_resolver
+            .implicit_records(primary)
+            .iter()
+            .any(|scope| matches!(scope, crate::binding::RecordScope::SourceTableOf(_)))
+    {
+        return false;
+    }
+    let start = primary.start_position();
+    let line = type_resolver.line_index().line(start.row);
+    let position = crate::types::SyntaxPosition {
+        line: start.row as u32,
+        character: crate::byte_col_to_utf16_col(line, start.column),
     };
-    type_resolver.is_record_receiver(&receiver, position, above)
+    type_resolver.resolve_type(&receiver, position).is_none()
 }
 
 /// Whether `member` is `AsInteger`, the method every enum value has. No other
@@ -1276,9 +1265,13 @@ mod tests {
 
     fn token_text_at(source: &str, line: u32, col: u32, len: u32) -> Option<&str> {
         let line = source.lines().nth(line as usize)?;
-        let start = col as usize;
-        let end = start + len as usize;
-        line.get(start..end)
+        let start = crate::utf16_col_to_byte_offset(line, col as usize);
+        let end = crate::utf16_col_to_byte_offset(line, (col + len) as usize);
+        let text = line.get(start..end)?;
+        // The editor conversion clamps offsets. Reject invalid test spans.
+        (line[..start].encode_utf16().count() == col as usize
+            && text.encode_utf16().count() == len as usize)
+            .then_some(text)
     }
 
     fn assert_token_type_for_text(
@@ -1332,6 +1325,120 @@ mod tests {
         );
         assert_token_type_for_text(src, &tokens, "Entry", token_types::GLOBAL_VARIABLE);
         assert_token_type_for_text(src, &tokens, "Entry", token_types::LOCAL_VARIABLE);
+    }
+
+    #[test]
+    fn only_direct_in_scope_record_receivers_get_builtin_methods() {
+        use token_types::{BUILTIN_FUNCTION, EXCLUDED_CODE, FUNCTION};
+
+        let src = r#"codeunit 50100 Posting
+{
+    var
+        "Cust A": Record Customer;
+
+    procedure First()
+    var
+        "Cust A": Codeunit Worker;
+    begin
+        "Cust A".FindFirst();
+    end;
+
+    procedure Second()
+    var
+        "Cust😀": Record Customer;
+        "A""B": Record Customer;
+        "Other Worker": Codeunit Worker;
+    begin
+#if NEVER
+        "Cust A".FindFirst();
+#endif
+        "Cust A" /* note */.FindFirst();
+        "Cust😀".FindFirst();
+        "A""B".FindFirst();
+        "Other Worker".FindFirst();
+        "Cust A".GetWorker().FindFirst();
+        "Cust A".Worker.FindFirst();
+        Rec.GetWorker().FindFirst();
+    end;
+}"#;
+        let parsed = AlParser::parse_quick_with_symbols::<&str>(src, &[]);
+        let tokens = extract_semantic_tokens(&parsed.tree, src);
+        assert_eq!(
+            token_types_for_text(src, &tokens, "FindFirst"),
+            [
+                FUNCTION,         // local Codeunit shadows the global Record
+                BUILTIN_FUNCTION, // global Record after the local goes out of scope
+                BUILTIN_FUNCTION, // non-BMP name
+                BUILTIN_FUNCTION, // escaped quote
+                FUNCTION,         // unrelated Codeunit
+                FUNCTION,         // call result
+                FUNCTION,         // field
+                FUNCTION,         // call result on implicit Rec
+            ]
+        );
+        assert_token_type_for_text(src, &tokens, r#""Cust A".FindFirst();"#, EXCLUDED_CODE);
+    }
+
+    #[test]
+    fn implicit_records_and_system_scopes_only_classify_their_own_methods() {
+        use token_types::{BUILTIN_FUNCTION, FUNCTION};
+
+        let src = r#"table 50101 Probe
+{
+    fields { field(1; Id; Integer) { } }
+    procedure Shadow()
+    var
+        "Rec": Codeunit Worker;
+        "xRec": Codeunit Worker;
+    begin
+        "Rec".FindFirst();
+        xRec.FindFirst();
+    end;
+
+    procedure Native()
+    begin
+        Rec.FindFirst();
+        xRec.FindFirst();
+        Session.SessionId();
+        Page.Run(1);
+        Session.GetWorker().FindFirst();
+        Session.Worker.FindFirst();
+    end;
+}
+pageextension 50102 ProbeExt extends "Item Card"
+{
+    procedure NativePage()
+    begin
+        Rec.FindFirst();
+        xRec.FindFirst();
+    end;
+
+    procedure ShadowPage()
+    var
+        "Rec": Codeunit Worker;
+    begin
+        "Rec".FindFirst();
+    end;
+}"#;
+        let parsed = AlParser::parse_quick(src);
+        let tokens = extract_semantic_tokens(&parsed.tree, src);
+        assert_eq!(
+            token_types_for_text(src, &tokens, "FindFirst"),
+            [
+                FUNCTION,
+                FUNCTION, // local Codeunits shadow Rec and xRec
+                BUILTIN_FUNCTION,
+                BUILTIN_FUNCTION, // implicit table records
+                FUNCTION,
+                FUNCTION, // Session method result and field
+                BUILTIN_FUNCTION,
+                BUILTIN_FUNCTION, // inherited page records
+                FUNCTION,         // local Codeunit shadows the inherited record
+            ]
+        );
+        for method in ["SessionId", "Run"] {
+            assert_token_type_for_text(src, &tokens, method, BUILTIN_FUNCTION);
+        }
     }
 
     /// A quoted name in an expression is a field or a variable. It was sent
@@ -2232,11 +2339,8 @@ codeunit 50100 Test
 
     #[test]
     fn record_builtin_classification_survives_non_ascii_on_the_same_line() {
-        // The member's tree-sitter column is a BYTE offset; the type resolver
-        // expects UTF-16. Without conversion, the 40 two-byte `é`s below shift
-        // the resolution point 40 bytes to the right — out of procedure A and
-        // into procedure B, where `Customer` is not declared — silently
-        // downgrading FindFirst from BUILTIN_FUNCTION to FUNCTION.
+        // Resolving a byte column as UTF-16 used to find procedure B instead
+        // of A here. Reuse the enclosing path even with non-ASCII text.
         let src = "codeunit 50100 Test\n{\n    procedure A() var Customer: Record Customer; begin Message('éééééééééééééééééééééééééééééééééééééééé'); Customer.FindFirst(); end; procedure B() begin Foo(); Bar(); Baz(); Quux(); end;\n}";
         let mut parser = AlParser::new();
         let result = parser.parse(src);
@@ -2283,9 +2387,8 @@ codeunit 50100 Test
         assert_token_type_for_text(src, &tokens, r#""Item Journal Staging""#, token_types::TYPE);
     }
 
-    /// Record member lookups read the line table instead of rescanning the
-    /// file. The tokens pass builds one table itself and the type resolver
-    /// builds another, so the tokens pass may scan the file twice.
+    /// Record member lookups reuse the token walk. Only token emission
+    /// needs a line table to convert byte positions to UTF-16.
     #[test]
     fn record_member_lookups_scan_the_file_once() {
         let mut text = String::from("codeunit 50100 Big\n{\n");
@@ -2321,7 +2424,7 @@ codeunit 50100 Test
             text.len()
         );
         assert!(
-            token_scan <= 2 * text.len(),
+            token_scan <= text.len(),
             "semantic tokens scanned {token_scan} bytes of a {} byte file",
             text.len()
         );

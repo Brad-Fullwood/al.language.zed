@@ -68,7 +68,7 @@ impl Profile {
             ("PATH", bin.as_os_str()),
             ("SHELL", shell.as_os_str()),
         ];
-        LspClient::spawn_with_env(project, false, &env)
+        LspClient::spawn_without_index_wait(project, false, &env)
             .await
             .expect("start al-lsp")
     }
@@ -83,29 +83,27 @@ async fn doctor(client: &mut LspClient) -> String {
     std::fs::read_to_string(path).expect("read the report")
 }
 
-fn notices(client: &mut LspClient) -> Vec<String> {
-    client
-        .drain_notifications()
-        .into_iter()
-        .filter(|(method, _)| method.starts_with("window/showMessage"))
-        .filter_map(|(_, params)| params["message"].as_str().map(str::to_string))
-        .filter(|message| message.contains("al-explorer"))
-        .collect()
-}
-
-/// The notices shown until `wait` is over, or until one came and no other
-/// followed in a second. The doctor command answers the server's questions.
+/// Listen for the actual notification, then allow one second for a
+/// duplicate. Running Doctor while waiting would itself open a report.
 async fn wait_for_notices(client: &mut LspClient, wait: Duration) -> Vec<String> {
-    let end = Instant::now() + wait;
+    let mut end = Instant::now() + wait;
     let mut seen = Vec::new();
-    while Instant::now() < end && seen.is_empty() {
-        doctor(client).await;
-        seen.extend(notices(client));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if !seen.is_empty() {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        seen.extend(notices(client));
+    while let Some(remaining) = end.checked_duration_since(Instant::now()) {
+        let Some((method, params)) = client.next_notification(remaining).await else {
+            break;
+        };
+        if !method.starts_with("window/showMessage") {
+            continue;
+        }
+        if let Some(text) = params["message"]
+            .as_str()
+            .filter(|s| s.contains("al-explorer"))
+        {
+            if seen.is_empty() {
+                end = Instant::now() + Duration::from_secs(1);
+            }
+            seen.push(text.to_owned());
+        }
     }
     seen
 }
@@ -156,24 +154,26 @@ async fn the_notice_opens_the_report() {
     let end = Instant::now() + Duration::from_secs(30);
     client.press("AL: Doctor");
     loop {
-        client
-            .execute_command_answering_requests("al.getStatus", json!([]))
+        let (method, params) = client
+            .next_notification(end.saturating_duration_since(Instant::now()))
             .await
-            .expect("run al.getStatus");
-        let opened = client
-            .drain_notifications()
-            .into_iter()
-            .any(|(method, params)| {
-                method == "window/showDocument"
-                    && params["uri"]
-                        .as_str()
-                        .is_some_and(|uri| uri.contains("/reports/doctor-"))
-            });
-        if opened {
-            break;
+            .expect("the requested report did not open");
+        if method != "window/showDocument" {
+            continue;
         }
-        assert!(Instant::now() < end, "the report did not open");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let url = url::Url::parse(params["uri"].as_str().unwrap()).expect("report URI");
+        let path = url.to_file_path().expect("local report");
+        assert!(path.starts_with(profile.dir.path()), "{}", path.display());
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("doctor-"));
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains("al-explorer is not on PATH"));
+        assert_eq!(params["takeFocus"], true);
+        break;
     }
     client.shutdown().await;
 }

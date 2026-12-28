@@ -1,0 +1,388 @@
+//! Replay Zed's version-zero open, incremental edits, atomic write, watcher
+//! notification, and didSave. Only the provider is open. A workspace test
+//! must observe reports for the consumer without ever opening it.
+#[path = "support/subscribers.rs"]
+mod subscribers;
+
+use al_test_harness::LspClient;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const SOURCE: &str = "src/#1 Été/Main.Codeunit.al";
+const OTHER: &str = "src/#1 Été/Other.Codeunit.al";
+const CLEAN: &str = "codeunit 50102 Main\n{\n    procedure Amount(): Integer\n    begin\n        exit(43);\n    end;\n}\n";
+
+fn project() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("src/#1 Été")).unwrap();
+    fs::write(
+        root.path().join("app.json"),
+        r#"{
+        "id":"81226084-6162-45bb-943c-f5873831169a",
+        "name":"Save Test","publisher":"Tests","version":"1.0.0.0",
+        "platform":"1.0.0.0","application":"26.0.0.0","runtime":"13.0",
+        "idRanges":[{"from":50100,"to":50199}]
+    }"#,
+    )
+    .unwrap();
+    root
+}
+
+fn replace(root: &Path, file: &str, text: &str) {
+    let path = root.join(file);
+    let tmp = path.with_extension("saving");
+    fs::write(&tmp, text).unwrap();
+    fs::rename(tmp, path).unwrap();
+}
+
+/// Keep the last publication per file just as the editor does. An absent
+/// report is different from an explicit empty list that clears an error.
+#[derive(Default, Debug)]
+struct Problems(HashMap<String, (Option<i32>, Vec<Value>)>);
+
+impl Problems {
+    fn compiler_reports(&self, uri: &str, broken: usize) -> bool {
+        // The native binder can report AL0118 first, before the Microsoft
+        // pass. The unchanged error also catches spurious clear-alls.
+        self.has(uri, None, "AL0118", 1)
+            && self.has(uri, None, "AL0132", broken)
+            && self.0[uri]
+                .1
+                .iter()
+                .filter(|item| matches!(item["code"].as_str(), Some("AL0118" | "AL0132")))
+                .all(|item| item["source"] == "al-analyzer")
+    }
+
+    fn has(&self, uri: &str, version: Option<i32>, code: &str, count: usize) -> bool {
+        self.0.get(uri).is_some_and(|(seen, items)| {
+            *seen == version && items.iter().filter(|item| item["code"] == code).count() == count
+        })
+    }
+
+    async fn until(
+        &mut self,
+        client: &mut LspClient,
+        step: &str,
+        limit: Duration,
+        ready: impl Fn(&Self) -> bool,
+    ) {
+        let start = Instant::now();
+        while !ready(self) {
+            let Some(remaining) = limit.checked_sub(start.elapsed()) else {
+                panic!("{step} after {:?}: {self:#?}", start.elapsed());
+            };
+            let Some((method, params)) = client.next_notification(remaining).await else {
+                panic!("{step} after {:?}: {self:#?}", start.elapsed());
+            };
+            if method != "textDocument/publishDiagnostics" {
+                continue;
+            }
+            let uri = params["uri"].as_str().unwrap();
+            let version = serde_json::from_value(params["version"].clone()).unwrap();
+            let items = params["diagnostics"].as_array().unwrap();
+            for item in items {
+                assert!(
+                    !matches!(item["code"].as_str(), Some("AL-NL000" | "AL-NC000")),
+                    "{step} {uri}: {item}"
+                );
+            }
+            self.0.insert(uri.to_owned(), (version, items.clone()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn subscriber_commit_warnings_follow_edits_undo_and_the_unopened_table() {
+    use subscribers::{ENTRY, LISTENERS, TABLE_HANDLERS};
+    let root = subscribers::project();
+    let original = fs::read_to_string(root.path().join(LISTENERS)).unwrap();
+    let table = fs::read_to_string(root.path().join(ENTRY)).unwrap();
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "diagnosticsScope": "project", "diagnosticsTrigger": "onSave",
+            "enableCodeAnalysis": false, "backgroundCodeAnalysis": false,
+            "nativeLintRules": {"AL-NL003": true}
+        }}),
+    )
+    .await
+    .unwrap();
+    let uri = client.file_uri(LISTENERS);
+    let mut problems = Problems::default();
+    assert_eq!(client.open_file_no_wait(LISTENERS, &original).await, 0);
+    let lines: Vec<_> = original
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.contains("Commit();").then_some(i as u64))
+        .collect();
+    assert_eq!(lines.len(), TABLE_HANDLERS.len());
+    let expected = |p: &Problems, version, positions: &[u64]| {
+        if !p.has(&uri, Some(version), "AL-NL003", positions.len()) {
+            return false;
+        }
+        let mut actual: Vec<_> = p.0[&uri]
+            .1
+            .iter()
+            .filter(|item| item["code"] == "AL-NL003")
+            .map(|item| item["range"]["start"]["line"].as_u64().unwrap())
+            .collect();
+        actual.sort_unstable();
+        actual == positions
+    };
+    problems
+        .until(
+            &mut client,
+            "all subscription spellings",
+            Duration::from_secs(30),
+            |p| expected(p, 0, &lines),
+        )
+        .await;
+    let lenses = client.code_lens(LISTENERS).await;
+    let handles = |label: &str| {
+        lenses
+            .iter()
+            .filter_map(|lens| lens["command"]["title"].as_str())
+            .filter(|title| title.starts_with("Handles ") && title.ends_with(label))
+            .count()
+    };
+    assert_eq!(handles(".OnAfterModifyEvent"), lines.len(), "{lenses:#?}");
+    assert_eq!(handles(".On Year's End"), 4, "{lenses:#?}");
+    assert_eq!(handles(".OnDeliveryPlanned"), 1, "{lenses:#?}");
+
+    // Remove just the first Commit and save, then undo. A count alone
+    // would miss diagnostics left attached to the wrong procedure.
+    let limit = Duration::from_secs(5);
+    let line = lines[0] as u32;
+    for (version, end, insert, text, positions) in [
+        (
+            1,
+            17,
+            "",
+            original.replacen("Commit();", "", 1),
+            &lines[1..],
+        ),
+        (2, 8, "Commit();", original.clone(), &lines[..]),
+    ] {
+        assert_eq!(
+            client
+                .change_range_no_wait(LISTENERS, (line, 8)..(line, end), insert)
+                .await,
+            version
+        );
+        replace(root.path(), LISTENERS, &text);
+        client.notify_saved(LISTENERS).await;
+        problems
+            .until(&mut client, "saved subscriber edit", limit, |p| {
+                expected(p, version, positions)
+            })
+            .await;
+    }
+
+    // Change the unopened publisher's ID. Only the bare-ID subscription loses
+    // its edge. Restore it without touching the active document again.
+    let without_id: Vec<_> = lines.iter().copied().filter(|&n| n != lines[1]).collect();
+    for (text, positions) in [
+        (table.replace("50112", "50115"), &without_id),
+        (table, &lines),
+    ] {
+        replace(root.path(), ENTRY, &text);
+        client.files_changed_on_disk(&[(ENTRY, 2)]).await;
+        problems
+            .until(&mut client, "closed publisher changed", limit, |p| {
+                expected(p, 2, positions)
+            })
+            .await;
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn save_and_watched_files_refresh_syntax_without_the_compiler() {
+    let root = project();
+    let other = CLEAN.replace("50102 Main", "50103 Other");
+    let broken = other.replace("43)", "");
+    replace(root.path(), SOURCE, CLEAN);
+    replace(root.path(), OTHER, &broken);
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "diagnosticsScope": "project", "diagnosticsTrigger": "onSave",
+            "enableCodeAnalysis": false, "backgroundCodeAnalysis": false
+        }}),
+    )
+    .await
+    .unwrap();
+    let active = client.file_uri(SOURCE);
+    let closed = client.file_uri(OTHER);
+    let mut problems = Problems::default();
+    assert_eq!(client.open_file_no_wait(SOURCE, CLEAN).await, 0);
+    problems
+        .until(
+            &mut client,
+            "unopened syntax error",
+            Duration::from_secs(30),
+            |p| p.has(&closed, None, "syntax", 1) && p.has(&active, Some(0), "syntax", 0),
+        )
+        .await;
+
+    // The initial preview can precede the completed index. Exercise more
+    // than one undo after it settles, outside those startup publications.
+    assert!(!client.workspace_symbol("Other").await.is_empty());
+    // A disk change must not wait for the five-second typing timer.
+    let limit = Duration::from_secs(4);
+    for (text, count) in [(&other, 0), (&broken, 1), (&other, 0), (&broken, 1)] {
+        replace(root.path(), OTHER, text);
+        client.files_changed_on_disk(&[(OTHER, 2)]).await;
+        problems
+            .until(&mut client, "external edit", limit, |p| {
+                p.has(&closed, None, "syntax", count)
+            })
+            .await;
+    }
+    for (end, insert, text, version, count) in [
+        (16, "", CLEAN.replace("43)", ""), 1, 1),
+        (13, "43)", CLEAN.to_owned(), 2, 0),
+    ] {
+        assert_eq!(
+            client
+                .change_range_no_wait(SOURCE, (4, 13)..(4, end), insert)
+                .await,
+            version
+        );
+        replace(root.path(), SOURCE, &text);
+        client.notify_saved(SOURCE).await;
+        problems
+            .until(&mut client, "saved edit", limit, |p| {
+                p.has(&active, Some(version), "syntax", count)
+            })
+            .await;
+        assert!(problems.has(&closed, None, "syntax", 1));
+    }
+    fs::remove_file(root.path().join(OTHER)).unwrap();
+    client.files_changed_on_disk(&[(OTHER, 3)]).await;
+    problems
+        .until(&mut client, "deleted file", limit, |p| {
+            p.has(&closed, None, "syntax", 0)
+        })
+        .await;
+    client.close_file(SOURCE).await;
+    assert_eq!(client.open_file_no_wait(SOURCE, CLEAN).await, 0);
+    problems
+        .until(&mut client, "reopened", limit, |p| {
+            p.has(&active, Some(0), "syntax", 0)
+        })
+        .await;
+    client.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
+async fn save_all_breaks_then_repairs_every_reference_in_an_unopened_file() {
+    let root = project();
+    let packages = std::env::var_os("AL_PACKAGE_CACHE_PATH").expect("AL_PACKAGE_CACHE_PATH");
+    assert!(Path::new(&packages).is_dir());
+    let dll = std::env::var_os("AL_TOOL_PATH").expect("AL_TOOL_PATH");
+    assert!(Path::new(&dll)
+        .join("Microsoft.Dynamics.Nav.CodeAnalysis.dll")
+        .is_file());
+    let providers: Vec<_> = (0..6)
+        .map(|i| {
+            let file = format!("src/#1 Été/Billing{i}.Codeunit.al");
+            let text = CLEAN.replace("50102 Main", &format!("{} Billing{i}", 50100 + i));
+            replace(root.path(), &file, &text);
+            (file, text)
+        })
+        .collect();
+    let mut consumer =
+        String::from("codeunit 50110 Totals\n{\n    procedure Total() Sum: Integer\n    var\n");
+    for i in 0..providers.len() {
+        consumer.push_str(&format!("        Api{i}: Codeunit Billing{i};\n"));
+    }
+    consumer.push_str("    begin\n");
+    for i in 0..providers.len() {
+        consumer.push_str(&format!("        Sum += Api{i}.Amount();\n"));
+    }
+    consumer.push_str("        MissingMethod();\n    end;\n}\n");
+    replace(root.path(), OTHER, &consumer);
+    let references: Vec<_> = consumer
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| {
+            let offset = text.find("Amount()")?;
+            let column = text[..offset].encode_utf16().count();
+            Some(json!({
+                "start": {"line": line, "character":column},
+                "end": {"line": line, "character":column + "Amount".len()}
+            }))
+        })
+        .collect();
+    assert_eq!(references.len(), providers.len());
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "packageCachePath": Path::new(&packages), "diagnosticsScope": "project",
+            "diagnosticsTrigger":"onSave", "enableCodeAnalysis":true,
+            "backgroundCodeAnalysis":true,"codeAnalyzers":[]
+        }}),
+    )
+    .await
+    .unwrap();
+    let closed = client.file_uri(OTHER);
+    let mut active = Vec::new();
+    for (file, text) in &providers {
+        assert_eq!(client.open_file_no_wait(file, text).await, 0);
+        active.push(client.file_uri(file));
+    }
+    let mut problems = Problems::default();
+    let limit = Duration::from_secs(90);
+    problems
+        .until(&mut client, "first project pass", limit, |p| {
+            p.compiler_reports(&closed, 0)
+                && active.iter().all(|uri| p.has(uri, Some(0), "syntax", 0))
+        })
+        .await;
+
+    for (version, old, new, count) in [(1, "Amount", "Fee", 6), (2, "Fee", "Amount", 0)] {
+        for (file, text) in &providers {
+            let column = 14;
+            let actual = client
+                .change_range_no_wait(file, (2, column)..(2, column + old.len() as u32), new)
+                .await;
+            assert_eq!(actual, version);
+            replace(root.path(), file, &text.replace("Amount", new));
+            client.notify_saved(file).await;
+        }
+        let last = &providers.last().unwrap().0;
+        let outline = client.document_symbols(last).await;
+        assert!(
+            outline
+                .iter()
+                .flat_map(|o| o["children"].as_array().into_iter().flatten())
+                .any(|child| child["name"] == new),
+            "{outline:?}"
+        );
+        problems
+            .until(&mut client, "Save All", limit, |p| {
+                p.compiler_reports(&closed, count)
+                    && active
+                        .iter()
+                        .all(|uri| p.has(uri, Some(version), "syntax", 0))
+            })
+            .await;
+        if count > 0 {
+            let diagnostics = &problems.0[&closed].1;
+            for range in &references {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|item| item["code"] == "AL0132" && &item["range"] == range),
+                    "missing error on {range}: {diagnostics:?}"
+                );
+            }
+        }
+    }
+    client.shutdown().await;
+}

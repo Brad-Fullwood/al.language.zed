@@ -9,6 +9,15 @@ use crate::source_availability::{self, SourceAvailability, SourceAvailabilitySum
 use al_syntax::IdentifierText;
 use std::sync::Arc;
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct ComposedKey {
+    kind: ObjectKind,
+    pub(super) name: String,
+    // An unqualified lookup composes the preferred base. A resolved
+    // lookup must keep the exact indexed declaration, even within one app.
+    base: Option<usize>,
+}
+
 #[derive(Debug)]
 pub(super) struct PackageSummaries {
     generation: u64,
@@ -51,7 +60,11 @@ impl SymbolIndex {
         kind: crate::model::ObjectKind,
         name: &str,
     ) -> Option<Arc<crate::model::ComposedObject>> {
-        let key = (kind, name.identifier_key());
+        let key = ComposedKey {
+            kind,
+            name: name.identifier_key(),
+            base: None,
+        };
         if let Some(cached) = self.composed_cache.get(&key) {
             return Some(Arc::clone(cached.value()));
         }
@@ -60,32 +73,27 @@ impl SymbolIndex {
         Some(self.store_composed(key, composed, epoch))
     }
 
-    /// Get the composed view of one indexed base entry, cached per package.
-    ///
-    /// Two packages can each declare an object with the same kind and name.
-    /// A view keyed by name alone gave both packages the same base and
-    /// extensions. The key here is `<lower name>\u{1}<package key>`, so each
-    /// package keeps its own view. [`SymbolIndex::invalidate_composed`] removes
-    /// every package's view of a name.
-    ///
-    /// An entry the index does not hold has no package key, so it is composed
-    /// without caching.
+    /// Compose an exact base. Name and package alone can match declarations
+    /// from different namespaces. The cached view holds the base Arc, so its
+    /// address cannot be reused while the view is cached.
     pub fn get_composed_for_entry(
         &self,
         entry: &Arc<SymbolEntry>,
     ) -> Option<Arc<crate::model::ComposedObject>> {
-        let Some(package_key) = self.package_key_of(entry) else {
+        let epoch = self.composed_epoch();
+        let address = Arc::as_ptr(entry) as usize;
+        if !self.by_address.contains_key(&address) {
             return crate::composition::get_composed_for_base(self, Arc::clone(entry))
                 .map(Arc::new);
+        }
+        let key = ComposedKey {
+            kind: entry.kind,
+            name: entry.name.identifier_key(),
+            base: Some(address),
         };
-        let key = (
-            entry.kind,
-            format!("{}\u{1}{package_key}", entry.name.identifier_key()),
-        );
         if let Some(cached) = self.composed_cache.get(&key) {
             return Some(Arc::clone(cached.value()));
         }
-        let epoch = self.composed_epoch();
         let composed = Arc::new(crate::composition::get_composed_for_base(
             self,
             Arc::clone(entry),
@@ -115,7 +123,7 @@ impl SymbolIndex {
     /// before the move is not stored after it.
     fn store_composed(
         &self,
-        key: (ObjectKind, String),
+        key: ComposedKey,
         composed: Arc<crate::model::ComposedObject>,
         epoch: u64,
     ) -> Arc<crate::model::ComposedObject> {
@@ -134,15 +142,13 @@ impl SymbolIndex {
 
     /// Invalidate cached composed views for a given object name.
     ///
-    /// Removes the name's view and every per-package view of that name.
+    /// Removes the name's view and every exact base view of that name.
     ///
     /// Call when a workspace file defining or extending this object changes.
     pub fn invalidate_composed(&self, name: &str) {
         self.move_composed_epoch();
         let lower = name.identifier_key();
-        let per_package_prefix = format!("{lower}\u{1}");
-        self.composed_cache
-            .retain(|k, _| k.1 != lower && !k.1.starts_with(per_package_prefix.as_str()));
+        self.composed_cache.retain(|key, _| key.name != lower);
     }
 
     pub fn invalidate_all_composed(&self) {
@@ -177,11 +183,8 @@ impl SymbolIndex {
             .flatten()
             .collect();
         if !affected.is_empty() {
-            // A per-package key is `<name>\u{1}<package key>`. Only the name part is compared.
-            self.composed_cache.retain(|(_, key), _| {
-                let name = key.split('\u{1}').next().unwrap_or_default();
-                !affected.contains(name)
-            });
+            self.composed_cache
+                .retain(|key, _| !affected.contains(&key.name));
         }
     }
 
@@ -654,6 +657,28 @@ mod tests {
             .unwrap();
         assert!(!Arc::ptr_eq(&before, &after));
         assert_eq!(after.extensions.len(), 1);
+    }
+
+    #[test]
+    fn composition_keeps_same_named_bases_in_one_package_separate() {
+        let index = SymbolIndex::new();
+        let mut first = make_entry(ObjectKind::Table, 50102, "NewLog");
+        first.namespace = "Demo".into();
+        let mut second = make_entry(ObjectKind::Table, 50106, "NewLog");
+        second.namespace = "Other".into();
+        index.add_entries_owned(vec![first, second]);
+        let a = index.get_by_id(ObjectKind::Table, 50102).pop().unwrap();
+        let b = index.get_by_id(ObjectKind::Table, 50106).pop().unwrap();
+        for (left, right) in [(&a, &b), (&b, &a)] {
+            let before = index.get_composed_for_entry(left).unwrap();
+            let other = index.get_composed_for_entry(right).unwrap();
+            let after = index.get_composed_for_entry(left).unwrap();
+            assert!(Arc::ptr_eq(&before.base, left));
+            assert!(Arc::ptr_eq(&other.base, right));
+            assert!(Arc::ptr_eq(&before, &after));
+            index.invalidate_composed("NEWLOG");
+            assert!(index.is_composed_cache_empty());
+        }
     }
 
     #[test]

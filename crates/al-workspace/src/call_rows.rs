@@ -1,8 +1,8 @@
 //! The call edges of each workspace file, kept between call graph builds and
 //! transaction passes.
 //!
-//! [`al_insight::calls::object_call_rows`] reads one object's parse and index
-//! entry, the symbol index and the insight graph. The cache holds the
+//! [`al_insight::calls::object_call_rows_with_index`] reads one object's parse
+//! and index entry, project scope, symbols and the insight graph. The cache holds the
 //! insight graph it resolved against and the symbol index generation it
 //! read, and drops every row when either moves. Each file's rows hold the
 //! parse entry they were read from, compared by pointer, and the object
@@ -184,7 +184,8 @@ impl Workspace {
                 .objects
                 .iter()
                 .map(|info| {
-                    al_insight::calls::object_call_rows(
+                    al_insight::calls::object_call_rows_with_index(
+                        Some(&self.file_index),
                         &file.path,
                         info,
                         &file.entry,

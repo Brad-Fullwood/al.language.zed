@@ -1,24 +1,31 @@
+namespace ALTest.WorkOrders;
+
+/// <summary>The current state of a staged work order.</summary>
 enum 50130 "Work Order Status"
 {
     Extensible = true;
 
-    value(0; Pending)
+    value(0; " ")
+    {
+        Caption = ' ', Locked = true;
+    }
+    value(1; Pending)
     {
         Caption = 'Pending';
     }
-    value(1; Precheck)
+    value(2; Precheck)
     {
         Caption = 'Precheck';
     }
-    value(2; Posting)
+    value(3; Posting)
     {
         Caption = 'Posting';
     }
-    value(3; Posted)
+    value(4; Posted)
     {
         Caption = 'Posted';
     }
-    value(4; Failed)
+    value(5; Failed)
     {
         Caption = 'Failed';
     }

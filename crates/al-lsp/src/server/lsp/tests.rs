@@ -149,6 +149,317 @@ mod symbol_package_configuration_tests {
 mod document_close_generation_tests {
     use super::*;
 
+    const SAVED: &str = "table 50111 Entry { fields { field(1; Name; Text[30]) { } } }";
+    const PAGE: &str = "page 50110 Preview {\nSourceTable = Entry;\nlayout { area(Content) { field(Shown; Rec.Name) { } } }\n}";
+
+    /// Keep the only disk worker occupied until the test releases it. This
+    /// lets us send a request after didClose without racing the filesystem.
+    fn with_slow_disk(test: impl AsyncFnOnce(&AlLsp, Url, Url, tokio::sync::oneshot::Sender<()>)) {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (service, _socket) = LspService::new(AlLsp::new);
+                let server = service.inner();
+                server
+                    .workspace_init_state
+                    .send_replace(WorkspaceInitState::Ready);
+                server.workspace.config.write().await.diagnostics_scope =
+                    al_project::config::DiagnosticsScope::OpenFiles;
+                let root = tempfile::tempdir().unwrap();
+                let table = Url::from_file_path(root.path().join("Entry.Table.al")).unwrap();
+                let page = table.join("Preview.Page.al").unwrap();
+                std::fs::write(table.to_file_path().unwrap(), SAVED).unwrap();
+                for (uri, text) in [
+                    (&table, format!("// Discard this\n\n{SAVED}")),
+                    (&page, PAGE.to_string()),
+                ] {
+                    server
+                        .workspace
+                        .documents
+                        .open(uri.clone(), text.clone())
+                        .unwrap();
+                    server
+                        .workspace
+                        .file_index
+                        .add_file(uri.to_file_path().unwrap(), text);
+                }
+                let (release, blocked) = tokio::sync::oneshot::channel();
+                let worker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+                test(server, table, page, release).await;
+                worker.await.unwrap().unwrap();
+            });
+    }
+
+    fn close(uri: &Url) -> DidCloseTextDocumentParams {
+        DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+        }
+    }
+
+    fn field_definition(page: Url) -> GotoDefinitionParams {
+        let line = PAGE.lines().nth(2).unwrap();
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: page },
+                position: Position::new(2, line.find("Name").unwrap() as u32),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        }
+    }
+
+    #[test]
+    fn definition_after_close_points_into_the_saved_table() {
+        with_slow_disk(async |server, table, page, release| {
+            let mut closing = std::pin::pin!(server.did_close(close(&table)));
+            assert!(futures::poll!(&mut closing).is_pending());
+            assert!(!server.workspace.documents.contains(&table));
+            let mut jump = std::pin::pin!(server.goto_definition(field_definition(page)));
+            let first = futures::poll!(&mut jump);
+            assert!(
+                first.is_pending(),
+                "jump used a discarded overlay: {first:?}"
+            );
+            release.send(()).unwrap();
+            let ((), reply) = tokio::join!(closing, jump);
+            let Some(GotoDefinitionResponse::Array(locations)) = reply.unwrap() else {
+                panic!("no field definition in the saved table")
+            };
+            assert_eq!(locations[0].uri, table);
+            assert_eq!(locations[0].range.start.line, 0);
+        });
+    }
+
+    #[test]
+    fn editing_the_page_while_its_table_closes_invalidates_only_the_old_request() {
+        with_slow_disk(async |server, table, page, release| {
+            let mut closing = std::pin::pin!(server.did_close(close(&table)));
+            assert!(futures::poll!(&mut closing).is_pending());
+            assert!(!server.with_restored_target(&table, || true));
+            assert!(server.with_restored_target(&page, || true));
+
+            let mut actions = std::pin::pin!(server.code_action(CodeActionParams {
+                text_document: TextDocumentIdentifier { uri: page.clone() },
+                range: Range::default(),
+                context: CodeActionContext::default(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            }));
+            assert!(futures::poll!(&mut actions).is_pending());
+            let mut lenses = std::pin::pin!(server.code_lens(CodeLensParams {
+                text_document: TextDocumentIdentifier { uri: page.clone() },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            }));
+            assert!(futures::poll!(&mut lenses).is_pending());
+            // Hover, completion, parameter tips and inlay hints share this
+            // snapshot. None may observe the discarded table declaration.
+            let mut snapshot = std::pin::pin!(server.snapshot_after_ready(&page));
+            assert!(futures::poll!(&mut snapshot).is_pending());
+            let mut clicks: Vec<_> = [
+                "al.findReferences",
+                "al.showSubscribers",
+                "al.showEventSource",
+            ]
+            .into_iter()
+            .map(|command| {
+                server.execute_command(ExecuteCommandParams {
+                    command: command.to_owned(),
+                    arguments: vec![serde_json::json!({
+                        "uri": page,
+                        "position": { "line": 2, "character": 2 },
+                    })],
+                    work_done_progress_params: Default::default(),
+                })
+            })
+            .collect();
+            for click in &mut clicks {
+                assert!(futures::poll!(click).is_pending());
+            }
+            assert!(!server
+                .code_action_cancels
+                .lock()
+                .unwrap()
+                .contains_key(&page));
+            assert!(server.workspace.generation_lock.try_write().is_ok());
+            // Let the edit use the blocking worker, without resuming the
+            // close future to publish the result of its disk read.
+            release.send(()).unwrap();
+            server
+                .did_change(DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier {
+                        uri: page.clone(),
+                        version: 1,
+                    },
+                    content_changes: vec![TextDocumentContentChangeEvent {
+                        text: format!("// next edit\n{PAGE}"),
+                        range: None,
+                        range_length: None,
+                    }],
+                })
+                .await;
+            // The new outline is local to the page and can still be served.
+            let outline = server.document_symbol(DocumentSymbolParams {
+                text_document: TextDocumentIdentifier { uri: page.clone() },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            });
+            let symbols = tokio::time::timeout(std::time::Duration::from_secs(5), outline)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let json = serde_json::to_value(symbols).unwrap();
+            assert_eq!(json[0]["name"], "Preview");
+            let ((), reply, counts) = tokio::join!(closing, actions, lenses);
+            assert_eq!(reply.unwrap_err().code, content_modified_error().code);
+            assert_eq!(counts.unwrap_err().code, content_modified_error().code);
+            assert_eq!(
+                snapshot.await.unwrap_err().code,
+                content_modified_error().code
+            );
+            for click in clicks {
+                let target = tokio::time::timeout(std::time::Duration::from_secs(5), click)
+                    .await
+                    .expect("a stale lens click should not try to open a location");
+                assert_eq!(target.unwrap_err().code, content_modified_error().code);
+            }
+            assert!(server.with_restored_target(&table, || true));
+        });
+    }
+
+    #[test]
+    fn an_older_restore_cannot_overwrite_a_reopened_and_closed_table() {
+        with_slow_disk(async |server, table, page, release| {
+            let mut first = std::pin::pin!(server.did_close(close(&table)));
+            assert!(futures::poll!(&mut first).is_pending());
+            release.send(()).unwrap();
+            // Drain the read, leaving the first close suspended before publication.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            server
+                .did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: table.clone(),
+                        language_id: "al".into(),
+                        version: 0,
+                        text: format!("// Reopened\n{SAVED}"),
+                    },
+                })
+                .await;
+            let Some(GotoDefinitionResponse::Array(locations)) = server
+                .goto_definition(field_definition(page))
+                .await
+                .unwrap()
+            else {
+                panic!("reopening failed to supersede the first restore")
+            };
+            assert_eq!(locations[0].range.start.line, 1);
+            let newer = format!("// New saved version\n{SAVED}");
+            let path = table.to_file_path().unwrap();
+            std::fs::write(&path, &newer).unwrap();
+            server.did_close(close(&table)).await;
+            first.await;
+            assert_eq!(
+                server.workspace.file_index.get_content(&path).as_deref(),
+                Some(newer.as_str())
+            );
+        });
+    }
+
+    #[test]
+    fn a_disk_update_published_during_close_wins_over_the_older_read() {
+        with_slow_disk(async |server, table, _page, release| {
+            let mut closing = std::pin::pin!(server.did_close(close(&table)));
+            assert!(futures::poll!(&mut closing).is_pending());
+            release.send(()).unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            let path = table.to_file_path().unwrap();
+            let saved = format!("// Newer on disk\n{SAVED}");
+            std::fs::write(&path, &saved).unwrap();
+            let workspace = &server.workspace;
+            let staged = al_workspace::stage_disk_changes(workspace, vec![(path.clone(), false)]);
+            {
+                let _publication = workspace.generation_lock.write().await;
+                assert_eq!(
+                    al_workspace::apply_staged_disk_changes(workspace, staged),
+                    1
+                );
+            }
+            let published = workspace.file_index.cached_parse_entry(&path).unwrap();
+            closing.await;
+            let current = workspace.file_index.cached_parse_entry(&path).unwrap();
+            assert_eq!(current.0, saved);
+            assert!(
+                Arc::ptr_eq(&published, &current),
+                "rebuilt the watcher's parse"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn closing_matching_text_keeps_the_index_and_tracks_a_newly_saved_file() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let ws = &server.workspace;
+        ws.config.write().await.diagnostics_scope = al_project::config::DiagnosticsScope::OpenFiles;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Entry.Table.al");
+        let uri = Url::from_file_path(&path).unwrap();
+        ws.documents.open(uri.clone(), SAVED.to_owned()).unwrap();
+        al_workspace::on_document_change(ws, &uri, SAVED);
+        let parse = ws.file_index.cached_parse_entry(&path).unwrap();
+        let outline = ws.file_index.cached_symbol_entry(&path).unwrap();
+        let graph = ws.get_or_build_call_graph().unwrap().0;
+        assert!(ws.call_graph_is_current());
+        // A new editor file now exists on disk but the watcher hasn't run.
+        std::fs::write(&path, SAVED).unwrap();
+        server.did_close(close(&uri)).await;
+        assert!(
+            Arc::ptr_eq(&parse, &ws.file_index.cached_parse_entry(&path).unwrap()),
+            "reparsed unchanged text"
+        );
+        assert!(Arc::ptr_eq(
+            &outline,
+            &ws.file_index.cached_symbol_entry(&path).unwrap()
+        ));
+        assert!(ws.call_graph_is_current(), "discarded the call graph");
+        assert!(Arc::ptr_eq(
+            &graph,
+            &ws.get_or_build_call_graph().unwrap().0
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            ws.file_index.incremental_scan(root.path()).unwrap().removed,
+            vec![path]
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_with_the_same_text_but_another_encoding_records_the_disk_encoding() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let ws = &server.workspace;
+        ws.config.write().await.diagnostics_scope = al_project::config::DiagnosticsScope::OpenFiles;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Entry.Table.al");
+        let uri = Url::from_file_path(&path).unwrap();
+        ws.documents.open(uri.clone(), SAVED.to_owned()).unwrap();
+        al_workspace::on_document_change(ws, &uri, SAVED);
+        let utf16: Vec<u8> = "\u{feff}"
+            .encode_utf16()
+            .chain(SAVED.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, utf16).unwrap();
+        let disk = al_source::file_index::read_source(&path).unwrap().unwrap();
+        assert!(!ws.file_index.holds_source(&path, &disk));
+        server.did_close(close(&uri)).await;
+        assert!(ws.file_index.holds_source(&path, &disk));
+    }
+
     #[tokio::test]
     async fn close_restores_saved_source_instead_of_leaving_unsaved_overlay() {
         let (service, _socket) = LspService::new(AlLsp::new);
@@ -322,8 +633,8 @@ mod document_close_generation_tests {
             })
             .await;
         let scheduled = server.project_semantic_task.lock().await.take();
-        if let Some((task, _)) = &scheduled {
-            task.abort();
+        if let Some(check) = &scheduled {
+            check.handle.abort();
         }
         scheduled.is_some()
     }
@@ -366,47 +677,153 @@ mod document_close_generation_tests {
 
 mod project_semantic_schedule_tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
-    async fn pending_flag(server: &AlLsp) -> Arc<AtomicBool> {
+    #[tokio::test]
+    async fn save_all_can_accept_more_files_than_transport_slots_while_lint_is_blocked() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let publication = server.workspace.diagnostic_publication.lock().await;
+        let permit = server.project_semantic_running.lock().await;
+        server.workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::Project;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for i in 0..6 {
+                let uri = Url::parse(&format!("file:///project/Api{i}.al")).unwrap();
+                server
+                    .workspace
+                    .documents
+                    .open_with_client_version(
+                        uri.clone(),
+                        format!("codeunit {} Api{i} {{ }}", 50100 + i),
+                        0,
+                    )
+                    .unwrap();
+                server
+                    .did_save(DidSaveTextDocumentParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        text: None,
+                    })
+                    .await;
+            }
+        })
+        .await
+        .expect("Save All waited for local lint publication");
         let slot = server.project_semantic_task.lock().await;
-        Arc::clone(&slot.as_ref().expect("a pass is scheduled").1)
+        assert_eq!(slot.as_ref().unwrap().pending.as_ref().unwrap().len(), 6);
+        drop(slot);
+        assert_eq!(server.diag_tasks.lock().await.len(), 6);
+        drop(permit);
+        drop(publication);
+        server.shutdown().await.unwrap();
     }
 
-    /// A pass that was scheduled while another ran started beside it once its
-    /// delay passed, so closes a few seconds apart ran up to 9 passes at once
-    /// on a 500 file project. Now a request waits for the running pass, and a
-    /// newer request replaces it while it waits.
+    /// The running slot can be held for seconds by startup. An intervening
+    /// watcher or another save must carry every file into the next pass.
     #[tokio::test]
-    async fn a_project_analysis_request_waits_for_the_running_pass_and_a_newer_one_replaces_it() {
+    async fn save_all_merges_pending_files_and_waits_for_the_running_compilation() {
         let (service, _socket) = LspService::new(AlLsp::new);
         let server = service.inner();
         let running = server.project_semantic_running.lock().await;
-        let short = std::time::Duration::from_millis(1);
-        let settle = std::time::Duration::from_millis(50);
-
-        server.schedule_project_semantic(short).await;
-        let first = pending_flag(server).await;
-        tokio::time::sleep(settle).await;
-        assert!(
-            !first.load(Ordering::Acquire),
-            "a pass started while another pass was running"
-        );
-
-        server.schedule_project_semantic(short).await;
-        let second = pending_flag(server).await;
-        tokio::time::sleep(settle).await;
+        let open = |name: &str, version: i32| {
+            let uri = Url::parse(&format!("file:///project/{name}.al")).unwrap();
+            server
+                .workspace
+                .documents
+                .open_with_client_version(
+                    uri.clone(),
+                    format!("codeunit 50100 {name} {{ }}"),
+                    version,
+                )
+                .unwrap();
+            let text = server.workspace.documents.get_text_arc(&uri).unwrap();
+            (uri, text, version)
+        };
+        let a = open("First", 0);
+        let b = open("Second", 1);
+        server
+            .queue_project_check(
+                Duration::ZERO,
+                ProjectChange::Save(a.0.clone(), Arc::clone(&a.1), a.2),
+            )
+            .await;
+        let first = server
+            .project_semantic_task
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .handle
+            .abort_handle();
+        server
+            .queue_project_check(
+                Duration::ZERO,
+                ProjectChange::Save(b.0.clone(), Arc::clone(&b.1), b.2),
+            )
+            .await;
+        server.schedule_project_semantic(Duration::ZERO).await;
+        tokio::task::yield_now().await;
+        let second = {
+            let slot = server.project_semantic_task.lock().await;
+            let check = slot.as_ref().unwrap();
+            let saves = check.pending.as_ref().expect("running permit still held");
+            assert!(check.disk_changed);
+            assert_eq!(saves.len(), 2);
+            for (uri, text, version) in [&a, &b] {
+                let (buffer, saved_version) = &saves[uri];
+                assert_eq!(saved_version, version);
+                assert!(buffer.ptr_eq(&Arc::downgrade(text)));
+            }
+            check.handle.abort_handle()
+        };
+        assert_ne!(first.id(), second.id());
+        // With code analysis disabled, the file-level fallback still runs
+        // and the project task ends without a compiler or any test sleeps.
+        server
+            .workspace_init_state
+            .send_replace(WorkspaceInitState::Ready);
+        server.workspace.config.write().await.enable_code_analysis = false;
         drop(running);
-        tokio::time::sleep(settle).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !first.is_finished() || !second.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("project task did not finish");
+        let check = server.project_semantic_task.lock().await.take().unwrap();
+        assert!(check.pending.is_none(), "newest request never ran");
+        check.handle.await.expect("scheduled check panicked");
+    }
 
-        assert!(
-            !first.load(Ordering::Acquire),
-            "the replaced request still started"
-        );
-        assert!(
-            second.load(Ordering::Acquire),
-            "the newest request did not start after the running pass ended"
-        );
+    #[tokio::test]
+    async fn a_reopened_buffer_with_the_same_version_replaces_an_earlier_save() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let _running = server.project_semantic_running.lock().await;
+        let uri = Url::parse("file:///project/Api.al").unwrap();
+        let open = || {
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), "codeunit 50100 Api { }".to_owned(), 0)
+                .unwrap();
+            server.workspace.documents.get_text_arc(&uri).unwrap()
+        };
+        let old = open();
+        let schedule = |text| {
+            server.queue_project_check(Duration::ZERO, ProjectChange::Save(uri.clone(), text, 0))
+        };
+        schedule(Arc::clone(&old)).await;
+        server.workspace.documents.close(&uri);
+        let fresh = open();
+        schedule(Arc::clone(&fresh)).await;
+        schedule(old).await; // a delayed native response from the old tab
+        let check = server.project_semantic_task.lock().await.take().unwrap();
+        check.handle.abort();
+        let pending = check.pending.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[&uri].0.ptr_eq(&Arc::downgrade(&fresh)));
     }
 }
 
@@ -1140,7 +1557,7 @@ mod generation_guard_tests {
         // generation, so `offload_after_ready` recomputes, and the recompute
         // must not block on a channel nobody sends to again.
         let gate = std::sync::Mutex::new(Some(blocked));
-        let slow = server.offload_after_ready("slow", move || {
+        let slow = server.offload_after_ready("slow", ReadScope::Workspace, move || {
             let first_pass = gate.lock().expect("gate is never poisoned").take();
             if let Some(blocked) = first_pass {
                 blocked.recv().expect("the edit releases the slow worker");
@@ -1199,7 +1616,7 @@ mod generation_guard_tests {
         let counter = Arc::clone(&passes);
         let workspace = Arc::clone(&server.workspace);
         let result = server
-            .offload_after_ready("read", move || {
+            .offload_after_ready("read", ReadScope::Workspace, move || {
                 if counter.fetch_add(1, Ordering::SeqCst) == 0 {
                     // The first pass runs across a generation swap, the way a
                     // did_close disk restore lands under an in-flight read.
@@ -1235,7 +1652,7 @@ mod generation_guard_tests {
         let counter = Arc::clone(&passes);
         let workspace = Arc::clone(&server.workspace);
         let result = server
-            .offload_after_ready("read", move || {
+            .offload_after_ready("read", ReadScope::Workspace, move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 workspace.mark_generation_changed();
                 "symbols"
@@ -2422,8 +2839,13 @@ mod project_diagnostics_close_tests {
             config.background_code_analysis = false;
         }
         let running = server.project_semantic_running.lock().await;
-        let opening =
-            diagnostics::publish_queued_diagnostics(server, &uri, Arc::clone(&text), 1, true);
+        let opening = diagnostics::publish_queued_diagnostics(
+            server,
+            &uri,
+            Arc::clone(&text),
+            1,
+            diagnostics::FileTrigger::Open,
+        );
         let project = async {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while publishes.lock().unwrap().is_empty() {
@@ -2457,7 +2879,14 @@ mod project_diagnostics_close_tests {
         al_workspace::on_document_change(&server.workspace, &uri, CLEAN);
         let reopened = server.workspace.documents.get_text_arc(&uri).unwrap();
         assert!(!Arc::ptr_eq(&text, &reopened));
-        diagnostics::publish_queued_diagnostics(server, &uri, reopened, 1, true).await;
+        diagnostics::publish_queued_diagnostics(
+            server,
+            &uri,
+            reopened,
+            1,
+            diagnostics::FileTrigger::Open,
+        )
+        .await;
         settle().await;
         assert!(publishes.lock().unwrap().last().unwrap().is_empty());
     }

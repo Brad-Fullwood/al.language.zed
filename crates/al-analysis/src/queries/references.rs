@@ -3,6 +3,7 @@
 use al_syntax::IdentifierText;
 use url::Url;
 
+use super::definition::SubscriberTarget;
 use super::{Location, Position, Range};
 use al_workspace::{Workspace, WorkspaceStateError};
 
@@ -120,16 +121,20 @@ fn visit_occurrences(
         return Ok(());
     };
 
+    let tree = super::binding::recover_scopes(workspace, uri, &text, tree);
     let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
         return Ok(());
     };
+    let Some(cursor) = super::rename::handler_cursor(node, &text, position) else {
+        return Ok(());
+    };
+    let node = cursor.node;
     if !al_syntax::binding::is_identifier_occurrence(node) && node.kind() != "string" {
         return Ok(());
     }
     let Some(clean_name) = super::node_clean_name(node, text.as_bytes()) else {
         return Ok(());
     };
-    let clean_name = clean_name.as_str();
 
     // The canonical declaration the cursor binds to. Every *identifier*
     // reference we keep must bind to this same declaration — otherwise "find
@@ -137,11 +142,33 @@ fn visit_occurrences(
     // callers. This applies the same binding awareness used by rename.
     // Event-subscriber string-literal references are kept when they name this
     // event's publisher (see `event_publisher`).
-    let Some(cursor_decl) = super::binding::cursor_decl_loc(workspace, uri, position, node)? else {
-        return Ok(());
+    let mut external = None;
+    let (cursor_decl, clean_name) = if node.kind() == "string" {
+        let Some((target, event)) =
+            super::definition::subscriber_binding(workspace, uri, node, &tree, &text)
+        else {
+            return Ok(());
+        };
+        let key = match target {
+            SubscriberTarget::Source(location) => {
+                let start = location.range.start;
+                (location.uri.to_string(), start.line, start.character)
+            }
+            SubscriberTarget::External(owner) => {
+                external = Some(owner);
+                (uri.to_string(), position.line, position.character)
+            }
+        };
+        (key, event)
+    } else {
+        let Some(key) = super::binding::cursor_decl_loc(workspace, uri, cursor.position, node)?
+        else {
+            return Ok(());
+        };
+        (key, clean_name)
     };
+    let clean_name = clean_name.as_str();
 
-    let targets = super::binding::duplicate_member_keys(workspace, &cursor_decl);
     // Memoize binder lookups: without it every occurrence in every workspace
     // file runs a full go-to-definition query.
     let mut binder = super::binding::DeclLocCache::new();
@@ -150,20 +177,30 @@ fn visit_occurrences(
     // subscriber refs from one parsed file.
     // A local variable, parameter or named return value is visible only in
     // its procedure or trigger, so its uses are all inside that body.
-    let local_scope = if !matches!(
-        scope,
-        SearchScope::Workspace {
-            scope_locals: false
-        }
-    ) {
+    let local_scope = if external.is_none()
+        && !matches!(
+            scope,
+            SearchScope::Workspace {
+                scope_locals: false
+            }
+        ) {
         local_scope(&tree, &text, uri, &cursor_decl)
     } else {
         None
     };
-    let publisher = if local_scope.is_none() {
+    let publisher = if external.is_none() && local_scope.is_none() {
         super::rename::event_publisher(workspace, &cursor_decl, clean_name)
     } else {
         None
+    };
+    // An event ID can distinguish objects even where duplicate-member
+    // grouping would otherwise join their same-named procedures.
+    let targets = if external.is_some() {
+        Vec::new()
+    } else if publisher.is_some() {
+        vec![cursor_decl.clone()]
+    } else {
+        super::binding::duplicate_member_keys(workspace, &cursor_decl)
     };
     let mut collect_from = |file_uri: &Url,
                             ftext: &str,
@@ -190,42 +227,71 @@ fn visit_occurrences(
                 literal,
             });
         };
-        let root = match local_scope {
-            Some(scope) => scope,
-            None => ftree.root_node(),
-        };
-        let mut file = super::definition::DefinitionSource::batch(ftree, ftext);
-        for r in al_syntax::find_variable_references_under(root, ftext, clean_name) {
-            if cancelled() {
+        if external.is_none() {
+            let root = match local_scope {
+                Some(scope) => scope,
+                None => ftree.root_node(),
+            };
+            let mut file = super::definition::DefinitionSource::batch(ftree, ftext);
+            for r in al_syntax::find_variable_references_under(root, ftext, clean_name) {
+                if cancelled() {
+                    return Ok(());
+                }
+                let decl = binder.bind_in(workspace, file_uri, &mut file, &r)?;
+                if targets.contains(&decl) {
+                    visit(r, false);
+                }
+            }
+            if local_scope.is_some() {
+                // Only procedures can be named by a test's handler list.
                 return Ok(());
             }
-            let decl = binder.bind_in(workspace, file_uri, &mut file, &r)?;
-            if targets.contains(&decl) {
-                visit(r, false);
+            for r in
+                super::rename::handler_list_uses(file_uri, ftext, ftree, &targets, clean_name, None)
+                    .ranges
+            {
+                visit(r, true);
             }
-        }
-        if local_scope.is_some() {
-            // Only procedures can be named by a test's handler list.
-            return Ok(());
-        }
-        for r in super::rename::handler_list_uses(file_uri, ftext, ftree, &targets, clean_name) {
-            visit(r, true);
         }
         // Event subscribers name the event via a string literal inside
         // `[EventSubscriber(...)]`, which the identifier walk cannot see (audit
         // 2026-06-20); surface them so `references` on an event lists its
         // subscribers, not just its declaration and raise sites. Only the
         // subscribers that name this event's publisher count.
-        if let Some(publisher) = &publisher {
+        if publisher.is_some() || external.is_some() {
             for attribute in al_syntax::find_event_subscriber_attributes(ftree, ftext) {
-                if !super::rename::subscriber_matches_publisher(&attribute, publisher) {
+                // Cheap rejection before checking the exact declaration.
+                if publisher.as_ref().is_some_and(|publisher| {
+                    !super::rename::subscriber_matches_publisher(&attribute, publisher)
+                }) {
                     continue;
                 }
                 let Some(event) = attribute.event else {
                     continue;
                 };
-                // On a subscriber's literal the cursor name keeps its quotes.
-                if event.name.is_identifier(clean_name.trim_matches('\'')) {
+                if !event.name.is_identifier(clean_name) {
+                    continue;
+                }
+                let point = event.range.start_point;
+                let Some(token) = ftree.root_node().descendant_for_point_range(point, point) else {
+                    continue;
+                };
+                let Some((target, _)) =
+                    super::definition::subscriber_binding(workspace, file_uri, token, ftree, ftext)
+                else {
+                    continue;
+                };
+                let matches = match target {
+                    SubscriberTarget::External(owner) => external.as_ref() == Some(&owner),
+                    SubscriberTarget::Source(location) => {
+                        let start = location.range.start;
+                        external.is_none()
+                            && location.uri.as_str() == cursor_decl.0
+                            && start.line == cursor_decl.1
+                            && start.character == cursor_decl.2
+                    }
+                };
+                if matches {
                     visit(event.range, true);
                 }
             }
@@ -677,6 +743,43 @@ mod tests {
         rows
     }
 
+    #[test]
+    fn a_missing_table_does_not_bind_to_its_parameter_or_start_a_project_scan() {
+        use crate::queries::{pass_rows::pass_work, rename};
+        let (ws, uri) = scoped_workspace(30);
+        let parameter = scoped_position("Customer: Record", 0);
+        let subtype = scoped_position("Customer;", 0);
+        let usage = scoped_position("Customer.Get", 0);
+
+        // The type and the parameter share a spelling, even while packages
+        // are loading. Starting a rename on either must never change both.
+        let before = pass_work(&ws).references;
+        for include_declaration in [true, false] {
+            assert!(references(&ws, &uri, subtype, include_declaration).is_empty());
+        }
+        assert_eq!(pass_work(&ws).references, before);
+        assert!(rename::prepare_rename(&ws, &uri, subtype).is_none());
+        assert!(rename::rename(&ws, &uri, subtype, "Buyer")
+            .unwrap()
+            .is_none());
+
+        let mut expected = vec![parameter, usage];
+        let sort = |items: &mut Vec<Position>| items.sort_by_key(|p| (p.line, p.character));
+        sort(&mut expected);
+        let mut positions = references(&ws, &uri, parameter, true)
+            .into_iter()
+            .map(|l| l.range.start)
+            .collect();
+        sort(&mut positions);
+        assert_eq!(positions, expected);
+        let edit = rename::rename(&ws, &uri, usage, "Buyer").unwrap().unwrap();
+        assert_eq!(edit.changes.len(), 1);
+        assert_eq!(edit.changes[0].0, uri);
+        let mut edits = edit.changes[0].1.iter().map(|e| e.range.start).collect();
+        sort(&mut edits);
+        assert_eq!(edits, expected);
+    }
+
     /// A local, parameter or named return value is searched in its file
     /// only, and the result equals the project wide search for every
     /// declaration kind, shadowing case and `includeDeclaration` value.
@@ -691,9 +794,6 @@ mod tests {
             ("Counter: Integer", 1, true),
             ("Counter := 2", 0, true),
             ("Customer: Record", 0, true),
-            // No table `Customer` exists, so the type name binds to the
-            // parameter in both searches.
-            ("Customer;", 0, true),
             ("Customer.Get", 0, true),
             ("A: Integer", 0, true),
             ("A + 1", 0, true),
@@ -893,6 +993,142 @@ mod tests {
     }
 
     #[test]
+    fn platform_and_package_subscribers_have_references_without_a_source_declaration() {
+        use al_symbols::{ObjectKind, SymbolEntry};
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/Listeners.al").unwrap();
+        let mut source = "codeunit 50102 Listeners\n{\n".to_owned();
+        let mut positions = Vec::new();
+        for (i, (kind, selector, event)) in [
+            ("Table", "Database::Customer", "OnAfterInsertEvent"),
+            ("Table", "Database::Customer", "onafterINSERTevent"),
+            ("Table", "Page::Customer", "OnAfterInsertEvent"),
+            ("Table", "Database::Vendor", "OnAfterInsertEvent"),
+            ("Codeunit", "Codeunit::Posting", "OnDone"),
+            ("Codeunit", "50200", "OnDone"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let line = format!("    [EventSubscriber(ObjectType::{kind}, {selector}, '{event}', '', false, false)]");
+            positions.push(Position {
+                line: 2 + 2 * i as u32,
+                character: line.find(*event).unwrap() as u32,
+            });
+            source.push_str(&format!(
+                "{line}\n    local procedure Handle{i}() begin end;\n"
+            ));
+        }
+        source.push('}');
+        ws.documents.open(uri.clone(), source).unwrap();
+        let package = SymbolEntry {
+            kind: ObjectKind::Codeunit,
+            name: "Posting".into(),
+            id: 50200,
+            package: "Demo".into(),
+            methods: vec![al_symbols::MethodSymbol {
+                name: "OnDone".into(),
+                parameters: vec![],
+                return_type: None,
+                is_local: false,
+                attributes: vec![al_symbols::AttributeSymbol {
+                    name: "IntegrationEvent".into(),
+                    arguments: vec![],
+                }],
+            }],
+            ..Default::default()
+        };
+        ws.symbols.add_entries_owned(vec![package.clone()]);
+        let lines = |i: usize, include| {
+            references(&ws, &uri, positions[i], include)
+                .iter()
+                .map(|hit| hit.range.start.line)
+                .collect::<Vec<_>>()
+        };
+        for include in [true, false] {
+            assert_eq!(lines(0, include), vec![2, 4]);
+            assert_eq!(lines(1, include), vec![2, 4]);
+            assert!(lines(2, include).is_empty());
+            assert_eq!(lines(4, include), vec![10, 12]);
+            assert_eq!(lines(5, include), vec![10, 12]);
+        }
+        ws.symbols.add_entries_owned(vec![SymbolEntry {
+            namespace: "Other".into(),
+            id: 50201,
+            package: "Second".into(),
+            ..package
+        }]);
+        assert!(lines(4, true).is_empty());
+        assert_eq!(lines(5, true), vec![12]);
+    }
+
+    #[test]
+    fn subscriber_and_publisher_references_agree_on_namespace_kind_and_id() {
+        let ws = Workspace::new();
+        let publisher = "namespace Actual;\ncodeunit 50100 P\n{\n    [IntegrationEvent(false, false)]\n    procedure OnDone() begin end;\n}";
+        let uri = Url::parse("file:///test/P.al").unwrap();
+        ws.documents
+            .open(uri.clone(), publisher.to_string())
+            .unwrap();
+        ws.file_index
+            .add_file(uri.to_file_path().unwrap(), publisher.to_string());
+        ws.file_index.add_file(
+            "/test/Q.al".into(),
+            publisher
+                .replace("Actual", "Other")
+                .replace("50100", "50101"),
+        );
+        let subs = Url::parse("file:///test/Listeners.al").unwrap();
+        let mut text = "codeunit 50102 Listeners\n{\n".to_owned();
+        let mut positions = Vec::new();
+        for (i, selector) in [
+            "Codeunit::aCTual.P",
+            "50100",
+            "Codeunit::Other.P",
+            "Codeunit::Missing.P",
+            "Page::Actual.P",
+            "Codeunit::P",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let line = format!("    [EventSubscriber(ObjectType::Codeunit, {selector}, 'onDONE', '', false, false)]");
+            positions.push(Position {
+                line: 2 + 2 * i as u32,
+                character: line.find("onDONE").unwrap() as u32,
+            });
+            text.push_str(&format!(
+                "{line}\n    local procedure Handle{i}() begin end;\n"
+            ));
+        }
+        text.push('}');
+        ws.documents.open(subs.clone(), text.clone()).unwrap();
+        ws.file_index.add_file(subs.to_file_path().unwrap(), text);
+        let hits = references(
+            &ws,
+            &uri,
+            Position {
+                line: 4,
+                character: 14,
+            },
+            true,
+        );
+        assert_eq!(hits.len(), 3);
+        let lines: Vec<_> = hits
+            .iter()
+            .filter(|hit| hit.uri == subs)
+            .map(|hit| hit.range.start.line)
+            .collect();
+        assert_eq!(lines, vec![2, 4]);
+        for at in &positions[..2] {
+            assert_eq!(located(&references(&ws, &subs, *at, true)), located(&hits));
+        }
+        for at in &positions[3..] {
+            assert!(references(&ws, &subs, *at, true).is_empty());
+        }
+    }
+
+    #[test]
     fn event_references_filter_by_publisher() {
         // Two publishers declare an event with the same name. References on one
         // publisher's event must not list the subscriber to the other.
@@ -901,6 +1137,11 @@ mod tests {
     [IntegrationEvent(false, false)]
     procedure OnAfterPost()
     begin
+    end;
+
+    procedure RaiseIt()
+    begin
+        OnAfterPost();
     end;
 }"#;
         const PUB_B: &str = r#"codeunit 50101 "Pub B"
@@ -988,6 +1229,37 @@ mod tests {
             subscriber_lines(&on_literal),
             vec![2],
             "a subscriber's event literal must list the subscribers of its publisher"
+        );
+
+        // Starting at the literal must find the same declaration and raise
+        // as starting at the publisher, without crossing into Pub B.
+        assert_eq!(located(&on_literal), located(&on_pub_a));
+        assert_eq!(on_literal.len(), 3);
+        let uses = references(
+            &ws,
+            &subs,
+            Position {
+                line: 2,
+                character: literal_character,
+            },
+            false,
+        );
+        assert_eq!(uses.len(), 2);
+        assert_eq!(subscriber_lines(&uses), vec![2]);
+        let call = uses.iter().find(|loc| loc.uri == pub_a).unwrap();
+        assert_eq!(
+            call.range.start,
+            Position {
+                line: 9,
+                character: 8
+            }
+        );
+        assert_eq!(
+            call.range.end,
+            Position {
+                line: 9,
+                character: 19
+            }
         );
     }
 

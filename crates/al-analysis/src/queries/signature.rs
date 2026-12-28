@@ -1,10 +1,12 @@
 //! Signature help query.
 
-use al_syntax::IdentifierText;
+use al_emit::type_text::{ConversionContext, TypeShape};
+use al_syntax::{binding, context::CallSite, IdentifierText};
 use std::sync::Arc;
 
 use url::Url;
 
+use super::call_context::CallContext;
 use super::Position;
 use crate::resolution;
 use al_workspace::{Workspace, WorkspaceStateError};
@@ -13,21 +15,54 @@ use al_workspace::{Workspace, WorkspaceStateError};
 /// Distinct from al_syntax::ParameterInfo which holds parsed name/type/is_var.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SignatureParameterInfo {
+    // Preserve the decoded name. Display labels can contain var, quotes,
+    // colons and commas and cannot be split safely for inlay hints.
+    #[serde(skip)]
+    pub(super) name: String,
     #[serde(skip)]
     pub(crate) type_name: String,
     #[serde(skip)]
     pub(crate) is_var: bool,
+    #[serde(skip)]
+    pub(super) is_optional: bool,
+    #[serde(skip)]
+    pub(super) is_params: bool,
     pub label: String,
     pub documentation: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SignatureInfo {
+    /// A decoded AL name may itself contain parentheses. The formatted
+    /// label is for display, never the source of the return type.
+    #[serde(skip)]
+    pub(super) return_type: Option<String>,
     pub label: String,
     pub documentation: Option<String>,
     pub parameters: Vec<SignatureParameterInfo>,
     #[serde(rename = "activeParameter")]
     pub active_parameter: Option<u32>,
+}
+
+impl SignatureInfo {
+    /// AL metadata declares a params array once. The editor indexes the
+    /// declaration, while the syntax tree indexes each supplied argument.
+    fn parameter_index(&self, argument: usize) -> Option<usize> {
+        let last = self.parameters.len().checked_sub(1)?;
+        (argument <= last || self.parameters[last].is_params).then_some(argument.min(last))
+    }
+
+    pub(super) fn parameter_at(&self, argument: usize) -> Option<&SignatureParameterInfo> {
+        self.parameter_index(argument)
+            .map(|index| &self.parameters[index])
+    }
+
+    pub(super) fn accepts_arity(&self, count: usize) -> bool {
+        match self.parameters.get(count..) {
+            Some(remaining) => remaining.iter().all(|p| p.is_optional),
+            None => self.parameters.last().is_some_and(|p| p.is_params),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -49,7 +84,10 @@ fn build_signature_info_from_method(
         .parameters
         .iter()
         .map(|p| SignatureParameterInfo {
+            name: p.name.clone(),
             type_name: p.type_name.clone(),
+            is_optional: false,
+            is_params: false,
             is_var: p.is_var,
             label: p.to_string(),
             documentation: None,
@@ -62,6 +100,7 @@ fn build_signature_info_from_method(
         .map(|r| format!(": {}", r))
         .unwrap_or_default();
     SignatureInfo {
+        return_type: method.return_type.clone(),
         label: format!("{}({}){}", method.name, params_str.join("; "), return_str),
         documentation: None,
         parameters: params,
@@ -81,7 +120,7 @@ fn build_signature_info_from_method(
 fn pick_active_signature(signatures: &[SignatureInfo], active_param: u32) -> u32 {
     if let Some(idx) = signatures
         .iter()
-        .position(|s| s.parameters.len() as u32 > active_param)
+        .position(|s| s.parameter_at(active_param as usize).is_some())
     {
         return idx as u32;
     }
@@ -99,8 +138,11 @@ fn pick_active_signature(signatures: &[SignatureInfo], active_param: u32) -> u32
 fn parse_parameters_from_detail(detail: &str) -> Vec<SignatureParameterInfo> {
     super::parse_detail_params(detail)
         .into_iter()
-        .map(|(raw_label, _, type_name)| SignatureParameterInfo {
+        .map(|(raw_label, name, type_name)| SignatureParameterInfo {
+            name,
             type_name,
+            is_optional: false,
+            is_params: false,
             is_var: raw_label
                 .split_whitespace()
                 .next()
@@ -116,105 +158,232 @@ pub fn signature_help(
     uri: &Url,
     position: Position,
 ) -> Result<Option<SignatureHelpResult>, WorkspaceStateError> {
-    let builtins = {
-        let guard = workspace
-            .builtins
-            .read()
-            .map_err(|_| WorkspaceStateError::Poisoned {
-                component: "builtins",
-            })?;
-        Arc::clone(&guard)
-    };
-    Ok(signature_help_inner(workspace, uri, position, &builtins))
+    let builtins = builtin_types(workspace)?;
+    Ok(signature_help_at(workspace, uri, position, Some(&builtins)))
 }
 
-fn signature_help_inner(
+/// Only serve a signature during startup if the complete overload selection
+/// can be computed from the open document.
+pub fn signature_help_before_index(
     workspace: &Workspace,
     uri: &Url,
     position: Position,
-    builtins: &[al_semantic::BuiltinType],
+) -> Option<SignatureHelpResult> {
+    signature_help_at(workspace, uri, position, None)
+}
+
+fn signature_help_at(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    builtins: Option<&[al_semantic::BuiltinType]>,
 ) -> Option<SignatureHelpResult> {
     let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
     let prefix = al_syntax::context::prefix_at(&text, position.line, position.character)?;
-    let call = al_syntax::context::call_site(prefix)?;
+    let call = al_syntax::context::call_site_with_tree(prefix, Some(&tree))?;
+    let site = CallContext::new(workspace, uri, &text, &tree, position);
+    let mut help = help_at(&site, &call, builtins)?;
+    // Keep every signature available for cycling in the editor. A typed
+    // argument only changes the selection, never the ordering of the list.
+    let complete = if help.signatures.len() > 1 {
+        site.arguments_at_caret(&call, prefix.len())
+    } else {
+        None
+    };
+    let matching = || site.matching_signatures(&call, &help.signatures);
+    let selected = if builtins.is_none()
+        && complete.is_some()
+        && !local_argument(&site, call.current_argument)
+    {
+        // The parser also accepts a single typed letter as a complete value.
+        // If the local siblings already select one overload, resolving that
+        // letter against packages cannot select a different one.
+        let matches = matching();
+        let [only] = matches.as_slice() else {
+            return None;
+        };
+        Some(*only)
+    } else {
+        complete
+            .and_then(|args| site.completed_signature(&args, &help.signatures))
+            .or_else(|| matching().into_iter().next())
+    };
+    let (index, argument) = match selected {
+        Some(index) => (index, call.active_parameter as usize),
+        None => {
+            // No overload has this slot. Keep the widest fallback from help_for,
+            // but highlight its last parameter instead of emitting an invalid index.
+            let index = help.active_signature? as usize;
+            (
+                index,
+                help.signatures[index].parameters.len().saturating_sub(1),
+            )
+        }
+    };
+    help.active_signature = Some(index as u32);
+    for signature in &mut help.signatures {
+        signature.active_parameter = signature.parameter_index(argument).map(|slot| slot as u32);
+    }
+    help.active_parameter = help.signatures[index].active_parameter;
+    Some(help)
+}
+
+// Without the index only a literal Boolean or a local variable is enough
+// to select an overload. A member or enum may need a package declaration.
+fn local_argument(site: &CallContext<'_>, raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("false")
+        || site
+            .resolver
+            .resolve_type(&raw.unquote_identifier(), site.position.into())
+            .is_some_and(|var| !var.type_name.eq_ignore_ascii_case("Enum"))
+}
+
+pub(super) fn builtin_types(
+    workspace: &Workspace,
+) -> Result<Arc<Vec<al_semantic::BuiltinType>>, WorkspaceStateError> {
+    workspace
+        .builtins
+        .read()
+        .map(|guard| Arc::clone(&guard))
+        .map_err(|_| WorkspaceStateError::Poisoned {
+            component: "builtins",
+        })
+}
+
+pub(super) fn help_at(
+    site: &CallContext<'_>,
+    call: &al_syntax::context::CallSite<'_>,
+    builtins: Option<&[al_semantic::BuiltinType]>,
+) -> Option<SignatureHelpResult> {
     let name = call.name.unquote_identifier();
+    let target = call_target(site, call, builtins.is_some()).ok()?;
     let active = call.active_parameter;
-    let mut receiver = None;
-    if call.before_name.ends_with('.') {
-        // A member call never falls back to a local or global of the same
-        // name. This is particularly important for Get, Modify and Run.
-        let expression = receiver_expression(&call)?;
-        if !expression.eq_ignore_ascii_case("this") {
-            receiver = Some(
-                resolution::resolve_expression_type(
-                    workspace,
-                    uri,
-                    &text,
-                    &tree,
-                    &expression,
-                    position,
-                )
-                .ok()??,
-            );
+    if al_syntax::language_data::is_record_method(&name) || binding::takes_field_argument(&name, 0)
+    {
+        // A bare call can resolve through a page in a dependency. Defer
+        // until the workspace is ready rather than showing a shadowed local.
+        let types = builtins?;
+        if let Some(record) = record_for_target(site, call, &target).ok()? {
+            return record.help(site, call, types);
         }
     }
-
-    if let Some(receiver) = receiver {
-        return receiver_signatures(workspace, uri, position, &receiver, &name, active);
+    match target {
+        CallTarget::Member(receiver) => return receiver_signatures(site, &receiver, &name, active),
+        CallTarget::Unknown => return None,
+        CallTarget::Local => {}
     }
 
-    let symbols = super::source_symbols(workspace, uri, &tree, &text);
-    let signatures = super::local_procedures(&symbols, position)
-        .filter(|child| child.name.is_identifier(&name))
-        .map(|child| source_signature(child, active))
-        .collect();
+    let signatures = local_signatures(site, &name, active);
     if let Some(result) = help_for(signatures, active) {
+        if builtins.is_none() && result.signatures.len() > 1 {
+            let others = site.other_arguments(call);
+            if others
+                .as_deref()
+                .unwrap_or(&call.previous_arguments)
+                .iter()
+                .enumerate()
+                .any(|(i, range)| {
+                    i != call.active_parameter as usize
+                        && !local_argument(site, &site.text[range.clone()])
+                })
+            {
+                return None;
+            }
+        }
         return Some(result);
     }
+    let builtins = builtins?;
     if call.before_name.ends_with('.') {
         return None;
     }
-    if let Some(result) = implicit_rec_signature(&tree, &text, position, builtins, &name, active) {
-        return Some(result);
-    }
-    // Only compiler static functions that AL permits without a receiver are
-    // candidates. Never use an arbitrary instance method as a global.
-    let global = al_syntax::language_data::builtin_function_by_name(&name);
-    let signatures = builtins
-        .iter()
-        .filter(|owner| {
-            matches!(owner.name.as_str(), "SystemClass" | "DialogClass") || global.is_some()
+    let signatures = resolution::globals::functions(builtins, site.target())
+        .filter(|function| function.name().is_identifier(&name))
+        .map(|function| match function {
+            resolution::globals::Function::Compiler(method) => {
+                builtin_signature_info("", method, active)
+            }
+            resolution::globals::Function::Documented(function) => {
+                documented_signature(function, active)
+            }
         })
-        .flat_map(|owner| &owner.methods)
-        .filter(|method| method.is_static && method.name.is_identifier(&name))
-        .map(|method| builtin_signature_info("", method, active))
         .collect();
-    help_for(signatures, active).or_else(|| {
-        let function = global?;
-        let parameters = function
-            .parameters
-            .iter()
-            .map(|parameter| SignatureParameterInfo {
-                type_name: parameter.r#type.clone(),
-                is_var: false,
-                label: format!("{}: {}", parameter.name, parameter.r#type),
-                documentation: (!parameter.description.is_empty())
-                    .then(|| parameter.description.clone()),
-            })
-            .collect();
-        help_for(
-            vec![SignatureInfo {
-                label: function.signature.clone(),
-                documentation: Some(function.description.clone()),
-                parameters,
-                active_parameter: Some(active),
-            }],
-            active,
-        )
-    })
+    help_for(signatures, active)
 }
 
-pub(super) fn receiver_expression(call: &al_syntax::context::CallSite<'_>) -> Option<String> {
+fn documented_signature(
+    function: &al_syntax::language_data::BuiltinFunction,
+    active: u32,
+) -> SignatureInfo {
+    let parameters = function
+        .parameters
+        .iter()
+        .map(|parameter| SignatureParameterInfo {
+            name: parameter.name.clone(),
+            // Before the toolchain loads, the documentation describes even
+            // the array operands as Any. Keep their rank open while applying
+            // the same element constraints as a live call.
+            type_name: match (function.name.as_str(), parameter.r#type.as_str()) {
+                ("ArrayLen" | "CopyArray", "Any") => "array[] of Joker".into(),
+                ("CompressArray", "Any") => "array[] of Text".into(),
+                _ => parameter.r#type.clone(),
+            },
+            is_optional: !parameter.required,
+            is_params: parameter.variadic,
+            is_var: false,
+            label: format!("{}: {}", parameter.name, parameter.r#type),
+            documentation: (!parameter.description.is_empty())
+                .then(|| parameter.description.clone()),
+        })
+        .collect();
+    SignatureInfo {
+        return_type: function.return_type.clone(),
+        label: function.signature.clone(),
+        documentation: Some(function.description.clone()),
+        parameters,
+        active_parameter: Some(active),
+    }
+}
+
+enum CallTarget {
+    Local,
+    Member(resolution::ResolvedType),
+    Unknown,
+}
+
+/// A member call never falls back to an unrelated global or local. Resolve
+/// the chain once, including when a record method has a user overload.
+fn call_target(
+    site: &CallContext<'_>,
+    call: &CallSite<'_>,
+    indexed: bool,
+) -> Result<CallTarget, WorkspaceStateError> {
+    if !call.before_name.ends_with('.') {
+        return Ok(CallTarget::Local);
+    }
+    let parsed =
+        resolution::access_path::Receiver::before_dot(site.tree, site.text, call.before_name.len());
+    let fallback;
+    let expr = if let Some(receiver) = parsed {
+        receiver.text(site.text).unwrap_or_default()
+    } else {
+        fallback = receiver_from_prefix(call).unwrap_or_default();
+        &fallback
+    };
+    if expr.eq_ignore_ascii_case("this") {
+        return Ok(CallTarget::Local);
+    }
+    if !indexed {
+        return Ok(CallTarget::Unknown);
+    }
+    let receiver = match parsed {
+        Some(receiver) => site.resolve_chain(receiver)?,
+        None => site.resolve_text(expr)?,
+    };
+    Ok(receiver.map_or(CallTarget::Unknown, CallTarget::Member))
+}
+
+fn receiver_from_prefix(call: &CallSite<'_>) -> Option<String> {
     let before = call.before_name.rsplit('\n').next()?;
     let (receiver, kind) = resolution::access_path::receiver_before_operator(before)?;
     (kind == resolution::AccessKind::Member).then_some(receiver)
@@ -231,6 +400,7 @@ fn help_for(signatures: Vec<SignatureInfo>, active: u32) -> Option<SignatureHelp
 fn source_signature(child: &al_syntax::SyntaxDocumentSymbol, active: u32) -> SignatureInfo {
     let detail = child.detail.as_deref().unwrap_or("()");
     SignatureInfo {
+        return_type: resolution::type_text::extract_return_type(detail).map(str::to_owned),
         label: format!("{}{}", child.name, detail),
         documentation: None,
         parameters: parse_parameters_from_detail(detail),
@@ -238,40 +408,22 @@ fn source_signature(child: &al_syntax::SyntaxDocumentSymbol, active: u32) -> Sig
     }
 }
 
-fn receiver_signatures(
-    workspace: &Workspace,
-    uri: &Url,
-    position: Position,
+pub(super) fn receiver_signatures(
+    site: &CallContext<'_>,
     receiver: &resolution::ResolvedType,
     name: &str,
     active: u32,
 ) -> Option<SignatureHelpResult> {
-    let mut signatures = Vec::new();
-    if let Some(subtype) = receiver.type_subtype.as_deref() {
-        resolution::workspace_objects::visit_receiver_sources(
-            workspace,
-            receiver,
-            Some((uri, position)),
-            |source| {
-                signatures.extend(
-                    source
-                        .procedures(Some(name))
-                        .map(|child| source_signature(child, active)),
-                );
-            },
-        );
-        for object in
-            resolution::members::composed_members_for(workspace, subtype, &receiver.type_name)
-        {
-            signatures.extend(
-                object
-                    .methods
-                    .iter()
-                    .filter(|method| !method.is_local && method.name.is_identifier(name))
-                    .map(|method| build_signature_info_from_method(method, active)),
-            );
-        }
-    }
+    let workspace = site.workspace;
+    let signatures = declared_signatures(
+        workspace,
+        site.uri,
+        site.position,
+        receiver,
+        name,
+        active,
+        false,
+    );
     if let Some(result) = help_for(signatures, active) {
         return Some(result);
     }
@@ -281,62 +433,304 @@ fn receiver_signatures(
         .type_name
         .strip_suffix("Class")
         .unwrap_or(&receiver.type_name);
-    let signatures = resolution::members::builtin_methods(builtin, receiver)
+    let signatures = resolution::members::builtin_methods(builtin, receiver, site.target())
         .filter(|method| method.name.is_identifier(name))
         .map(|method| builtin_signature_info(owner, &method, active))
         .collect();
     help_for(signatures, active)
 }
 
-/// The `Record` method an unqualified call inside a table object resolves to.
-///
-/// AL gives a table's own code an implicit `Rec`, so `Modify(` in a table
-/// trigger is `Rec.Modify(`.
-fn implicit_rec_signature(
-    tree: &tree_sitter::Tree,
-    text: &str,
-    position: Position,
-    builtins: &[al_semantic::BuiltinType],
-    func_name: &str,
-    active_param: u32,
-) -> Option<SignatureHelpResult> {
-    if !enclosing_object_has_implicit_rec(tree, text, position) {
-        return None;
-    }
-    let record = builtins
-        .iter()
-        .find(|builtin| builtin.name.eq_ignore_ascii_case("TableClass"))
-        .or_else(|| {
-            builtins
-                .iter()
-                .find(|builtin| builtin.name.eq_ignore_ascii_case("Record"))
-        })?;
-    let signatures: Vec<SignatureInfo> = record
-        .methods
-        .iter()
-        .filter(|method| method.name.is_identifier(func_name))
-        .map(|method| builtin_signature_info("Record", method, active_param))
-        .collect();
-    help_for(signatures, active_param)
+pub(super) fn local_signatures(
+    site: &CallContext<'_>,
+    name: &str,
+    active: u32,
+) -> Vec<SignatureInfo> {
+    site.procedures()
+        .filter(|child| child.name.is_identifier(name))
+        .map(|child| source_signature(child, active))
+        .collect()
 }
 
-/// True when the object declaration containing `position` is a table or table
-/// extension, the two kinds whose code carries an implicit `Rec`.
-fn enclosing_object_has_implicit_rec(
-    tree: &tree_sitter::Tree,
-    text: &str,
+fn declared_signatures(
+    workspace: &Workspace,
+    uri: &Url,
     position: Position,
-) -> bool {
-    let point = tree_sitter::Point {
-        row: position.line as usize,
-        column: position.character as usize,
+    receiver: &resolution::ResolvedType,
+    name: &str,
+    active: u32,
+    public_only: bool,
+) -> Vec<SignatureInfo> {
+    let mut signatures = Vec::new();
+    if let Some(subtype) = receiver.type_subtype.as_deref() {
+        if workspace
+            .file_index
+            .procedures
+            .contains_key(&name.identifier_key())
+        {
+            resolution::workspace_objects::visit_receiver_sources(
+                workspace,
+                receiver,
+                Some((uri, position)),
+                |mut source| {
+                    source.external |= public_only;
+                    signatures.extend(
+                        source
+                            .procedures(Some(name))
+                            .map(|child| source_signature(child, active)),
+                    );
+                },
+            );
+        }
+        for object in resolution::members::composed_members_for(
+            workspace,
+            subtype,
+            &receiver.type_name,
+            Some(uri),
+        ) {
+            signatures.extend(
+                object
+                    .methods
+                    .iter()
+                    .filter(|method| !method.is_local && method.name.is_identifier(name))
+                    .map(|method| build_signature_info_from_method(method, active)),
+            );
+        }
+    }
+    signatures
+}
+
+pub(super) struct RecordCall {
+    pub receiver: resolution::ResolvedType,
+    pub overloads: Vec<SignatureInfo>,
+}
+
+/// The table's own code can call a private overload alongside the platform
+/// method. An explicit record (even Rec) only exposes public procedures.
+/// A WITH or implicit record takes precedence over the caller's locals.
+pub(super) fn record_call(
+    site: &CallContext<'_>,
+    call: &CallSite<'_>,
+) -> Result<Option<RecordCall>, WorkspaceStateError> {
+    record_for_target(site, call, &call_target(site, call, true)?)
+}
+
+fn record_for_target(
+    site: &CallContext<'_>,
+    call: &CallSite<'_>,
+    target: &CallTarget,
+) -> Result<Option<RecordCall>, WorkspaceStateError> {
+    use resolution::members::{implicit_tables, record_type};
+    let name = call.name.unquote_identifier();
+    let member = |receiver: resolution::ResolvedType| {
+        let overloads = declared_signatures(
+            site.workspace,
+            site.uri,
+            site.position,
+            &receiver,
+            &name,
+            call.active_parameter,
+            true,
+        );
+        RecordCall {
+            receiver,
+            overloads,
+        }
     };
-    al_syntax::find_object_declarations(tree, text)
+    match target {
+        CallTarget::Member(receiver) => {
+            return Ok(receiver
+                .type_name
+                .eq_ignore_ascii_case("Record")
+                .then(|| member(receiver.clone())))
+        }
+        CallTarget::Unknown => return Ok(None),
+        CallTarget::Local => {}
+    }
+    let explicit = call.before_name.ends_with('.');
+    // Anchor at the name. The cursor may already be past the end of a
+    // recoverable call node, particularly with a missing close paren.
+    let start = site.text.len() - site.text[call.before_name.len()..].trim_start().len();
+    let Some(node) = site
+        .tree
+        .root_node()
+        .descendant_for_byte_range(start, start + call.name.len())
+    else {
+        return Ok(None);
+    };
+    if !explicit {
+        for value in binding::with_records(node) {
+            if let Ok(expr) = value.utf8_text(site.text.as_bytes()) {
+                if let Some(receiver) = site
+                    .resolve_text(expr)?
+                    .filter(|ty| ty.type_name.eq_ignore_ascii_case("Record"))
+                {
+                    return Ok(Some(member(receiver)));
+                }
+            }
+        }
+        if let Some(table) = implicit_tables(site.workspace, site.uri, &site.resolver, node)
+            .into_iter()
+            .next()
+        {
+            return Ok(Some(member(record_type(table))));
+        }
+    }
+    Ok(binding::ancestors(node)
+        .find(|&n| binding::is_table(n))
+        .and_then(|object| binding::table_name(object, site.text.as_bytes()))
+        .map(|table| RecordCall {
+            receiver: record_type(table),
+            overloads: local_signatures(site, &name, call.active_parameter),
+        }))
+}
+
+/// A SetFilter format string is always text. Each following placeholder
+/// has the field's type. ModifyAll's optional RunTrigger stays Boolean.
+pub(super) fn takes_field_value(name: &str, index: u32) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "setrange" => matches!(index, 1 | 2),
+        "setfilter" => index >= 2,
+        "testfield" | "validate" | "modifyall" => index == 1,
+        _ => false,
+    }
+}
+
+impl RecordCall {
+    // A table can declare Validate(Date, Boolean) as well as exposing the
+    // platform Validate(Field, Value). A Date field keeps both choices.
+    pub(super) fn bind_field(
+        &mut self,
+        site: &CallContext<'_>,
+        call: &CallSite<'_>,
+    ) -> Result<Option<String>, WorkspaceStateError> {
+        let first = call.first_argument.unquote_identifier();
+        let ty = resolution::completion::field_items(
+            site.workspace,
+            &self.receiver,
+            (site.uri, site.position),
+        )?
         .into_iter()
-        .filter(|info| {
-            point.row >= info.range.start_point.row && point.row <= info.range.end_point.row
-        })
-        .any(|info| matches!(info.kind.as_str(), "table" | "tableextension"))
+        .find(|field| field.label.is_identifier(&first))
+        .and_then(|field| field.detail);
+        if let Some(field) = ty.as_deref().filter(|_| !self.overloads.is_empty()) {
+            let actual = TypeShape::parse(field);
+            self.overloads.retain(|sig| {
+                sig.parameters.first().is_some_and(|param| {
+                    let context = if param.is_var {
+                        ConversionContext::VarArgument
+                    } else {
+                        ConversionContext::Argument
+                    };
+                    TypeShape::parse(&param.type_name).accepts_value(&actual, context)
+                        != Some(false)
+                })
+            });
+        }
+        Ok(ty)
+    }
+
+    fn help(
+        mut self,
+        site: &CallContext<'_>,
+        call: &CallSite<'_>,
+        builtins: &[al_semantic::BuiltinType],
+    ) -> Option<SignatureHelpResult> {
+        let name = call.name.unquote_identifier();
+        let active = call.active_parameter;
+        let field_ty = if active > 0
+            && binding::takes_field_argument(&name, 0)
+            && (!self.overloads.is_empty()
+                || takes_field_value(&name, 1)
+                || takes_field_value(&name, 2))
+        {
+            let field = self.bind_field(site, call).ok()?;
+            if field.is_none() && !self.overloads.is_empty() {
+                return help_for(self.overloads, active);
+            }
+            field
+        } else {
+            None
+        };
+        let mut signatures = self.overloads;
+        if let Some(record) = builtins
+            .iter()
+            .find(|builtin| builtin.name.eq_ignore_ascii_case("TableClass"))
+            .or_else(|| {
+                builtins
+                    .iter()
+                    .find(|builtin| builtin.name.eq_ignore_ascii_case("Record"))
+            })
+        {
+            let start = signatures.len();
+            for method in record.methods.iter().filter(|method| {
+                method.name.is_identifier(&name) && method.available_in(site.target())
+            }) {
+                // Extra filter values still occupy slots when symbols for
+                // the table have not arrived yet.
+                let field = field_ty.as_deref().or_else(|| {
+                    (active >= 3 && name.is_identifier("SetFilter")).then_some("Joker")
+                });
+                let Some(field) = field else {
+                    signatures.push(builtin_signature_info("Record", method, active));
+                    continue;
+                };
+                let Some(typed) = field_signature(method, field, active) else {
+                    continue;
+                };
+                // The bridge may give both a specialised and a Joker overload.
+                if !signatures[start..].iter().any(|s| s.label == typed.label) {
+                    signatures.push(typed);
+                }
+            }
+            if active > 0 && name.is_identifier("TestField") {
+                // A missing table definition must not make ErrorInfo the
+                // default label for a value. Prefer the generic value until
+                // we know the field type. A typed ErrorInfo still wins.
+                signatures[start..].sort_by_key(|sig| match sig.parameters.get(1) {
+                    Some(p) if p.name.is_identifier("Value") => {
+                        u8::from(field_ty.is_none() && !p.type_name.is_identifier("Joker"))
+                    }
+                    _ => 2,
+                });
+            }
+        }
+        help_for(signatures, active)
+    }
+}
+
+/// The AL metadata describes dependent parameters with Joker and only
+/// lists one variadic SetFilter value. Bind the types before rendering both
+/// the method label and the individual parameter labels used by the editor.
+fn field_signature(
+    method: &al_semantic::BuiltinMethod,
+    field: &str,
+    active: u32,
+) -> Option<SignatureInfo> {
+    let mut method = method.clone();
+    if method.name.is_identifier("SetFilter") && active >= 3 {
+        let value = method.parameters.get(2)?.clone();
+        while method.parameters.len() <= active as usize {
+            let mut next = value.clone();
+            next.name = format!("{}{}", value.name, method.parameters.len() - 1);
+            method.parameters.push(next);
+        }
+    }
+    for (index, param) in method.parameters.iter_mut().enumerate() {
+        if index == 0 || takes_field_value(&method.name, index as u32) {
+            if param.type_name.is_identifier("Joker") {
+                param.type_name = field.to_owned();
+            } else if param.name.is_identifier("Value") && method.name.is_identifier("TestField") {
+                if !param
+                    .type_name
+                    .is_identifier(TypeShape::parse(field).keyword())
+                {
+                    return None;
+                }
+                param.type_name = field.to_owned();
+            }
+        }
+    }
+    Some(builtin_signature_info("Record", &method, active))
 }
 
 fn builtin_signature_info(
@@ -348,7 +742,10 @@ fn builtin_signature_info(
         .parameters
         .iter()
         .map(|parameter| SignatureParameterInfo {
+            name: parameter.name.clone(),
             type_name: parameter.type_name.clone(),
+            is_optional: parameter.is_optional,
+            is_params: parameter.is_params,
             is_var: parameter.is_var,
             label: parameter.to_string(),
             documentation: None,
@@ -364,6 +761,7 @@ fn builtin_signature_info(
         Some(resolution::format_xml_doc(&method.documentation))
     };
     SignatureInfo {
+        return_type: method.return_type.clone(),
         label,
         documentation,
         parameters,
@@ -471,7 +869,7 @@ mod tests {
         }
     }
 
-    fn at_marker(workspace: &Workspace, code: &str) -> Option<SignatureHelpResult> {
+    fn open_at_marker(workspace: &Workspace, code: &str) -> (Url, Position) {
         let (before, _) = code.split_once('|').unwrap();
         let position = Position {
             line: before.matches('\n').count() as u32,
@@ -482,6 +880,11 @@ mod tests {
             .documents
             .replace_or_open(uri.clone(), code.replace('|', ""))
             .unwrap();
+        (uri, position)
+    }
+
+    fn at_marker(workspace: &Workspace, code: &str) -> Option<SignatureHelpResult> {
+        let (uri, position) = open_at_marker(workspace, code);
         signature_help(workspace, &uri, position)
     }
 
@@ -513,6 +916,139 @@ codeunit 50111 Caller
         assert_eq!(result.active_signature, Some(1));
         assert!(result.signatures[1].label.contains("Preview: Boolean"));
         assert!(!result.signatures.iter().any(|s| s.label.contains("Leak")));
+    }
+
+    #[test]
+    fn a_final_local_value_can_select_an_overload_while_the_index_is_cold() {
+        let workspace = Workspace::new();
+        for (value, expected) in [
+            ("false", Some(0)),
+            ("Due", Some(1)),
+            ("Du", None),
+            ("/* 📦 */ Due /* note */", Some(1)),
+            ("Order.GetDueDate()", None),
+            ("Order.Status", None),
+        ] {
+            let code = format!(
+                "codeunit 50110 Dispatcher {{
+                    local procedure Route(Flag: Boolean) begin end;
+                    local procedure Route(Planned: Date) begin end;
+                    procedure RunTest()
+                    var Due: Date; Order: Codeunit Dispatch;
+                    begin
+                        Route({value}|);
+                    end;
+                }}"
+            );
+            let (uri, position) = open_at_marker(&workspace, &code);
+            let help = signature_help_before_index(&workspace, &uri, position);
+            assert_eq!(help.and_then(|h| h.active_signature), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn replacing_an_argument_defers_nonlocal_siblings_while_the_index_is_cold() {
+        let workspace = Workspace::new();
+        for (value, expected) in [
+            ("Due", Some(0)),
+            ("false", Some(1)),
+            ("Order.GetDueDate()", None),
+            ("Order.Status", None),
+        ] {
+            for current in [
+                "|",
+                "true|",
+                "IsR|",
+                "t|rue",
+                r#""On "|"Hold""""#,
+                r#""On ""Hold"|"""#,
+                "this.Is|Ready() /* keep */",
+            ] {
+                let code = format!(
+                    "codeunit 50110 Dispatcher {{
+                        local procedure Route(Flag: Boolean; Planned: Date) begin end;
+                        local procedure Route(Flag: Boolean; Ready: Boolean) begin end;
+                        procedure RunTest()
+                        var Due: Date; Order: Codeunit Dispatch;
+                        begin
+                            Route({current}, {value});
+                        end;
+                    }}"
+                );
+                let (uri, position) = open_at_marker(&workspace, &code);
+                let help = signature_help_before_index(&workspace, &uri, position);
+                assert_eq!(
+                    help.and_then(|h| h.active_signature),
+                    expected,
+                    "{current}, {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn previous_arguments_select_the_displayed_overload_without_hiding_alternatives() {
+        let ws = Workspace::new();
+        for (argument, selected) in [
+            ("Cust", 1),
+            ("false", 0),
+            ("/* customer, */ Cust", 1),
+            ("Price > 100", 0),
+            ("Unknown", 0),
+        ] {
+            let src = format!(
+                r#"codeunit 50100 Dispatcher
+{{
+    local procedure Route(Flag: Boolean; Due: Date) begin end;
+    local procedure Route(Recipient: Record Customer; Ready: Boolean) begin end;
+    procedure RunTest()
+    var
+        Cust: Record Customer;
+        Price: Decimal;
+    begin
+        Route({argument}, |);
+    end;
+}}"#
+            );
+            let help = at_marker(&ws, &src).unwrap();
+            assert_eq!(help.active_parameter, Some(1));
+            assert_eq!(help.signatures.len(), 2);
+            assert_eq!(
+                help.active_signature,
+                Some(selected),
+                "{argument}: {help:?}"
+            );
+            assert!(help.signatures[0].label.contains("Due: Date"));
+            assert!(help.signatures[1].label.contains("Ready: Boolean"));
+        }
+    }
+
+    #[test]
+    fn extra_commas_keep_the_widest_signature_highlight_in_bounds() {
+        let ws = Workspace::new();
+        for (call, count, selected, expected) in [
+            ("Route(42, |)", 2, 1, Some(1)),
+            ("Route(42, true, |)", 2, 1, Some(2)),
+            ("Route(42, true, 'a,b', |)", 2, 1, Some(2)),
+            ("Route(42, true, 'a,b', , |)", 2, 1, Some(2)),
+            ("Empty(|)", 1, 0, None),
+        ] {
+            let src = format!(
+                "codeunit 50100 Dispatcher {{
+                    local procedure Route(Flag: Boolean; Due: Date; Count: Integer) begin end;
+                    local procedure Route(Amount: Integer; Ready: Boolean; Note: Text) begin end;
+                    local procedure Empty() begin end;
+                    procedure RunTest() begin {call}; end;
+                }}"
+            );
+            let help = at_marker(&ws, &src).unwrap();
+            assert_eq!(help.active_signature, Some(selected), "{call}");
+            assert_eq!(help.active_parameter, expected, "{call}");
+            assert_eq!(help.signatures.len(), count, "{call}");
+            for signature in help.signatures {
+                assert_eq!(signature.active_parameter, expected, "{call}");
+            }
+        }
     }
 
     #[test]
@@ -831,7 +1367,7 @@ codeunit 50111 Caller
     fn has_receiver_reads_the_qualified_form() {
         let has_receiver = |prefix| {
             al_syntax::context::call_site(prefix)
-                .and_then(|call| receiver_expression(&call))
+                .and_then(|call| receiver_from_prefix(&call))
                 .is_some()
         };
         assert!(has_receiver("        Cust.Modify("));
@@ -847,6 +1383,7 @@ codeunit 50111 Caller
                 name: "Record".to_string(),
                 methods: vec![al_semantic::BuiltinMethod {
                     is_static: false,
+                    on_prem_only: false,
                     name: "Modify".to_string(),
                     parameters: vec![],
                     return_type: Some("Boolean".to_string()),
@@ -858,6 +1395,7 @@ codeunit 50111 Caller
                 name: "Codeunit".to_string(),
                 methods: vec![al_semantic::BuiltinMethod {
                     is_static: false,
+                    on_prem_only: false,
                     name: "Modify".to_string(),
                     parameters: vec![],
                     return_type: None,
@@ -872,22 +1410,17 @@ codeunit 50111 Caller
     #[test]
     fn a_bare_call_in_a_table_resolves_to_the_implicit_rec_method() {
         let src = "table 50100 \"Ship Log\"\n{\n    fields { field(1; \"No.\"; Code[20]) { } }\n\n    procedure Touch()\n    begin\n        Modify(\n    end;\n}\n";
-        let parsed = al_syntax::AlParser::parse_quick(src);
-        let line = src
-            .lines()
-            .position(|line| line.trim_start() == "Modify(")
-            .expect("call line") as u32;
-
-        let result = implicit_rec_signature(
-            &parsed.tree,
-            src,
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/modify.al").unwrap();
+        ws.documents.open(uri.clone(), src.to_string()).unwrap();
+        let result = signature_help_at(
+            &ws,
+            &uri,
             Position {
-                line,
+                line: 6,
                 character: 15,
             },
-            &record_builtin(),
-            "Modify",
-            0,
+            Some(&record_builtin()),
         )
         .expect("a table's own code carries an implicit Rec");
         assert_eq!(result.signatures.len(), 1);
@@ -901,17 +1434,17 @@ codeunit 50111 Caller
     #[test]
     fn a_bare_call_in_a_codeunit_has_no_implicit_rec() {
         let src = "codeunit 50100 \"Ship Mgt\"\n{\n    procedure Touch()\n    begin\n        Modify(\n    end;\n}\n";
-        let parsed = al_syntax::AlParser::parse_quick(src);
-        assert!(implicit_rec_signature(
-            &parsed.tree,
-            src,
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/modify.al").unwrap();
+        ws.documents.open(uri.clone(), src.to_string()).unwrap();
+        assert!(signature_help_at(
+            &ws,
+            &uri,
             Position {
                 line: 4,
                 character: 15
             },
-            &record_builtin(),
-            "Modify",
-            0,
+            Some(&record_builtin()),
         )
         .is_none());
     }
