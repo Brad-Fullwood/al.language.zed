@@ -209,10 +209,12 @@ Strict mode adds numeric forms that default mode keeps in typed AL.
 Strict mode also supports a limited Boolean return type. A procedure such as
 `Eligible(Quantity: Decimal; Minimum: Decimal): Boolean` can use
 `exit(Quantity >= Minimum);`. All parameters must be passed by value and share
-one type, Integer or Decimal. Each `if` condition and `exit` must compare a
-bare parameter with another parameter or a numeric literal on either side
-using `=`, `<>`, `<`, `<=`, `>` or `>=`. Examples include `exit(0 <= Quantity);`
-and `if Balance < -0.01 then exit(Balance <> 0);`. Literals allow one optional
+one type, Integer or Decimal. Each `if` condition must compare a bare parameter
+with another parameter or a numeric literal on either side using `=`, `<>`,
+`<`, `<=`, `>` or `>=`. An `exit` can return such a comparison or the bare
+literal `true` or `false`, as in `if Quantity <= 0 then exit(false); exit(true);`.
+Other examples include `exit(0 <= Quantity);`
+and `if Balance < -0.01 then exit(Balance <> 0);`. Numeric literals allow one optional
 sign and follow the limits above. Decimal parameters accept Integer literals.
 Integer parameters reject dotted literals. Falling through returns false.
 Locals, assignments, loops, calls and arithmetic are unsupported in these

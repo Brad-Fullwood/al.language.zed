@@ -685,6 +685,17 @@ impl<'a> Program<'a> {
                 };
                 let value = only(only(args)?)?;
                 if self.predicate {
+                    // Match the entire raw argument. Quoted "True" and "False"
+                    // are numeric names, and conditions still require comparisons.
+                    let raw = self.text(value);
+                    if raw.eq_ignore_ascii_case("true") {
+                        self.code.push((ReturnTrue, 0));
+                        return Some(());
+                    }
+                    if raw.eq_ignore_ascii_case("false") {
+                        self.code.push((ReturnFalse, 0));
+                        return Some(());
+                    }
                     // Comparisons pop both operands and jump on false.
                     // Neither exit puts a Boolean into a numeric cell.
                     let test = self.comparison(value)?;
@@ -1237,6 +1248,9 @@ mod tests {
                     }
                 }
                 let integers = ["-2147483647", "0", "2147483647"];
+                verify("Integer", integers, "if Quantity <= 0 then exit(false); exit(true)", [false, false, true]);
+                verify("Decimal", ["-1", "0", "1"], "if Quantity < 0 then exit(FaLsE); exit(Quantity >= Minimum)", [false, true, true]);
+                verify("Integer", integers, "if Quantity > Minimum then exit(TrUe) else exit(Quantity = Minimum)", [false, true, true]);
                 verify("Integer", integers, "exit(Quantity > 0)", [false, false, true]);
                 verify("Integer", integers, "exit(-2147483647 = Quantity)", [true, false, false]);
                 verify("Integer", integers, "exit(Quantity < +2147483647)", [true, true, false]);
@@ -1366,7 +1380,17 @@ mod tests {
             compile_unit(&source, &mut ProcedureCounts::default(), true)
         };
         compile(r#"if "True" >= "False" then exit("tRuE" = "FALSE")"#).unwrap();
+        compile(r#"if "True" >= "False" then exit(TrUe); exit(false)"#).unwrap();
         for body in [
+            r#"exit("True")"#,
+            r#"exit("False")"#,
+            "exit('true')",
+            "exit(true, false)",
+            "exit(true())",
+            "exit(not false)",
+            "exit((true))",
+            "if true then exit(false)",
+            "exit(true); exit(1 + 1 = 2)",
             "exit(true = false)",
             r#"exit("True" = FaLsE)"#,
             r#"if TrUe = "False" then exit("True" = "False")"#,
