@@ -171,8 +171,10 @@ fn strict_card_archive_preserves_the_display_calls() {
     );
     assert!(generated.contains("Caption = 'Score';"));
     assert!(generated.contains("array["));
+    let payload =
+        String::from_utf8(read_app_entry(&bytes, "SymbolReference.json").unwrap()).unwrap();
     let symbols: serde_json::Value =
-        serde_json::from_slice(&read_app_entry(&bytes, "SymbolReference.json").unwrap()).unwrap();
+        serde_json::from_str(payload.trim_start_matches('\u{feff}')).unwrap();
     let fields = symbols["Pages"][0]["Controls"][0]["Controls"]
         .as_array()
         .unwrap();
