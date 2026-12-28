@@ -690,6 +690,46 @@ fn decimal_pricing_executes_from_the_strict_archive() {
 }
 
 #[test]
+fn strict_case_executes_nested_arms_and_fallthrough_from_archive() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = r#"codeunit 50100 Probe {
+                procedure Score(Input: Integer): Integer
+                var PrivateUnits: Integer;
+                begin
+                    PrivateUnits := 7;
+                    case Input + 1 of
+                        -1: exit(PrivateUnits);
+                        2, 3: begin
+                            case Input of
+                                1: PrivateUnits := 14;
+                                else PrivateUnits := 21;
+                            end;
+                        end;
+                        else PrivateUnits := 0;
+                    end;
+                    case Input of
+                        0: PrivateUnits := 9;
+                    end;
+                    exit(PrivateUnits);
+                end;
+            }"#;
+            let (dir, app) = project(source);
+            let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+            assert_eq!((compiled, typed), (1, 0));
+            let generated = inspect(&bytes, &["PrivateUnits"]);
+            let input = [-2, -1, 0, 1, 2, 3];
+            let expected = [7, 0, 9, 14, 21, 0];
+            assert_eq!(execute(source, &input), expected);
+            assert_eq!(execute(&generated, &input), expected);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn typed_control_flow_preserves_repeat_case_and_early_exit() {
     std::thread::Builder::new()
         .stack_size(INTERP_STACK_BYTES)
