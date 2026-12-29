@@ -67,7 +67,7 @@ impl CachedSemanticDiagnostics {
 
 /// Local evidence for a verified warning. Only the quiet-time graph pass
 /// can prove reachability, but a removed call or write disproves its old site.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum TransactionAnchor {
     Commit(Option<String>),
     Write(String, bool),
@@ -76,14 +76,70 @@ enum TransactionAnchor {
 
 type TransactionAnchors = std::collections::BTreeMap<(Position, Position), TransactionAnchor>;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct CachedTransactions {
     pub(crate) diagnostics: Vec<Diagnostic>,
     anchors: Option<TransactionAnchors>,
     verified_buffer: std::sync::Weak<String>,
 }
 
+fn is_transaction(d: &Diagnostic) -> bool {
+    use al_analysis::queries::transaction_lint::{
+        COMMIT_AFTER_DATABASE_CHANGE, DATABASE_WRITE_IN_TRY_STACK,
+    };
+    matches!(&d.code, Some(NumberOrString::String(code)) if matches!(code.as_str(), COMMIT_AFTER_DATABASE_CHANGE | DATABASE_WRITE_IN_TRY_STACK))
+}
+
 impl CachedTransactions {
+    // The LSP sends each range relative to the preceding change in the batch.
+    // Its positions are UTF-16, whereas tree-sitter edits use byte columns.
+    pub(crate) fn remap(&mut self, changes: &[TextDocumentContentChangeEvent]) {
+        for change in changes {
+            let Some(range) = change.range else {
+                // Full replacements have no edit coordinates. Recheck their
+                // existing positions against the new parse in the fast pass.
+                continue;
+            };
+            if self.diagnostics.is_empty() {
+                break;
+            }
+            let mut end = range.start;
+            for ch in change.text.chars() {
+                if ch == '\n' {
+                    end.line += 1;
+                    end.character = 0;
+                } else {
+                    end.character += ch.len_utf16() as u32;
+                }
+            }
+            let shift = |pos: Position| {
+                Position::new(
+                    end.line + (pos.line - range.end.line),
+                    if pos.line == range.end.line {
+                        end.character + (pos.character - range.end.character)
+                    } else {
+                        pos.character
+                    },
+                )
+            };
+            let mut old = self.anchors.take();
+            let mut moved = TransactionAnchors::new();
+            self.diagnostics.retain_mut(|d| {
+                let key = (d.range.start, d.range.end);
+                if d.range.start >= range.end {
+                    d.range = Range::new(shift(d.range.start), shift(d.range.end));
+                } else if d.range.end > range.start {
+                    return false;
+                }
+                if let Some(anchor) = old.as_mut().and_then(|map| map.remove(&key)) {
+                    moved.insert((d.range.start, d.range.end), anchor);
+                }
+                true
+            });
+            self.anchors = old.map(|_| moved);
+        }
+    }
+
     fn retain_supported(&mut self, current: &TransactionAnchors) {
         let Some(previous) = &self.anchors else {
             return;
@@ -118,6 +174,7 @@ async fn transaction_anchors(
         let mut anchors = TransactionAnchors::new();
         let lines = al_syntax::SourceLines::new(source.as_bytes());
         let mut seen = std::collections::HashSet::new();
+        let mut overloads = std::collections::HashMap::new();
         for position in positions {
             let pos = al_syntax::types::SyntaxPosition {
                 line: position.line,
@@ -133,10 +190,21 @@ async fn transaction_anchors(
             if !seen.insert(procedure.id()) {
                 continue;
             }
-            let Some(sites) = al_insight::calls::procedure_effect_sites(procedure, &tree, &source)
+            let Some(mut sites) =
+                al_insight::calls::procedure_effect_sites(procedure, &tree, &source)
             else {
                 continue;
             };
+            if !sites.commits.is_empty() {
+                use al_analysis::queries::transaction_lint::CommitOverloads;
+                let scope =
+                    al_syntax::find_ancestor(procedure, |n| n.kind() == "object_declaration")
+                        .unwrap_or(tree.root_node());
+                overloads
+                    .entry(scope.id())
+                    .or_insert_with(|| CommitOverloads::in_object(scope, &source))
+                    .retain_builtin(scope, &mut sites);
+            }
             let is_try = sites
                 .attributes
                 .iter()
@@ -174,8 +242,6 @@ pub(crate) struct DiagnosticPublicationState {
     pub(crate) semantic_cache: std::sync::Arc<
         tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
     >,
-    pub(crate) transaction_cache:
-        Arc<tokio::sync::Mutex<std::collections::HashMap<Url, CachedTransactions>>>,
     pub(crate) published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
     pub(crate) session: LspSessionState,
     pub(crate) initial_pass: std::sync::Weak<StartupPass>,
@@ -917,6 +983,37 @@ async fn publish_workspace_and_collect(
             if session.is_cancelled() {
                 return false;
             }
+            // Only a complete project pass can replace the graph findings.
+            // Prepare local evidence before taking the per-report send lock.
+            let transactions = if !staged.without_transactions {
+                if let Some((text, _)) = &input.document {
+                    let findings: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| is_transaction(d))
+                        .cloned()
+                        .collect();
+                    let anchors = if findings.is_empty() {
+                        None
+                    } else {
+                        transaction_anchors(
+                            &workspace,
+                            &uri,
+                            text,
+                            findings.iter().map(|d| d.range.start).collect(),
+                        )
+                        .await
+                    };
+                    Some(CachedTransactions {
+                        diagnostics: findings,
+                        anchors,
+                        verified_buffer: Arc::downgrade(text),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut sent = workspace.diagnostic_publication.lock().await;
             if !project_scope(&workspace).await {
                 return false;
@@ -924,6 +1021,22 @@ async fn publish_workspace_and_collect(
             if !input.is_current(&workspace, &uri) {
                 tracing::debug!(uri = %uri, "project diagnostics: input changed after staging, skipped");
                 continue;
+            }
+            if let Some(transactions) = transactions {
+                let mut cache = session.transaction_cache.lock().await;
+                if !input.is_current(&workspace, &uri) {
+                    continue;
+                }
+                if workspace.generation_revision() == revision {
+                    if transactions.diagnostics.is_empty() {
+                        cache.remove(&uri);
+                    } else {
+                        cache.insert(uri.clone(), transactions);
+                    }
+                } else if !transactions.diagnostics.is_empty() || cache.contains_key(&uri) {
+                    // Another file can change a call path without changing this buffer.
+                    continue;
+                }
             }
             // A removed file can have an old compiler entry until the next
             // project analysis. Never resurrect diagnostics for that path.
@@ -1303,6 +1416,7 @@ async fn schedule_transaction_refresh(
         {
             return;
         }
+        let revision = workspace.generation_revision();
         let transaction: Vec<Diagnostic> =
             native_diagnostics_of(&workspace, &uri_task, NativePass::Transaction)
                 .await
@@ -1312,6 +1426,7 @@ async fn schedule_transaction_refresh(
         if state.session.is_cancelled()
             || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
             || state
+                .session
                 .transaction_cache
                 .lock()
                 .await
@@ -1336,7 +1451,7 @@ async fn schedule_transaction_refresh(
             &uri_task,
             &text,
             client_version,
-            FilePass::Transactions(native, transaction),
+            FilePass::Transactions(native, transaction, revision),
         )
         .await;
     }));
@@ -1349,7 +1464,7 @@ enum FilePass {
     Opened(Vec<Diagnostic>),
     Native(Vec<Diagnostic>),
     Compiler(Vec<Diagnostic>, Box<FileCompilation>),
-    Transactions(Vec<Diagnostic>, Vec<Diagnostic>),
+    Transactions(Vec<Diagnostic>, Vec<Diagnostic>, u64),
 }
 
 /// Publish `diagnostics` for `uri` only while the document still holds `text`
@@ -1376,13 +1491,14 @@ async fn publish_if_current(
         |findings: &[Diagnostic]| findings.iter().map(|d| d.range.start).collect::<Vec<_>>();
     let sites = match &pass {
         FilePass::Native(_) => state
+            .session
             .transaction_cache
             .lock()
             .await
             .get(uri)
             .map(|old| positions(&old.diagnostics))
             .unwrap_or_default(),
-        FilePass::Transactions(_, findings) => positions(findings),
+        FilePass::Transactions(_, findings, _) => positions(findings),
         _ => Vec::new(),
     };
     let anchors = if sites.is_empty() {
@@ -1416,9 +1532,12 @@ async fn publish_if_current(
         }
         FilePass::Native(native) => {
             if let Some(anchors) = anchors {
-                if let Some(old) = state.transaction_cache.lock().await.get_mut(uri) {
+                if let Some(old) = state.session.transaction_cache.lock().await.get_mut(uri) {
                     // A graph pass for this buffer may have replaced the list
                     // while we were checking the previous set of positions.
+                    if !snapshot_is_current(workspace, uri, text, client_version) {
+                        return false;
+                    }
                     if !old.verified_buffer.ptr_eq(&Arc::downgrade(text)) {
                         old.retain_supported(&anchors);
                     }
@@ -1444,8 +1563,14 @@ async fn publish_if_current(
             );
             native
         }
-        FilePass::Transactions(native, diagnostics) => {
-            state.transaction_cache.lock().await.insert(
+        FilePass::Transactions(native, diagnostics, revision) => {
+            let mut cache = state.session.transaction_cache.lock().await;
+            if workspace.generation_revision() != revision
+                || !snapshot_is_current(workspace, uri, text, client_version)
+            {
+                return false;
+            }
+            cache.insert(
                 uri.clone(),
                 CachedTransactions {
                     diagnostics,
@@ -1456,7 +1581,7 @@ async fn publish_if_current(
             native
         }
     };
-    let checked = if let Some(cached) = state.transaction_cache.lock().await.get(uri) {
+    let checked = if let Some(cached) = state.session.transaction_cache.lock().await.get(uri) {
         diagnostics.extend_from_slice(&cached.diagnostics);
         true
     } else {

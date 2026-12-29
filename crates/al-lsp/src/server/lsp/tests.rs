@@ -2933,7 +2933,8 @@ mod project_diagnostics_close_tests {
             ..Diagnostic::default()
         };
         server
-            .transaction_diagnostic_cache
+            .session
+            .transaction_cache
             .lock()
             .await
             .entry(uri.clone())

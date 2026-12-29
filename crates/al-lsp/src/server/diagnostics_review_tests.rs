@@ -244,6 +244,36 @@ async fn stale_transaction_scheduler_cannot_cancel_a_reopened_buffers_refresh() 
     assert_eq!(server.transaction_tasks.lock().await[&uri].id(), pending);
 }
 
+#[tokio::test]
+async fn an_old_transaction_pass_cannot_restore_a_changed_publishers_warning() {
+    let uri = Url::parse("file:///proj/Subscriber.al").unwrap();
+    let (service, _socket) = LspService::new(crate::server::AlLsp::new);
+    let server = service.inner();
+    open_file(server, &uri, BROKEN);
+    let text = server.workspace.documents.get_text_arc(&uri).unwrap();
+    let revision = server.workspace.generation_revision();
+    server.workspace.mark_generation_changed();
+    let state = server.diagnostic_publication_state();
+    assert!(
+        !publish_if_current(
+            &server.workspace,
+            &server.client,
+            &state,
+            &uri,
+            &text,
+            1,
+            FilePass::Transactions(vec![], vec![Diagnostic::default()], revision),
+        )
+        .await
+    );
+    assert!(!server
+        .session
+        .transaction_cache
+        .lock()
+        .await
+        .contains_key(&uri));
+}
+
 async fn file_compilation(server: &AlServer) -> FilePass {
     FilePass::Compiler(
         vec![],
