@@ -18,6 +18,7 @@ name = "al-explorer"
 path = "src/main.rs"
 
 [dependencies]
+al-analysis = { path = "../al-analysis", version = "0.1.0" }
 al-protocol = { path = "../al-protocol", version = "0.2.2" }
 # Native .app emission (pure Rust, no Microsoft alc) for `pack-native`.
 al-emit = { path = "../al-emit", version = "0.1.0" }

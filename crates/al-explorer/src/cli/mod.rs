@@ -31,6 +31,14 @@ pub fn run(cli: Cli) -> ExitCode {
     let fields = cli.projection_fields();
     commands::set_projection_override(cli.limit, cli.offset, fields, cli.scope.as_deref());
     let use_json = cli.json || cli.compact || !fields.is_empty();
+    if matches!(cli.command, Commands::FieldJourney { .. })
+        && (cli.ask_tenant || cli.tenant.is_some() || cli.purpose.is_some())
+    {
+        return commands::report_error(
+            "field-journey runs offline. Omit --tenant, --ask-tenant and --purpose.",
+            use_json,
+        );
+    }
     if matches!(cli.command, Commands::PackCompiled { .. })
         && (cli.ask_tenant || cli.tenant.is_some() || cli.purpose.is_some())
     {
@@ -191,6 +199,12 @@ pub fn run(cli: Cli) -> ExitCode {
         Commands::Definition { file, line, col } => {
             lsp::cmd_position_query("definition", &file, line, col, cli.json)
         }
+        Commands::FieldJourney {
+            file,
+            line,
+            col,
+            sources,
+        } => commands::journey::run(&file, line, col, &sources, cli.json),
         Commands::References { file, line, col } => {
             lsp::cmd_position_query("references", &file, line, col, cli.json)
         }

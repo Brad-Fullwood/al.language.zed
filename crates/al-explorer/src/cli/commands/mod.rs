@@ -1,6 +1,7 @@
 pub mod build;
 pub mod debug;
 pub mod insight;
+pub mod journey;
 pub mod lsp;
 mod response_contract;
 pub mod tenant_prompt;

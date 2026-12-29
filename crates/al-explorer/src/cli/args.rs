@@ -352,6 +352,21 @@ Examples:
         /// Column number (1-based)
         col: u32,
     },
+    /// Trace a declared table field offline in the supplied AL files only.
+    ///
+    /// Select the field name, using a 1-based line and UTF-16 column.
+    /// Reports static assignment, two-argument Record.Validate, read and
+    /// unknown sites. Dynamic targets and runtime flow are outside the scan.
+    #[command(
+        after_help = "Example: al-explorer field-journey Dispatch.al 8 18 Card.al List.al --json"
+    )]
+    FieldJourney {
+        file: std::path::PathBuf,
+        line: u32,
+        col: u32,
+        /// Additional AL source files to include in this search
+        sources: Vec<std::path::PathBuf>,
+    },
     /// Show signature help for function call at a position
     Signature {
         file: String,
