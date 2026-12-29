@@ -766,6 +766,80 @@ mod field_tests {
     }
 
     #[test]
+    fn contextual_field_names_bind_quoted_and_unquoted_writers() {
+        for name in ["Code", "Value", "Type"] {
+            let ws = Workspace::new();
+            let writer = open(
+                &ws,
+                "Writer",
+                &format!(
+                    r#"codeunit 50101 Writer {{
+    procedure Write(var D: Record Demo)
+    begin
+        D.{name} := 'A';
+        D."{name}" := 'B';
+    end;
+}}"#
+                ),
+            );
+            for declaration in [name.to_owned(), format!("\"{name}\"")] {
+                let table = open(
+                    &ws,
+                    "Table",
+                    &format!(
+                    "table 50100 Demo {{ fields {{\nfield(1; {declaration}; Code[20]) {{}}\n}} }}"
+                ),
+                );
+                let pos = Position {
+                    line: 1,
+                    character: 10,
+                };
+                let hits = find_implementations(&ws, &table, pos).unwrap();
+                assert_eq!(hits.len(), 2, "{declaration}: {hits:?}");
+                for (hit, line) in hits.iter().zip([3, 4]) {
+                    assert_eq!(hit.uri, writer);
+                    assert_eq!(
+                        hit.range.start,
+                        Position {
+                            line,
+                            character: 10
+                        }
+                    );
+                }
+                let refs = super::super::references::references(&ws, &table, pos, true).unwrap();
+                assert_eq!(refs.len(), 3, "{declaration}: {refs:?}");
+                // The type token in the same header must never start a field search.
+                let ty = Position {
+                    line: 1,
+                    character: 12 + declaration.len() as u32,
+                };
+                assert!(find_implementations(&ws, &table, ty)
+                    .unwrap_or_default()
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn unsaved_quoted_duplicate_blocks_both_field_declarations() {
+        let ws = Workspace::new();
+        open(&ws, "Writer", "codeunit 50101 Writer { procedure Write(var D: Record Demo) begin D.Code := 'A'; end; }");
+        let table = open(&ws, "Table", "table 50100 Demo { fields {\nfield(1; Code; Code[20]) {}\nfield(2; \"Code\"; Code[20]) {}\n} }");
+        for line in [2, 1] {
+            let hits = find_implementations(
+                &ws,
+                &table,
+                Position {
+                    line,
+                    character: 10,
+                },
+            )
+            .unwrap();
+            assert!(hits.is_empty(), "line {line}: {hits:?}");
+        }
+    }
+
+    #[test]
     fn field_writers_use_live_buffers_and_exact_utf16_ranges() {
         let ws = Workspace::new();
         let table = open(

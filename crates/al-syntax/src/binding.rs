@@ -151,6 +151,36 @@ pub fn is_identifier_occurrence(node: Node) -> bool {
     }
 }
 
+/// A field header is a flat token list. Contextual names such as Code
+/// and Value have no name wrapper there, unlike the member in D.Code.
+pub fn is_reference_name(node: Node, source: &[u8]) -> bool {
+    if is_identifier_occurrence(node) {
+        return true;
+    }
+    if !is_name_node(node) && node.kind() != "control_keyword" {
+        return false;
+    }
+    let Some(head) = node.parent().filter(|n| n.kind() == "parenthesized_block") else {
+        return false;
+    };
+    let Some(section) = head.parent().filter(|n| n.kind() == "object_section") else {
+        return false;
+    };
+    if !section_keyword(section, source).is_some_and(|word| word.is_identifier("field"))
+        || !ancestors(section)
+            .find(|n| n.kind() == "object_declaration")
+            .is_some_and(is_table)
+    {
+        return false;
+    }
+    let mut cursor = head.walk();
+    let mut parts = head.named_children(&mut cursor).filter(|n| !n.is_extra());
+    parts.next().is_some_and(|n| n.kind() == "integer")
+        && parts.next().is_some_and(|n| n.kind() == "semicolon")
+        && parts.next() == Some(node)
+        && parts.next().is_some_and(|n| n.kind() == "semicolon")
+}
+
 /// The widest name node with the span of `node`.
 pub fn outermost_name(mut node: Node) -> Node {
     while let Some(parent) = node.parent() {
