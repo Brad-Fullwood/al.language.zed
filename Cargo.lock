@@ -154,6 +154,7 @@ dependencies = [
 name = "al-explorer"
 version = "0.5.4"
 dependencies = [
+ "al-analysis",
  "al-bc",
  "al-compile",
  "al-emit",

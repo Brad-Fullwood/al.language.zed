@@ -221,6 +221,19 @@ Locals, assignments, loops, calls and arithmetic are unsupported in these
 predicates. Numeric procedures cannot call them. Default mode keeps predicates
 in typed AL.
 
+An Integer parameter can also use `in` with non-overlapping literal values
+and ascending ranges, as in `exit(Quantity in [2..5, 10]);`. A Boolean
+`exit` can join two tests with `and` or `or` when each test has its own
+parentheses. For example, with Integer parameters:
+
+```al
+exit((Qty > 0) and (Qty <= Available));
+exit((Status in [1,3..5]) or (Status = Override));
+```
+
+Use one expression per procedure exit. Strict mode rejects ungrouped
+operands, chains of three tests and compound `if` conditions.
+
 Strict mode also compiles explicit calls to unique `local` numeric procedures
 in the same codeunit. For example, `Round(Net(Amount, Discount) + Tax(Net(Amount, Discount)), 0.01)`
 can use Decimal helpers. Arguments must match the parameter types exactly.
@@ -287,6 +300,7 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 | `graph` | `--format json\|dot\|summary` (summary, the default, prints node and edge counts), global `--scope workspace\|packages\|all` | Insight graph export. The daemon exports every loaded package by default, and an explicit scope over 50000 nodes plus edges is refused with an error that names the size and the cap. Without `--scope`, a graph over the cap falls back to scope workspace, prints one stderr line with the counts and exits 0. An explicit `--scope all` over the cap keeps the error and exit 1. `--scope workspace` keeps the workspace's objects and the nodes one edge away |
 | `insight-stats` | | Node/edge counts |
 | `impact <symbol>` | `--table` | Who consumes this symbol/table |
+| `field-journey <file> <line> <col> [sources]...` | `--json` or `--compact` | [Trace one declared table field](#field-journey) in the supplied files offline |
 | `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery. `--table` alone gives the events the table publishes and the events with a `var` record of it, and with `--object` it keeps only the events with such a record. `--field` keeps events with a `var` record whose table has the field: the `--table` when one is given (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
 | `metrics <file>` or `metrics --all` | `--threshold-cyclomatic N --threshold-cognitive N` | Complexity |
 | `dead-code` | | Unused procedures/fields/subscribers (with confidence). Exit 1 on a medium or high confidence finding, exit 0 when all findings are low |
@@ -302,6 +316,22 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 | `audit-data` | | Data-classification audit |
 | `permission-audit` | | Permission-set coverage audit |
 | `profiler-hints [hotspots…]` | | Optimization hints for named hotspot procedures |
+
+### Field Journey
+
+Select the field name in its table declaration using a 1-based line and
+1-based UTF-16 column. Append any other AL files to search. From the repository
+root, trace `"Route Code"` in the [dispatch fixture](../../crates/al-explorer/tests/fixtures/Dispatch.al):
+
+```sh
+al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18
+al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18 --compact
+```
+
+The scan runs without a daemon or tenant. It reports assignments, writes via
+`Validate` and `ModifyAll`, reads and uncertain uses. It omits unresolved
+references and lists dynamic `RecordRef.Field` lookups separately because
+their targets are unknown. Subscriber labels do not establish execution order.
 
 ## Debug & profiling
 

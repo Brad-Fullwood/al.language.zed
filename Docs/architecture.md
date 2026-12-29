@@ -194,6 +194,7 @@ graph TD
   al_lsp --> al_publish
   al_lsp --> al_analysis
 
+  al_explorer --> al_analysis
   al_explorer --> al_protocol
   al_explorer --> al_types
   al_explorer --> al_emit

@@ -549,6 +549,14 @@ fn strict_order_quantity_packages_only_the_generated_predicate() {
             // OrderQuantityCanary
             exit(Quantity in [2..5, 10]);
         end;
+        procedure CanShip(Qty: Integer; Available: Integer): Boolean
+        begin
+            exit((Qty > 0) and (Qty <= Available));
+        end;
+        procedure Allowed(Status: Integer; Override: Integer): Boolean
+        begin
+            exit((Status in [1,3..5]) or (Status = Override));
+        end;
     }";
     let args = ["pack-compiled", "--require-bytecode", "--json"];
     for invalid in ["5..2", "2..Quantity", "2..5, 5", "2..5, 2147483648"] {
@@ -556,14 +564,28 @@ fn strict_order_quantity_packages_only_the_generated_predicate() {
         failure(root, &args, "compiledEmissionFailed");
         assert!(!root.join("output").exists());
     }
+    for invalid in [
+        "Qty > 0 and (Qty <= Available)",
+        "(Qty > 0) and (Qty div Available = 1)",
+        "(Qty > 0) or (Qty < )",
+    ] {
+        fs::write(
+            &file,
+            source.replace("(Qty > 0) and (Qty <= Available)", invalid),
+        )
+        .unwrap();
+        failure(root, &args, "compiledEmissionFailed");
+        assert!(!root.join("output").exists());
+    }
     fs::write(&file, source).unwrap();
     let built = run(root, &args);
     assert!(built.status.success(), "{built:?}");
     let result: Value = serde_json::from_slice(&built.stdout).unwrap();
-    assert_eq!(result["bytecodeProcedures"], 1);
+    assert_eq!(result["bytecodeProcedures"], 3);
     assert_eq!(result["typedProcedures"], 0);
     let bytes = fs::read(root.join(result["appPath"].as_str().unwrap())).unwrap();
     let app = al_symbols::app_reader::read_app_bytes(&bytes).unwrap();
+    assert_eq!(app.objects[0].methods.len(), 3);
     let method = &app.objects[0].methods[0];
     assert_eq!(method.name, "Eligible");
     assert_eq!(method.return_type.as_deref(), Some("Boolean"));
@@ -579,7 +601,16 @@ fn strict_order_quantity_packages_only_the_generated_predicate() {
             .split_whitespace()
             .collect::<String>()
             .to_ascii_lowercase();
-        for marker in ["orderquantitycanary", "quantityin[", "[2..5,10]"] {
+        for marker in [
+            "orderquantitycanary",
+            "quantityin[",
+            "[2..5,10]",
+            "qty>0",
+            "qty<=available",
+            "statusin[",
+            "status=override",
+            "[1,3..5]",
+        ] {
             assert!(!compact.contains(marker), "{marker} in {}", entry.name);
         }
         if entry.name.ends_with(".al") {

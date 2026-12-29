@@ -1,0 +1,357 @@
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const DEMO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/Dispatch.al");
+
+fn reported_file(site: &Value) -> PathBuf {
+    Path::new(site["file"].as_str().unwrap())
+        .canonicalize()
+        .unwrap()
+}
+
+fn run(args: &[&str]) -> Output {
+    let scratch = tempfile::tempdir().unwrap();
+    Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .current_dir(scratch.path())
+        .args(["field-journey", DEMO])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn bound_dispatch_sites_only() {
+    let output = run(&["8", "18", "--compact"]);
+    assert!(output.status.success(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let sites = json["sites"].as_array().unwrap();
+    assert_eq!(
+        sites
+            .iter()
+            .map(|s| (
+                s["line"].as_u64().unwrap(),
+                s["column"].as_u64().unwrap(),
+                s["kind"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (8, 18, "declaration"),
+            (17, 18, "assignment"),
+            (29, 27, "validate"),
+            (60, 34, "read"),
+            (87, 40, "read"),
+            (102, 27, "unknown")
+        ],
+        "{json}"
+    );
+    assert_eq!(json["dynamic_lookups"].as_array().unwrap().len(), 1);
+    assert_eq!(json["dynamic_lookups"][0]["line"], 39);
+    assert_eq!(sites[2]["subscriber"], true);
+    assert_eq!(sites[2]["procedure"], "ApplyOverride");
+    assert_eq!(sites[3]["object"], "page Demo Dispatch Card");
+    assert_eq!(sites[4]["object"], "report Demo Dispatch List");
+    assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 1);
+    let text = run(&["8", "21"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("ApplyOverride [subscriber]") && text.contains("Dispatch.al:29:27"),
+        "{text}"
+    );
+}
+
+#[test]
+fn equivalent_paths_share_one_declaration_but_a_second_file_is_ambiguous() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("Dispatch #1.al");
+    let other = root.path().join("Other.al");
+    std::fs::copy(DEMO, &file).unwrap();
+    std::fs::copy(DEMO, &other).unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    // On Windows canonicalize supplies a verbatim path alongside the relative one.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_al-explorer"));
+    command
+        .current_dir(root.path())
+        .args([
+            "field-journey",
+            "sub/../Dispatch #1.al",
+            "8",
+            "18",
+            "--json",
+        ])
+        .arg(file.canonicalize().unwrap());
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let sites = json["sites"].as_array().unwrap();
+    let lookups = json["dynamic_lookups"].as_array().unwrap();
+    assert_eq!(sites.len(), 6);
+    assert_eq!(lookups.len(), 1);
+    let expected = file.canonicalize().unwrap();
+    for location in sites.iter().chain(lookups) {
+        assert_eq!(reported_file(location), expected, "{location}");
+    }
+
+    let output = command.arg(other).output().unwrap();
+    assert!(!output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error"], "Ambiguous or missing table Demo Dispatch");
+}
+
+#[test]
+fn refuse_unresolved_or_ambiguous_selections() {
+    let scratch = tempfile::tempdir().unwrap();
+    let other = scratch.path().join("Duplicate.al");
+    std::fs::write(
+        &other,
+        r#"table 50200 "Demo Dispatch" { fields { field(1; X; Integer) { } } }"#,
+    )
+    .unwrap();
+    for args in [
+        &["17", "18", "--json"][..],
+        &["0", "18", "--json"],
+        &["8", "18", other.to_str().unwrap(), "--json"],
+        &["8", "18", "--ask-tenant", "--json"],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].is_string());
+    }
+}
+
+#[test]
+fn explicit_source_set_with_utf16_and_an_unresolved_receiver() {
+    let scratch = tempfile::tempdir().unwrap();
+    let extra = scratch.path().join("Extra.al");
+    let source = r#"codeunit 50201 Extra
+{
+    procedure CopyValue(D: Record "Demo Dispatch"; Other: Record Missing)
+    var
+        Route: Code[10];
+    begin
+        /* 🚚 */ Route := D."Route Code";
+        Other."Route Code" := 'NO';
+    end;
+}"#;
+    std::fs::write(&extra, source).unwrap();
+    let path = extra.to_str().unwrap();
+    let output = run(&["8", "18", path, path, "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let sites = json["sites"].as_array().unwrap();
+    let expected = extra.canonicalize().unwrap();
+    let extra_sites = sites
+        .iter()
+        .filter(|s| reported_file(s) == expected)
+        .collect::<Vec<_>>();
+    assert_eq!(extra_sites.len(), 1, "{json}");
+    assert_eq!(extra_sites[0]["kind"], "read");
+    assert_eq!(extra_sites[0]["line"], 7);
+    assert_eq!(
+        extra_sites[0]["column"],
+        "        /* 🚚 */ Route := D.".encode_utf16().count() + 1
+    );
+}
+
+#[test]
+fn validate_value_is_a_read_even_when_the_destination_has_the_same_name() {
+    let scratch = tempfile::tempdir().unwrap();
+    let extra = scratch.path().join("Copy.al");
+    std::fs::write(
+        &extra,
+        r#"codeunit 50211 Extra {
+    procedure CopyValue(D: Record "Demo Dispatch"; O: Record "Other Dispatch")
+    begin
+        O.Validate("Route Code", D."Route Code");
+        D.Validate("Route Code", D."Route Code");
+        D.SetRange("Route Code", 'ROAD');
+    end;
+}"#,
+    )
+    .unwrap();
+    let path = extra.to_str().unwrap();
+    let output = run(&["8", "18", path, "--json"]);
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected = extra.canonicalize().unwrap();
+    let uses = json["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| reported_file(s) == expected)
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(uses, ["read", "validate", "read", "unknown"]);
+}
+
+fn probe(body: &str, name: &str) -> Vec<String> {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("Table.al");
+    let usage = root.path().join("Usage.al");
+    let src = format!(
+        "namespace Shipping;\ntable 50300 Dispatch {{ fields {{ field(1; {name}; Integer) {{ }} }} {} }}",
+        body.strip_prefix("inside:").unwrap_or("")
+    );
+    std::fs::write(&table, src.replace("Status; Integer", "Status; Option")).unwrap();
+    std::fs::write(
+        &usage,
+        if body.starts_with("inside:") {
+            ""
+        } else {
+            body
+        },
+    )
+    .unwrap();
+    let col = src.lines().nth(1).unwrap().find(name).unwrap() + 1;
+    let out = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .arg("field-journey")
+        .arg(table)
+        .arg("2")
+        .arg(col.to_string())
+        .arg(usage)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    json["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap().to_owned())
+        .filter(|k| k != "declaration")
+        .collect()
+}
+
+#[test]
+fn dataitem_namespace() {
+    let report = r#"report 50301 R { dataset { dataitem(D; Other.Dispatch) {
+        column(Shown; D.Qty) { }
+        column(Bare; Qty) { }
+        trigger OnAfterGetRecord() begin D.Qty := 1; D.Validate(Qty, 2); end;
+    } }
+        trigger OnPostReport() begin with D do Qty := 1; end;
+    }"#;
+    assert_eq!(probe(report, "Qty"), Vec::<String>::new());
+    let report = &report.replace("D.Validate", "D /* receiver */ .Validate");
+    assert_eq!(
+        probe(&report.replace("Other.", "Shipping."), "Qty"),
+        ["read", "read", "assignment", "validate", "assignment"]
+    );
+}
+
+#[test]
+fn missing_inner_receiver_does_not_bind_the_outer_record() {
+    let body = "codeunit 50301 C { procedure P(D: Record Dispatch) begin with D do with M do Qty := 2; end; }";
+    assert_eq!(probe(body, "Qty"), Vec::<String>::new());
+}
+
+#[test]
+fn local_record_in_a_namesake_dataitem_keeps_its_own_namespace() {
+    let report = r#"report 50301 R { dataset { dataitem(D; Other.Dispatch) {
+        trigger OnAfterGetRecord()
+        var
+            Ship: Record Shipping.Dispatch;
+        begin
+            Ship.Qty := 1;
+        end;
+    } } }"#;
+    assert_eq!(probe(report, "Qty"), ["assignment"]);
+}
+
+#[test]
+fn missing_inner_record() {
+    let body = "codeunit 50301 C { procedure P(D: Record Dispatch; M: Record Partner) begin with D do with M do Qty := 2; end; }";
+    assert!(probe(body, "Qty").is_empty());
+    let known =
+        format!("{body} table 50302 Partner {{ fields {{ field(2; Other; Integer) {{ }} }} }}");
+    assert_eq!(probe(&known, "Qty"), ["assignment"]);
+}
+
+#[test]
+fn option_constant() {
+    assert_eq!(
+        probe(
+            "codeunit 50301 C { procedure P(D: Record Dispatch) begin D.Status := D.Status::Open; D.Validate(Status, D.Status::Open); end; }",
+            "Status"
+        ),
+        ["assignment", "validate"]
+    );
+}
+
+#[test]
+fn proven_value_calls() {
+    assert_eq!(
+        probe(
+            "codeunit 50301 C { procedure P(D: Record Dispatch) begin Format(D.Qty); D.Validate(Qty, Abs(D.Qty)); D.ModifyAll(Qty, 50); Mutate(D.Qty); end; procedure Mutate(var V: Integer) begin end; }",
+            "Qty"
+        ),
+        ["read", "validate", "read", "modifyAll", "unknown"]
+    );
+}
+
+#[test]
+fn implicit_validate() {
+    assert_eq!(
+        probe("inside:procedure P() begin Validate(Qty, 2); end;", "Qty"),
+        ["validate"]
+    );
+}
+
+#[test]
+fn commented_receiver() {
+    assert_eq!(
+        probe(
+            "codeunit 50301 C { procedure P(D: Record Dispatch) begin D /* comment */ .Validate(Qty, 2); end; }",
+            "Qty"
+        ),
+        ["validate"]
+    );
+}
+
+#[test]
+fn shadowed_validate() {
+    for receiver in ["", "D."] {
+        let src = format!(
+            "inside:procedure P(D: Record Dispatch) begin {receiver}Validate(Qty, 2); end; procedure Validate(var Q: Integer; V: Integer) begin end;"
+        );
+        assert!(!probe(&src, "Qty").iter().any(|k| k == "validate"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_json_path() {
+    use al_analysis::queries::references::journey::field_journey;
+    use al_explorer::cli::commands::report_error;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::ExitCode;
+
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(std::ffi::OsStr::from_bytes(b"Bad\xff.al"));
+
+    // macOS can reject the directory entry before the CLI sees it. Exercise
+    // the same result and JSON error reporting on every Unix filesystem.
+    let mut journey = field_journey(Path::new(DEMO), 8, 18, &[]).unwrap();
+    journey.sites[0].file = file.clone();
+    let error = serde_json::to_string_pretty(&journey).unwrap_err();
+    assert!(error.to_string().contains("invalid UTF-8"), "{error}");
+    let message = format!("Cannot encode field journey: {error}");
+    assert_eq!(report_error(&message, true), ExitCode::FAILURE);
+
+    match std::fs::copy(DEMO, &file) {
+        Ok(_) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => return,
+        Err(e) => panic!("Could not copy fixture: {e}"),
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .arg("field-journey")
+        .arg(file)
+        .args(["8", "18", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"],
+        message
+    );
+}
