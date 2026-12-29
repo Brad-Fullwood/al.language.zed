@@ -642,6 +642,47 @@ impl<'a> Program<'a> {
         Some(Jump)
     }
 
+    fn predicate_exit(&mut self, value: Node<'_>) -> Option<()> {
+        // The grammar flattens infix operators. Only join two complete,
+        // parenthesised comparisons so no precedence needs to be inferred.
+        let grouped = |operand| {
+            let group = only(only(only(operand)?)?)?;
+            let inner = only(group)?;
+            (group.kind() == "parenthesized_expression"
+                && inner.kind() == "expression"
+                && inner.named_child_count() == 3)
+                .then_some(operand)
+        };
+        let mut on_false = None;
+        let test = match children(value).as_slice() {
+            [lhs, op, rhs]
+                if self.text(*op).eq_ignore_ascii_case("and")
+                    || self.text(*op).eq_ignore_ascii_case("or") =>
+            {
+                // Both leaves use the same total, read-only subset. An OR
+                // hit returns immediately. An AND miss shares the final false.
+                let left = self.comparison(grouped(*lhs)?)?;
+                let branch = self.code.len();
+                if self.text(*op).eq_ignore_ascii_case("or") {
+                    self.code
+                        .extend([(left, branch as i32 + 3), (ReturnTrue, 0)]);
+                } else {
+                    self.code.push((left, 0));
+                    on_false = Some(branch);
+                }
+                self.comparison(grouped(*rhs)?)?
+            }
+            _ => self.comparison(value)?,
+        };
+        let target = self.code.len() as i32 + 3;
+        if let Some(branch) = on_false {
+            self.code[branch].1 = target;
+        }
+        self.code
+            .extend([(test, target), (ReturnTrue, 0), (ReturnFalse, 0)]);
+        Some(())
+    }
+
     fn comparison(&mut self, mut expr: Node<'_>) -> Option<Op> {
         // Peel only wrappers around a whole predicate. In particular, the
         // NOT in "not A < B" belongs to A and must fail the operand checks.
@@ -758,12 +799,7 @@ impl<'a> Program<'a> {
                         self.code.push((ReturnFalse, 0));
                         return Some(());
                     }
-                    // Comparisons pop both operands and jump on false.
-                    // Neither exit puts a Boolean into a numeric cell.
-                    let test = self.comparison(value)?;
-                    let on_false = self.code.len() as i32 + 3;
-                    self.code
-                        .extend([(test, on_false), (ReturnTrue, 0), (ReturnFalse, 0)]);
+                    self.predicate_exit(value)?;
                 } else {
                     self.expression(&[value], 0)?;
                     self.code.push((Return, 0));
@@ -1317,6 +1353,18 @@ mod tests {
                     }
                 }
                 let membership = |inputs, body, expected| verify_modes("Integer", inputs, body, expected, true);
+                // Both truth tables, including the zero and stock boundaries.
+                let stock = "exit((Quantity > 0) AnD (Quantity <= Minimum))";
+                verify("Integer", ["0", "1", "2"], stock, [false, true, false]);
+                verify("Integer", ["0", "-1", "1"], stock, [false, false, false]);
+                verify("Decimal", ["0.001", "0.002", "0.003"], stock, [true, true, false]);
+                let allowed = "exit((Quantity in [1,3..5]) OR (Quantity = Minimum))";
+                membership(["1", "2", "3"], allowed, [true, true, true]);
+                membership(["2", "5", "6"], allowed, [false, true, false]);
+                membership(["-2147483647", "0", "2147483647"],
+                    "exit((Quantity < Minimum) or (Quantity in [2147483647]))", [true, false, true]);
+                membership(["1", "2", "3"],
+                    "exit((Quantity in [1..2]) and (Quantity in [2..3]))", [false, true, false]);
                 let order = "exit(Quantity in [2..5, 10])";
                 membership(["1", "2", "3"], order, [false, true, true]);
                 membership(["4", "5", "6"], order, [true, true, false]);
@@ -1478,6 +1526,51 @@ mod tests {
             r#"if "True" = false then exit("True" = "False")"#,
         ] {
             assert!(compile(body).is_err(), "accepted {body}");
+        }
+    }
+
+    #[test]
+    fn strict_compound_exits_require_two_grouped_total_tests() {
+        let accepts = |condition: &str| {
+            let unit = format!(
+                "codeunit 50100 Probe {{
+                procedure Eligible(A: Integer; B: Integer): Boolean begin exit({condition}); end;
+            }}"
+            );
+            compile_unit(&unit, &mut ProcedureCounts::default(), true).is_ok()
+        };
+        for condition in [
+            "A > 0 and B > 0",
+            "(A > 0) and B > 0",
+            "A > 0 or (B > 0)",
+            "(A > 0) xor (B > 0)",
+            "(A > 0) and (B > 0) or (A = B)",
+            "((A > 0) and (B > 0)) or (A = B)",
+            "(A > 0) and (not (B > 0))",
+            "(A > 0) or (B div A > 0)",
+            "(A + 1 > 0) and (B > 0)",
+            "(A > 0) or (Check(B) > 0)",
+            "(A > 0) and (Unknown = B)",
+            "(A in [5..1]) or (A = B)",
+            "(A > 0) or (B in [1,])",
+            "(A > 0) or (B = )",
+        ] {
+            assert!(!accepts(condition), "{condition}");
+        }
+        // 169 singletons, two miss jumps and three returns fill all 512
+        // instructions for OR. AND saves one return.
+        let left = (0..85).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        for (count, fits) in [(84, true), (85, false)] {
+            let list = (0..count)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            for op in ["and", "or"] {
+                assert_eq!(
+                    accepts(&format!("(A in [{left}]) {op} (B in [{list}])")),
+                    fits
+                );
+            }
         }
     }
 
