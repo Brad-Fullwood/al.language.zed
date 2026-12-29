@@ -19,8 +19,21 @@ struct Row {
     href: String,
 }
 
+fn encoded_href(relative: &str) -> String {
+    let mut href = String::from("./");
+    for byte in relative.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/%".contains(&byte) {
+            href.push(byte as char);
+        } else {
+            write!(href, "%{byte:02X}").unwrap();
+        }
+    }
+    href
+}
+
 fn row(
     base: &Url,
+    canonical: Option<&Url>,
     file: &Path,
     line: u32,
     column: u32,
@@ -32,23 +45,29 @@ fn row(
     let relative = base
         .make_relative(&target)
         .ok_or("Sources must share a local volume")?;
-    let mut href = String::from("./");
-    for byte in relative.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/%".contains(&byte) {
-            href.push(byte as char);
-        } else {
-            write!(href, "%{byte:02X}").unwrap();
-        }
-    }
-    if base
-        .join(&href)
-        .ok()
-        .and_then(|url| url.to_file_path().ok())
-        .as_deref()
-        != Some(file)
-    {
-        return Err("Cannot link this source relative to the declaration");
-    }
+    // make_relative compares URL segments literally, including Windows short
+    // names and case. Only shorten a link if a viewer following it from the
+    // entered URL (resolving ".." before symlinks) reaches the indexed file.
+    let shorter = canonical
+        .and_then(|dir| dir.make_relative(&target))
+        .filter(|path| path.len() < relative.len());
+    let (relative, mut href) = shorter
+        .into_iter()
+        .chain([relative])
+        .find_map(|path| {
+            let href = encoded_href(&path);
+            let resolved = base.join(&href).ok()?.to_file_path().ok()?;
+            if resolved != file {
+                // Round-trip the canonical path through Url like the indexer
+                // to handle Windows verbatim drive and UNC prefixes.
+                let actual = Url::from_file_path(resolved.canonicalize().ok()?).ok()?;
+                if actual != target {
+                    return None;
+                }
+            }
+            Some((path, href))
+        })
+        .ok_or("Cannot link this source relative to the declaration")?;
     write!(href, "#L{line}C{column}").unwrap();
     // Use the original path components for human-readable labels, including
     // parent directories when two files have the same name.
@@ -118,6 +137,12 @@ pub(crate) fn render(
     let base = Url::from_directory_path(directory).map_err(|_| "Invalid declaration path")?;
     // from_directory_path preserves ".." on Unix. Parse as a viewer would.
     let base = Url::parse(base.as_str()).map_err(|_| "Invalid declaration path")?;
+    let canonical = base
+        .to_file_path()
+        .ok()
+        .and_then(|path| path.canonicalize().ok())
+        .and_then(|path| Url::from_directory_path(path).ok())
+        .filter(|dir| dir != &base);
     let title = escape(
         &format!("{}.{}", journey.table, journey.field),
         format == Format::Markdown,
@@ -131,7 +156,14 @@ pub(crate) fn render(
         if site.subscriber {
             label.push_str(" [subscriber]");
         }
-        rows.push(row(&base, &site.file, site.line, site.column, label)?);
+        rows.push(row(
+            &base,
+            canonical.as_ref(),
+            &site.file,
+            site.line,
+            site.column,
+            label,
+        )?);
     }
     if !journey.sites.iter().any(|s| s.kind == "declaration") {
         return Err("Missing field declaration");
@@ -140,6 +172,7 @@ pub(crate) fn render(
     for lookup in &journey.dynamic_lookups {
         rows.push(row(
             &base,
+            canonical.as_ref(),
             &lookup.file,
             lookup.line,
             lookup.column,

@@ -423,16 +423,9 @@ fn exports_reject_conflicts_and_invalid_selections() {
     }
 }
 
-#[test]
-fn links_are_relative_to_the_declaration_even_from_another_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    let tables = dir.path().join("Tables");
-    std::fs::create_dir(&tables).unwrap();
-    let file = tables.join("Dispatch.al");
-    std::fs::copy(DEMO, &file).unwrap();
-    let extra = dir.path().join("Café #2.al");
+fn write_extra_reference(extra: &Path) {
     std::fs::write(
-        &extra,
+        extra,
         r#"codeunit 50212 Extra
 {
     procedure CopyValue(D: Record "Demo Dispatch")
@@ -442,6 +435,17 @@ fn links_are_relative_to_the_declaration_even_from_another_directory() {
 }"#,
     )
     .unwrap();
+}
+
+#[test]
+fn links_are_relative_to_the_declaration_even_from_another_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let tables = dir.path().join("Tables");
+    std::fs::create_dir(&tables).unwrap();
+    let file = tables.join("Dispatch.al");
+    std::fs::copy(DEMO, &file).unwrap();
+    let extra = dir.path().join("Café #2.al");
+    write_extra_reference(&extra);
     let out = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
         .current_dir(dir.path())
         .args([
@@ -514,6 +518,40 @@ fn export_beside_symlinked_directory_uses_the_entered_url() {
                 doc.matches("./../Project/Tables/Dispatch.al#L").count(),
                 7,
                 "{doc}"
+            );
+        }
+    }
+}
+
+#[test]
+fn export_keeps_links_short_through_an_alternate_ancestor_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("Project");
+    std::fs::create_dir_all(project.join("Tables")).unwrap();
+    let source = project.join("Tables/Dispatch.al");
+    std::fs::copy(DEMO, &source).unwrap();
+    let extra = project.join("Café #2.al");
+    write_extra_reference(&extra);
+    // Model a Windows case alias on Unix without requiring a case-insensitive mount.
+    #[cfg(unix)]
+    if !root.join("PROJECT").exists() {
+        std::os::unix::fs::symlink("Project", root.join("PROJECT")).unwrap();
+    }
+    let input = "PROJECT/Tables/Dispatch.al";
+    let base = url::Url::from_directory_path(root.join("PROJECT/Tables")).unwrap();
+    for flag in ["--markdown", "--svg", "--html"] {
+        let doc = export_from(root, input, &["PROJECT/Café #2.al"], flag);
+        assert_eq!(doc.matches("./Dispatch.al#L").count(), 7);
+        for (link, target) in [
+            ("./Dispatch.al#L8C18", &source),
+            ("./../Caf%C3%A9%20%232.al#L5C11", &extra),
+        ] {
+            assert!(doc.contains(link), "{doc}");
+            let resolved = base.join(link).unwrap().to_file_path().unwrap();
+            assert_eq!(
+                resolved.canonicalize().unwrap(),
+                target.canonicalize().unwrap()
             );
         }
     }
