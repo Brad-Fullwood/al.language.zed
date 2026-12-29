@@ -131,6 +131,44 @@ fn failed_symbols_do_not_hide_a_usable_copy() {
     assert!(report(dir.path()).get("dependencyIssues").is_none());
 }
 
+#[test]
+fn insufficient_winner_points_to_a_failed_candidate_that_could_meet_the_minimum() {
+    for (good, failed) in [("a.app", "b.app"), ("b.app", "a.app")] {
+        let dir = fixture(vec![dependency(LIB, "3.0.0.0")]);
+        let cache = dir.path().join("Consumer/cache");
+        package(&cache.join(good), LIB, "2.0.0.0");
+        package_with_symbols(&cache.join(failed), LIB, "3.0", b"private failure detail");
+        let project = report(dir.path());
+        let issue = &project["dependencyIssues"][0];
+        assert_eq!(issue["status"], "unresolved");
+        assert!(issue["advice"].as_str().unwrap().contains(failed));
+        assert!(!project.to_string().contains("private failure detail"));
+    }
+}
+
+#[test]
+fn insufficient_winner_distinguishes_old_and_unverifiable_failures() {
+    for (version, expected) in [("2.9", "incompatible"), ("preview", "unresolved")] {
+        let dir = fixture(vec![dependency(LIB, "3.0.0.0")]);
+        let cache = dir.path().join("Consumer/cache");
+        package(&cache.join("good.app"), LIB, "2.0");
+        package_with_symbols(
+            &cache.join("failed.app"),
+            LIB,
+            version,
+            b"private failure detail",
+        );
+        let project = report(dir.path());
+        let issue = &project["dependencyIssues"][0];
+        assert_eq!(issue["status"], expected);
+        assert_eq!(
+            issue["advice"].as_str().unwrap().contains("failed.app"),
+            expected == "unresolved"
+        );
+        assert!(!project.to_string().contains("private failure detail"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn doctor_uses_the_loaded_winner_even_when_versions_do_not_compare() {
     for (first, second) in [("preview", "28.0.0.0"), ("28.0.0.0", "preview")] {

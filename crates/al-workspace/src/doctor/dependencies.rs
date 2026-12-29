@@ -119,6 +119,19 @@ pub(super) fn issues(workspace: &Workspace, project: &AlProject) -> Vec<Dependen
                 .iter()
                 .find(|(_, v, path)| *v == pkg.version && !failed.contains(*path))
         });
+        // A working copy takes precedence. If it is too old, distinguish a
+        // failed update from a cache containing only older versions.
+        let blocking_failure = candidates
+            .iter()
+            .filter(|(_, _, path)| failed.contains(*path))
+            .filter(|(_, v, _)| {
+                selected.is_none_or(|(_, loaded, _)| {
+                    numeric(loaded)
+                        && !version_at_least(loaded, &dep.version)
+                        && (!numeric(v) || version_at_least(v, &dep.version))
+                })
+            })
+            .min_by_key(|(_, v, _)| !numeric(v) || !version_at_least(v, &dep.version));
         let (status, advice) = if !valid {
             (
                 "unresolved",
@@ -128,6 +141,14 @@ pub(super) fn issues(workspace: &Workspace, project: &AlProject) -> Vec<Dependen
             (
                 "ambiguous",
                 "Multiple indexed projects declare this app ID. Check their app.json files.".into(),
+            )
+        } else if let Some((_, _, path)) = blocking_failure {
+            (
+                "unresolved",
+                format!(
+                    "Could not load symbols from {}. Check or replace this package.",
+                    path.display()
+                ),
             )
         } else if let Some((_, version, path)) = selected {
             if !numeric(version) {
@@ -160,17 +181,6 @@ pub(super) fn issues(workspace: &Workspace, project: &AlProject) -> Vec<Dependen
                 }
                 ("ambiguous",format!("Several packages share version {version}. {} comes first. Check the symbol folder order.",path.display()))
             }
-        } else if let Some((_, _, path)) = candidates
-            .iter()
-            .find(|(_, _, path)| failed.contains(*path))
-        {
-            (
-                "unresolved",
-                format!(
-                    "Could not load symbols from {}. Check or replace this package.",
-                    path.display()
-                ),
-            )
         } else if let Some((_, _, path)) = candidates.first() {
             (
                 "unresolved",
