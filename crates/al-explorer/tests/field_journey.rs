@@ -523,6 +523,87 @@ fn export_beside_symlinked_directory_uses_the_entered_url() {
     }
 }
 
+fn source_links<'a>(doc: &'a str, flag: &str) -> Vec<&'a str> {
+    let (start, end) = if flag == "--markdown" {
+        ("](", ')')
+    } else {
+        ("href=\"", '"')
+    };
+    doc.split(start)
+        .skip(1)
+        .map(|part| part.split_once(end).unwrap().0)
+        .filter(|link| !link.starts_with('#'))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn export_rebases_nested_alias_without_disclosing_profile() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("PrivateProfile");
+    std::fs::create_dir_all(profile.join("Project/Sources")).unwrap();
+    std::fs::create_dir_all(profile.join("Project/Tables")).unwrap();
+    std::fs::create_dir(profile.join("Tables")).unwrap();
+    let source = profile.join("Project/Tables/Dispatch.al");
+    std::fs::copy(DEMO, &source).unwrap();
+    std::fs::write(profile.join("Tables/Dispatch.al"), "// namesake").unwrap();
+    symlink("PrivateProfile", root.join("EnteredProfile")).unwrap();
+    symlink("Project/Sources", profile.join("Alias")).unwrap();
+    symlink("../Tables/Dispatch.al", profile.join("Alias/Dispatch.al")).unwrap();
+    let base = url::Url::from_directory_path(root.join("EnteredProfile/Alias")).unwrap();
+    for flag in ["--markdown", "--html", "--svg"] {
+        let doc = export_from(root, "EnteredProfile/Alias/Dispatch.al", &[], flag);
+        assert!(!doc.contains("Profile"), "{doc}");
+        let links = source_links(&doc, flag);
+        assert_eq!(links.len(), 7);
+        for link in links {
+            assert_eq!(
+                link.split_once('#').unwrap().0,
+                "./../Project/Tables/Dispatch.al"
+            );
+            let resolved = base.join(link).unwrap().to_file_path().unwrap();
+            assert_eq!(
+                resolved.canonicalize().unwrap(),
+                source.canonicalize().unwrap()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn export_refuses_to_disclose_an_external_source_but_json_keeps_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("App")).unwrap();
+    std::fs::write(root.join("App/app.json"), "{}").unwrap();
+    let source = root.join("PrivateProfile.al");
+    std::fs::copy(DEMO, &source).unwrap();
+    std::os::unix::fs::symlink("../PrivateProfile.al", root.join("App/Dispatch.al")).unwrap();
+    let invoke = |flag| {
+        Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+            .current_dir(root)
+            .args(["field-journey", "App/Dispatch.al", "8", "18", flag])
+            .output()
+            .unwrap()
+    };
+    for flag in ["--markdown", "--html", "--svg"] {
+        let output = invoke(flag);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("PrivateProfile"));
+    }
+    let output = invoke("--json");
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        reported_file(&report["sites"][0]),
+        source.canonicalize().unwrap()
+    );
+}
+
 #[test]
 fn export_keeps_links_short_through_an_alternate_ancestor_spelling() {
     let dir = tempfile::tempdir().unwrap();
@@ -543,11 +624,16 @@ fn export_keeps_links_short_through_an_alternate_ancestor_spelling() {
     for flag in ["--markdown", "--svg", "--html"] {
         let doc = export_from(root, input, &["PROJECT/Café #2.al"], flag);
         assert_eq!(doc.matches("./Dispatch.al#L").count(), 7);
-        for (link, target) in [
-            ("./Dispatch.al#L8C18", &source),
-            ("./../Caf%C3%A9%20%232.al#L5C11", &extra),
-        ] {
-            assert!(doc.contains(link), "{doc}");
+        let links = source_links(&doc, flag);
+        assert_eq!(links.len(), 8);
+        assert!(links.contains(&"./Dispatch.al#L8C18"));
+        assert!(links.contains(&"./../Caf%C3%A9%20%232.al#L5C11"));
+        for link in links {
+            let target = match link.split_once('#').unwrap().0 {
+                "./Dispatch.al" => &source,
+                "./../Caf%C3%A9%20%232.al" => &extra,
+                _ => panic!("unexpected source link: {link}"),
+            };
             let resolved = base.join(link).unwrap().to_file_path().unwrap();
             assert_eq!(
                 resolved.canonicalize().unwrap(),

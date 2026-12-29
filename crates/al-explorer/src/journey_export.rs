@@ -31,35 +31,50 @@ fn encoded_href(relative: &str) -> String {
     href
 }
 
+// Viewers remove ".." before following symlinks. Resolve each entered
+// ancestor independently: the parent of a symlink target can be unrelated.
+// The nearest manifest or working directory bounds a loose source tree.
+fn export_ancestors(base: &Url) -> Result<Vec<Url>, &'static str> {
+    let directory = base
+        .to_file_path()
+        .map_err(|_| "Invalid declaration path")?;
+    let cwd = std::env::current_dir().map_err(|_| "Invalid working directory")?;
+    let boundary = directory
+        .ancestors()
+        .find(|dir| *dir == cwd || dir.join("app.json").is_file())
+        .unwrap_or(&directory);
+    let mut ancestors = Vec::new();
+    for dir in directory.ancestors() {
+        let resolved = dir.canonicalize().map_err(|_| "Invalid export directory")?;
+        ancestors.push(Url::from_directory_path(resolved).map_err(|_| "Invalid export path")?);
+        if dir == boundary {
+            break;
+        }
+    }
+    Ok(ancestors)
+}
+
 fn row(
     base: &Url,
-    canonical: Option<&Url>,
+    ancestors: &[Url],
     file: &Path,
     line: u32,
     column: u32,
     label: String,
 ) -> Result<Row, &'static str> {
     let target = Url::from_file_path(file).map_err(|_| "Invalid source path")?;
-    // A file URL handles platform prefixes and literal percent signs. Its
-    // relative form still allows Markdown delimiters and scheme-like names.
-    let relative = base
-        .make_relative(&target)
-        .ok_or("Sources must share a local volume")?;
-    // make_relative compares URL segments literally, including Windows short
-    // names and case. Only shorten a link if a viewer following it from the
-    // entered URL (resolving ".." before symlinks) reaches the indexed file.
-    let shorter = canonical
-        .and_then(|dir| dir.make_relative(&target))
-        .filter(|path| path.len() < relative.len());
-    let (relative, mut href) = shorter
-        .into_iter()
-        .chain([relative])
-        .find_map(|path| {
+    let (relative, mut href) = ancestors
+        .iter()
+        .enumerate()
+        .find_map(|(depth, ancestor)| {
+            // A directory URL ends in a slash. Only accept descendants:
+            // make_relative could climb above the project and name a profile.
+            let suffix = target.as_str().strip_prefix(ancestor.as_str())?;
+            let path = format!("{}{suffix}", "../".repeat(depth));
             let href = encoded_href(&path);
             let resolved = base.join(&href).ok()?.to_file_path().ok()?;
             if resolved != file {
-                // Round-trip the canonical path through Url like the indexer
-                // to handle Windows verbatim drive and UNC prefixes.
+                // Round-trip through Url like the indexer for verbatim Windows paths.
                 let actual = Url::from_file_path(resolved.canonicalize().ok()?).ok()?;
                 if actual != target {
                     return None;
@@ -67,7 +82,7 @@ fn row(
             }
             Some((path, href))
         })
-        .ok_or("Cannot link this source relative to the declaration")?;
+        .ok_or("Cannot link this source within the export project")?;
     write!(href, "#L{line}C{column}").unwrap();
     // Use the original path components for human-readable labels, including
     // parent directories when two files have the same name.
@@ -137,12 +152,7 @@ pub(crate) fn render(
     let base = Url::from_directory_path(directory).map_err(|_| "Invalid declaration path")?;
     // from_directory_path preserves ".." on Unix. Parse as a viewer would.
     let base = Url::parse(base.as_str()).map_err(|_| "Invalid declaration path")?;
-    let canonical = base
-        .to_file_path()
-        .ok()
-        .and_then(|path| path.canonicalize().ok())
-        .and_then(|path| Url::from_directory_path(path).ok())
-        .filter(|dir| dir != &base);
+    let ancestors = export_ancestors(&base)?;
     let title = escape(
         &format!("{}.{}", journey.table, journey.field),
         format == Format::Markdown,
@@ -158,7 +168,7 @@ pub(crate) fn render(
         }
         rows.push(row(
             &base,
-            canonical.as_ref(),
+            &ancestors,
             &site.file,
             site.line,
             site.column,
@@ -172,7 +182,7 @@ pub(crate) fn render(
     for lookup in &journey.dynamic_lookups {
         rows.push(row(
             &base,
-            canonical.as_ref(),
+            &ancestors,
             &lookup.file,
             lookup.line,
             lookup.column,

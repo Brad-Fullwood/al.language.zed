@@ -351,8 +351,13 @@ path you supplied to the CLI. Links point from there to the resolved sources.
 Keep this relative directory structure when moving the export. Links include
 `#L29C27` for line 29, column 27.
 Viewers that ignore fragments still show the coordinates in the link text.
-Exports include object names and relative paths. Use the synthetic fixture
-for public examples.
+Exports include object names and relative paths. To build links, the CLI walks
+up the entered directory path as far as the first directory containing
+`app.json` or the working directory, whichever it reaches first. If it reaches
+neither, it uses only the declaration directory. The export fails if a source
+cannot be linked within that boundary. Local `--json` and `--compact` output
+keeps resolved file paths, which can include user names. Use the synthetic
+fixture for public examples.
 
 ## Debug & profiling
 
