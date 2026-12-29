@@ -1,6 +1,7 @@
 //! Render the query's evidence without following calls or attributing dynamic targets.
 use al_analysis::queries::references::journey::Journey;
 use al_project::trust::escape_controls;
+use ratatui::text::Span;
 use std::fmt::Write;
 use std::path::Path;
 use url::Url;
@@ -49,10 +50,24 @@ fn row(
         return Err("Cannot link this source relative to the declaration");
     }
     write!(href, "#L{line}C{column}").unwrap();
-    let name = file
-        .file_name()
-        .ok_or("Missing source filename")?
-        .to_string_lossy();
+    // Use the original path components for human-readable labels, including
+    // parent directories when two files have the same name.
+    let mut name = String::new();
+    let mut components = file.iter().rev();
+    for part in relative.rsplit('/') {
+        let component = if part == ".." {
+            "..".into()
+        } else {
+            components
+                .next()
+                .ok_or("Missing source component")?
+                .to_string_lossy()
+        };
+        if !name.is_empty() {
+            name.insert(0, '/');
+        }
+        name.insert_str(0, &component);
+    }
     Ok(Row {
         label,
         location: format!("{name}:{line}:{column}"),
@@ -64,13 +79,21 @@ fn row(
 // except for the restricted relative links above.
 fn escape(text: &str, markdown: bool) -> String {
     let mut out = String::new();
+    // GFM also recognises bare URLs and email addresses outside link syntax.
+    // Leave ordinary AL member separators and file:line:column labels intact.
+    let autolink = markdown
+        && (text.contains('@')
+            || text.contains("://")
+            || text.to_ascii_lowercase().contains("www."));
     for c in escape_controls(text).chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
-            _ if markdown && r"\`*_{}[]()#+!|~".contains(c) => {
+            _ if (markdown && r"\`*_{}[]()#+!|~".contains(c))
+                || (autolink && ".@:".contains(c)) =>
+            {
                 out.push('\\');
                 out.push(c);
             }
@@ -80,19 +103,21 @@ fn escape(text: &str, markdown: bool) -> String {
     out
 }
 
-pub(crate) fn render(journey: &Journey, format: Format) -> Result<String, &'static str> {
-    let declaration = journey
-        .sites
-        .iter()
-        .find(|s| s.kind == "declaration")
-        .ok_or("Missing field declaration")?;
-    let base = Url::from_directory_path(
-        declaration
-            .file
-            .parent()
-            .ok_or("Missing declaration directory")?,
-    )
-    .map_err(|_| "Invalid declaration path")?;
+pub(crate) fn render(
+    journey: &Journey,
+    format: Format,
+    input: &Path,
+) -> Result<String, &'static str> {
+    // stdout has no known destination. Resolve the supplied directory, not
+    // the final symlink: the export belongs beside the input as entered.
+    let parent = input
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = parent
+        .canonicalize()
+        .map_err(|_| "Invalid declaration directory")?;
+    let base = Url::from_directory_path(directory).map_err(|_| "Invalid declaration path")?;
     let title = escape(
         &format!("{}.{}", journey.table, journey.field),
         format == Format::Markdown,
@@ -107,6 +132,9 @@ pub(crate) fn render(journey: &Journey, format: Format) -> Result<String, &'stat
             label.push_str(" [subscriber]");
         }
         rows.push(row(&base, &site.file, site.line, site.column, label)?);
+    }
+    if !journey.sites.iter().any(|s| s.kind == "declaration") {
+        return Err("Missing field declaration");
     }
     let bound = rows.len();
     for lookup in &journey.dynamic_lookups {
@@ -173,8 +201,8 @@ fn diagram(out: &mut String, title: &str, limits: &str, rows: &[Row], bound: usi
     let width = rows
         .iter()
         .flat_map(|r| [&r.label, &r.location])
-        .map(|s| escape_controls(s).chars().count())
-        .chain([title.chars().count(), 70])
+        .map(|s| Span::raw(escape_controls(s)).width())
+        .chain([Span::raw(title).width(), 70])
         .max()
         .unwrap()
         * 12

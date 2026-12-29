@@ -465,3 +465,112 @@ fn links_are_relative_to_the_declaration_even_from_another_directory() {
     assert_eq!(html.matches("<path ").count(), 8); // trunk + seven bound sites
     assert!(!html.contains("<script") && !html.contains("file://"));
 }
+
+fn export_from(root: &std::path::Path, file: &str, extras: &[&str], flag: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .current_dir(root)
+        .args(["field-journey", file, "8", "18"])
+        .args(extras)
+        .arg(flag)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn export_beside_symlink_never_points_to_namesake() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("Tables")).unwrap();
+    std::fs::copy(DEMO, root.join("Tables/Dispatch.al")).unwrap();
+    std::fs::write(root.join("Dispatch.al"), "// unrelated").unwrap();
+    std::os::unix::fs::symlink("Tables/Dispatch.al", root.join("DispatchLink.al")).unwrap();
+    for flag in ["--svg", "--markdown", "--html"] {
+        let doc = export_from(root, "DispatchLink.al", &[], flag);
+        assert_eq!(doc.matches("./Tables/Dispatch.al#L").count(), 7, "{doc}");
+        assert!(!doc.contains("./Dispatch.al#L"));
+    }
+}
+
+#[test]
+fn export_markdown_names_do_not_form_gfm_autolinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = std::fs::read_to_string(DEMO)
+        .unwrap()
+        .replace("Demo Routing", "www.example.test")
+        .replace("Demo Dispatch Card", "https://example.test")
+        .replace("Demo Dispatch List", "user@example.test");
+    std::fs::write(dir.path().join("Dispatch.al"), src).unwrap();
+    let doc = export_from(dir.path(), "Dispatch.al", &[], "--markdown");
+    for name in ["www.", "https:", "user@"] {
+        assert!(!doc.contains(name), "{doc}");
+    }
+    assert_eq!(doc.matches("](./Dispatch.al#L").count(), 7);
+}
+
+#[test]
+fn export_diagram_allows_two_cells_per_wide_glyph() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "運送".repeat(15);
+    let procedure = "変更".repeat(15);
+    let src = std::fs::read_to_string(DEMO)
+        .unwrap()
+        .replace("Demo Routing", &name)
+        .replace("ApplyOverride", &format!("\"{procedure}\""));
+    std::fs::write(dir.path().join("Dispatch.al"), src).unwrap();
+    for flag in ["--html", "--svg"] {
+        let doc = export_from(dir.path(), "Dispatch.al", &[], flag);
+        assert!(
+            doc.contains(&format!("{name}.{procedure} [subscriber]")),
+            "{doc}"
+        );
+        let width: usize = doc
+            .split_once("viewBox=\"0 0 ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(width >= 56 + 60 * 16 + 34 * 9, "{width}");
+    }
+}
+
+#[test]
+fn export_identifies_same_named_dynamic_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::copy(DEMO, root.join("Dispatch.al")).unwrap();
+    for (id, name) in [(50201, "First"), (50202, "Second")] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(
+            root.join(name).join("Shared.al"),
+            format!(
+                r#"codeunit {id} "{name} Import"
+{{
+    procedure ImportValue(Target: RecordRef; Number: Integer)
+    var
+        Slot: FieldRef;
+    begin
+        Slot := Target.Field(Number);
+    end;
+}}"#
+            ),
+        )
+        .unwrap();
+    }
+    for flag in ["--svg", "--html", "--markdown"] {
+        let doc = export_from(
+            root,
+            "Dispatch.al",
+            &["First/Shared.al", "Second/Shared.al"],
+            flag,
+        );
+        for name in ["First", "Second"] {
+            assert!(doc.contains(&format!("{name}/Shared.al:7:24")), "{doc}");
+        }
+    }
+}

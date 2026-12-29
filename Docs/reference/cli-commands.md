@@ -344,8 +344,10 @@ al-explorer field-journey Dispatch.al 8 18 --svg > journey.svg
 al-explorer field-journey Dispatch.al 8 18 --html > journey.html
 ```
 
-Keep the source directory structure with the export. Links are relative to
-the declaration directory and include `#L29C27` for line 29, column 27.
+The CLI writes to stdout and cannot detect the destination. Save the export
+beside the declaration path as entered, including when that path is a symlink.
+Links point from that directory to the resolved sources. Keep this relative
+directory structure when moving the export. Links include `#L29C27` for line 29, column 27.
 Viewers that ignore fragments still show the coordinates in the link text.
 Exports include object names and relative paths. Use the synthetic fixture
 for public examples.
