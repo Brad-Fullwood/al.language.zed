@@ -5,7 +5,7 @@
 //! the surrounding body is still represented as a recovery block.
 
 use crate::queries::Range;
-use al_syntax::IdentifierText;
+use al_syntax::{binding::is_field_header, IdentifierText};
 
 use super::type_text::parse_type_expr;
 use super::ResolvedType;
@@ -45,22 +45,6 @@ pub(super) fn field_decl_nodes_under<'a>(
         stack.extend(node.named_children(&mut cursor));
     }
     out
-}
-
-fn is_field_header(node: tree_sitter::Node, source: &[u8]) -> bool {
-    if node.kind() != "parenthesized_block" {
-        return false;
-    }
-    let mut before = node.prev_named_sibling();
-    while let Some(previous) = before {
-        if !previous.is_extra() {
-            return previous
-                .utf8_text(source)
-                .is_ok_and(|word| word.eq_ignore_ascii_case("field"));
-        }
-        before = previous.prev_named_sibling();
-    }
-    false
 }
 
 /// Parse a field declaration `node` into `(name_part, type_str)` plus the byte

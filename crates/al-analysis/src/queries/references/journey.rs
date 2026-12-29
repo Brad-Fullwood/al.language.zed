@@ -4,7 +4,10 @@ use crate::queries::{
     call_context::argument_expressions,
     impact::{use_of, ImpactType},
 };
-use crate::resolution::{access_path::member_receiver, workspace_objects::declared_object};
+use crate::resolution::{
+    access_path::member_receiver,
+    workspace_objects::{declared_object, unique_table_field},
+};
 use al_syntax::{
     binding::{ancestors, section_source, table_name},
     IdentifierText,
@@ -85,7 +88,7 @@ pub fn field_journey(
     let (text, tree) = al_source::parsing::get_or_parse(&ws.documents, uri).ok_or(SELECT)?;
     let node = al_syntax::find_node_at_position(&tree, &text, position.into()).ok_or(SELECT)?;
     let (object, field, start) = selected_field(&text, node, position).ok_or(SELECT)?;
-    let table = unique_table(&ws, &text, object, &field)?;
+    let table = unique_table(&ws, uri, &text, object, &field)?;
     let mut sites = Vec::new();
     visit_field_sites(&ws, uri, start, |site| {
         if let Some(row) = describe(&ws, &site, &files[site.uri]) {
@@ -127,7 +130,7 @@ pub(crate) fn field_writers(
     position: Position,
 ) -> Option<Vec<Location>> {
     let (object, field, start) = selected_field(text, node, position)?;
-    if unique_table(ws, text, object, &field).is_err() {
+    if unique_table(ws, uri, text, object, &field).is_err() {
         return Some(Vec::new());
     }
     let mut writers = Vec::new();
@@ -191,6 +194,7 @@ fn selected_field<'tree>(
 
 fn unique_table(
     ws: &Workspace,
+    uri: &Url,
     text: &str,
     object: Node<'_>,
     field: &str,
@@ -209,12 +213,7 @@ fn unique_table(
         return Err(format!("Ambiguous or missing table {table}"));
     }
 
-    let declarations = al_syntax::find_variable_references_under(object, text, field)
-        .into_iter()
-        .filter_map(|r| object.descendant_for_byte_range(r.start_byte, r.end_byte))
-        .filter(|&n| crate::resolution::field_header_at(text, n).is_some())
-        .count();
-    if declarations != 1 {
+    if !unique_table_field(ws, uri, &table, object, text, field) {
         return Err(format!("Ambiguous or missing field {field}"));
     }
 

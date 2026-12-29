@@ -766,6 +766,78 @@ mod field_tests {
     }
 
     #[test]
+    fn incomplete_property_keeps_contextual_field_declarations_visible() {
+        for name in ["Code", "Value", "Type"] {
+            let ws = Workspace::new();
+            open(&ws, "Writer", &format!(
+                "codeunit 50101 Writer {{ procedure Write(var D: Record Demo) begin D.{name} := 'A'; end; }}"
+            ));
+            let edit = |extra: &str| {
+                let text = format!("table 50100 Demo {{\nCaption = 'Demo'\nfields {{\nfield(1; {name}; Code[20]) {{}}\n{extra}\n}} }}");
+                open(&ws, "Table", &text)
+            };
+            let table = edit("");
+            let writers = |line| {
+                find_implementations(
+                    &ws,
+                    &table,
+                    Position {
+                        line,
+                        character: 10,
+                    },
+                )
+                .unwrap()
+            };
+            assert_eq!(writers(3).len(), 1, "{name}");
+            edit(&format!("field(2; \"{name}\"; Code[20]) {{}}"));
+            assert!(writers(4).is_empty(), "quoted {name}");
+            assert!(writers(3).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_extensions_of_the_selected_table_can_conflict_with_its_field() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Table",
+            "namespace Sales;\ntable 50100 Demo { fields {\nfield(1; \"Code\"; Code[20]) {}\n} }",
+        );
+        open(&ws, "Writer", "namespace Sales; codeunit 50101 Writer { procedure Write(var D: Record Demo) begin D.Code := 'A'; end; }");
+        let writers = || {
+            find_implementations(
+                &ws,
+                &table,
+                Position {
+                    line: 2,
+                    character: 10,
+                },
+            )
+            .unwrap()
+        };
+        open(
+            &ws,
+            "Extensions",
+            r#"tableextension 50102 Extra extends Sales.Demo { fields { field(50102; Other; Integer) {} } }
+tableextension 50103 Unrelated extends Elsewhere { fields { field(50103; Code; Code[20]) {} } }
+tableextension 50104 Foreign extends Purchasing.Demo { fields { field(50104; "Code"; Code[20]) {} } }"#,
+        );
+        assert_eq!(writers().len(), 1);
+        for base in ["Demo", "Sales.Demo"] {
+            open(&ws, "Conflict", &format!(
+                "namespace Sales; tableextension 50105 Conflict extends {base} {{ fields {{ field(50105; \"Code\"; Code[20]) {{}} }} }}"
+            ));
+            assert!(writers().is_empty(), "{base}");
+        }
+        open(
+            &ws,
+            "Conflict",
+            "namespace Sales; tableextension 50105 Conflict extends Demo {}",
+        );
+        assert_eq!(writers().len(), 1);
+    }
+
+    #[test]
     fn contextual_field_names_bind_quoted_and_unquoted_writers() {
         for name in ["Code", "Value", "Type"] {
             let ws = Workspace::new();

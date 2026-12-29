@@ -411,6 +411,47 @@ pub(super) fn resolve_object_path(
     None
 }
 
+/// Writer navigation needs a unique declaration. Ordinary member lookup
+/// stops at the first base field, even if an extension repeats its name.
+pub(crate) fn unique_table_field(
+    workspace: &Workspace,
+    uri: &Url,
+    table: &str,
+    object: tree_sitter::Node<'_>,
+    text: &str,
+    field: &str,
+) -> bool {
+    let mut declarations = super::fields::field_decl_nodes_under(object, text.as_bytes())
+        .into_iter()
+        .filter_map(|header| super::fields::parse_field_node(header, text))
+        .filter(|(name, _, _)| al_syntax::clean_identifier(name).is_identifier(field));
+    if declarations.next().is_none() || declarations.next().is_some() {
+        return false;
+    }
+
+    let targets = receiver_targets(workspace, Some(uri), table, "Record");
+    if !matches!(targets.first(), Some(ObjectTarget::Source { .. })) {
+        return false;
+    }
+    for (path, range) in workspace_extensions_of(workspace, "Record", table, &targets) {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&path) else {
+            return false;
+        };
+        let Some(extension) = entry
+            .1
+            .root_node()
+            .named_descendant_for_byte_range(range.start_byte, range.end_byte)
+            .filter(|node| node.range() == range)
+        else {
+            return false;
+        };
+        if find_field_under(&entry.0, extension, field).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 /// A member that an extension object in the workspace adds to `base`: a
 /// field of a table extension, a procedure, an enum extension's value.
 ///
