@@ -36,6 +36,27 @@ The [CLI command reference](../reference/cli-commands.md) lists every command an
   `test-classify`, `test-snapshot {validate|diff}` (`capture` and `replay` are not available yet), `test-results`.
 - **Translation:** `xlf {generate|refresh|untranslated|suggest}`.
 
+### Checking symbols offline
+
+Run `al-explorer doctor` from the intended project. Check the reported root when
+opening a folder with several apps. Doctor checks explicit `app.json` dependencies
+in declaration order against indexed sibling apps and the selected project's
+configured symbol packages. It reads app IDs and versions from manifests.
+For example, a file named `Demo_Library_99.0.0.0.app` containing version
+`2.9.0.0` cannot meet a minimum of `2.10.0.0`.
+
+- **Missing** — check the ID, `packageCachePath` and `appLocalFolderPaths`.
+- **Incompatible** — update the older symbols or sibling app to meet the minimum.
+- **Ambiguous** — check duplicate sibling IDs or copies tied at the newest version.
+  The loader takes the first tied package in selection order.
+- **Unresolved** — check invalid metadata and package load failures before assuming
+  the dependency is absent.
+
+`al-explorer --json doctor` includes `project.dependencyIssues` only for warnings.
+The package count and exit codes are unchanged. This check excludes implicit
+platform and application dependencies and does not verify tenant state or
+compile the project. Use `deps-graph` for transitive dependencies.
+
 ### `--json` mode
 
 Every command accepts the global `--json` flag. Human mode prints tables/indented text (status to
