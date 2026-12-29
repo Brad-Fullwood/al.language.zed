@@ -321,10 +321,28 @@ fn shadowed_validate() {
 #[cfg(unix)]
 #[test]
 fn invalid_json_path() {
+    use al_analysis::queries::references::journey::field_journey;
+    use al_explorer::cli::commands::report_error;
     use std::os::unix::ffi::OsStrExt;
+    use std::process::ExitCode;
+
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join(std::ffi::OsStr::from_bytes(b"Bad\xff.al"));
-    std::fs::copy(DEMO, &file).unwrap();
+
+    // macOS can reject the directory entry before the CLI sees it. Exercise
+    // the same result and JSON error reporting on every Unix filesystem.
+    let mut journey = field_journey(Path::new(DEMO), 8, 18, &[]).unwrap();
+    journey.sites[0].file = file.clone();
+    let error = serde_json::to_string_pretty(&journey).unwrap_err();
+    assert!(error.to_string().contains("invalid UTF-8"), "{error}");
+    let message = format!("Cannot encode field journey: {error}");
+    assert_eq!(report_error(&message, true), ExitCode::FAILURE);
+
+    match std::fs::copy(DEMO, &file) {
+        Ok(_) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => return,
+        Err(e) => panic!("Could not copy fixture: {e}"),
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
         .arg("field-journey")
         .arg(file)
@@ -332,5 +350,8 @@ fn invalid_json_path() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"].is_string());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"],
+        message
+    );
 }
