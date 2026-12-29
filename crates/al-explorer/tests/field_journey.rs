@@ -140,7 +140,10 @@ fn probe(body: &str, name: &str) -> Vec<String> {
     let root = tempfile::tempdir().unwrap();
     let table = root.path().join("Table.al");
     let usage = root.path().join("Usage.al");
-    let src = format!("namespace Shipping;\ntable 50300 Dispatch {{ fields {{ field(1; {name}; Integer) {{ }} }} {} }}", body.strip_prefix("inside:").unwrap_or(""));
+    let src = format!(
+        "namespace Shipping;\ntable 50300 Dispatch {{ fields {{ field(1; {name}; Integer) {{ }} }} {} }}",
+        body.strip_prefix("inside:").unwrap_or("")
+    );
     std::fs::write(&table, src.replace("Status; Integer", "Status; Option")).unwrap();
     std::fs::write(
         &usage,
@@ -219,12 +222,24 @@ fn missing_inner_record() {
 
 #[test]
 fn option_constant() {
-    assert_eq!(probe("codeunit 50301 C { procedure P(D: Record Dispatch) begin D.Status := D.Status::Open; D.Validate(Status, D.Status::Open); end; }","Status"), ["assignment","validate"]);
+    assert_eq!(
+        probe(
+            "codeunit 50301 C { procedure P(D: Record Dispatch) begin D.Status := D.Status::Open; D.Validate(Status, D.Status::Open); end; }",
+            "Status"
+        ),
+        ["assignment", "validate"]
+    );
 }
 
 #[test]
 fn proven_value_calls() {
-    assert_eq!(probe("codeunit 50301 C { procedure P(D: Record Dispatch) begin Format(D.Qty); D.Validate(Qty, Abs(D.Qty)); D.ModifyAll(Qty, 50); Mutate(D.Qty); end; procedure Mutate(var V: Integer) begin end; }","Qty"), ["read","validate","read","modifyAll","unknown"]);
+    assert_eq!(
+        probe(
+            "codeunit 50301 C { procedure P(D: Record Dispatch) begin Format(D.Qty); D.Validate(Qty, Abs(D.Qty)); D.ModifyAll(Qty, 50); Mutate(D.Qty); end; procedure Mutate(var V: Integer) begin end; }",
+            "Qty"
+        ),
+        ["read", "validate", "read", "modifyAll", "unknown"]
+    );
 }
 
 #[test]
@@ -237,13 +252,21 @@ fn implicit_validate() {
 
 #[test]
 fn commented_receiver() {
-    assert_eq!(probe("codeunit 50301 C { procedure P(D: Record Dispatch) begin D /* comment */ .Validate(Qty, 2); end; }","Qty"), ["validate"]);
+    assert_eq!(
+        probe(
+            "codeunit 50301 C { procedure P(D: Record Dispatch) begin D /* comment */ .Validate(Qty, 2); end; }",
+            "Qty"
+        ),
+        ["validate"]
+    );
 }
 
 #[test]
 fn shadowed_validate() {
     for receiver in ["", "D."] {
-        let src=format!("inside:procedure P(D: Record Dispatch) begin {receiver}Validate(Qty, 2); end; procedure Validate(var Q: Integer; V: Integer) begin end;");
+        let src = format!(
+            "inside:procedure P(D: Record Dispatch) begin {receiver}Validate(Qty, 2); end; procedure Validate(var Q: Integer; V: Integer) begin end;"
+        );
         assert!(!probe(&src, "Qty").iter().any(|k| k == "validate"));
     }
 }

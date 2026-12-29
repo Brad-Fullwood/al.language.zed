@@ -12,7 +12,7 @@ pub fn run(file: &Path, line: u32, col: u32, sources: &[PathBuf], json: bool) ->
         match json_text(&result) {
             Ok(text) => println!("{text}"),
             Err(error) => {
-                return report_error(&format!("Cannot encode field journey: {error}"), true)
+                return report_error(&format!("Cannot encode field journey: {error}"), true);
             }
         }
     } else {
