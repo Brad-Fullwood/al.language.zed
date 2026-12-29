@@ -1,14 +1,43 @@
-use super::{json_text, report_error, terminal_text};
+use super::{json_text, report_error, terminal_lines, terminal_text};
+use crate::cli::JourneyExport;
+use crate::journey_export::{self, Format};
 use al_analysis::queries::references::journey::field_journey;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub fn run(file: &Path, line: u32, col: u32, sources: &[PathBuf], json: bool) -> ExitCode {
+pub fn run(
+    file: &Path,
+    line: u32,
+    col: u32,
+    sources: &[PathBuf],
+    json: bool,
+    export: JourneyExport,
+) -> ExitCode {
+    let format = if export.markdown {
+        Some(Format::Markdown)
+    } else if export.svg {
+        Some(Format::Svg)
+    } else if export.html {
+        Some(Format::Html)
+    } else {
+        None
+    };
+    if format.is_some() && json {
+        return report_error(
+            "Choose one field-journey format. JSON options conflict with document exports.",
+            true,
+        );
+    }
     let result = match field_journey(file, line, col, sources) {
         Ok(result) => result,
         Err(error) => return report_error(&error, json),
     };
-    if json {
+    if let Some(format) = format {
+        match journey_export::render(&result, format) {
+            Ok(document) => println!("{}", terminal_lines(&document)),
+            Err(error) => return report_error(error, false),
+        }
+    } else if json {
         match json_text(&result) {
             Ok(text) => println!("{text}"),
             Err(error) => {

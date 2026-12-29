@@ -355,3 +355,113 @@ fn invalid_json_path() {
         message
     );
 }
+
+#[test]
+fn exports_link_static_evidence_and_separate_dynamic_leads() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Route #1 (A&B) [x]%.al");
+    let source = std::fs::read_to_string(DEMO)
+        .unwrap()
+        .replace("Demo Routing", "Demo <script>& [x](bad)");
+    std::fs::write(&file, source).unwrap();
+    for flag in ["--markdown", "--svg", "--html"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+            .arg("field-journey")
+            .arg(&file)
+            .args(["8", "18", flag])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let doc = String::from_utf8(output.stdout).unwrap();
+        for pos in [
+            "8C18", "17C18", "29C27", "60C34", "87C40", "102C27", "39C24",
+        ] {
+            assert!(
+                doc.contains(&format!(
+                    "Route%20%231%20%28A%26B%29%20%5Bx%5D%25.al#L{pos}"
+                )),
+                "{doc}"
+            );
+        }
+        for label in [
+            "assignment",
+            "Book",
+            "validate",
+            "ApplyOverride",
+            "subscriber",
+            "page Demo Dispatch Card",
+            "report Demo Dispatch List",
+            "unknown",
+            "RecordRef.Field",
+            "Unresolved references are omitted",
+        ] {
+            assert!(doc.contains(label), "{doc}");
+        }
+        assert!(!doc.contains("<script>") && !doc.contains(dir.path().to_str().unwrap()));
+        if flag == "--markdown" {
+            assert!(!doc.contains("[x](bad)"));
+        } else {
+            assert!(doc.contains("<svg") && doc.contains("&lt;script&gt;&amp;"));
+            assert_eq!(doc.contains("<details"), flag == "--html");
+        }
+    }
+}
+
+#[test]
+fn exports_reject_conflicts_and_invalid_selections() {
+    for args in [
+        &["8", "18", "--html", "--svg"][..],
+        &["8", "18", "--markdown", "--json"],
+        &["8", "18", "--svg", "--compact"],
+        &["8", "18", "--html", "--fields", "sites"],
+        &["17", "18", "--html"],
+        &["8", "18", "--svg", "--ask-tenant"],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("<svg"));
+    }
+}
+
+#[test]
+fn links_are_relative_to_the_declaration_even_from_another_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let tables = dir.path().join("Tables");
+    std::fs::create_dir(&tables).unwrap();
+    let file = tables.join("Dispatch.al");
+    std::fs::copy(DEMO, &file).unwrap();
+    let extra = dir.path().join("Café #2.al");
+    std::fs::write(
+        &extra,
+        r#"codeunit 50212 Extra
+{
+    procedure CopyValue(D: Record "Demo Dispatch")
+    begin
+        D."Route Code" := 'TEST';
+    end;
+}"#,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .current_dir(dir.path())
+        .args([
+            "field-journey",
+            "Tables/Dispatch.al",
+            "8",
+            "18",
+            "Café #2.al",
+            "--html",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let html = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        html.contains(r#"href="./../Caf%C3%A9%20%232.al#L5C11""#),
+        "{html}"
+    );
+    assert!(html.contains(r#"href="./Dispatch.al#L8C18""#));
+    assert_eq!(html.matches("<details ").count(), 8);
+    assert_eq!(html.matches("<path ").count(), 8); // trunk + seven bound sites
+    assert!(!html.contains("<script") && !html.contains("file://"));
+}
