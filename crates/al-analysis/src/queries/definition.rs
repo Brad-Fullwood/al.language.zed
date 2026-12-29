@@ -249,7 +249,9 @@ pub(super) fn definition_at<'tree>(
         node,
         position,
     )? {
-        Some(resolution::AccessTarget::SectionName) => return Ok(None),
+        Some(resolution::AccessTarget::SectionName | resolution::AccessTarget::UnresolvedWith) => {
+            return Ok(None)
+        }
         Some(resolution::AccessTarget::Member {
             receiver,
             name,

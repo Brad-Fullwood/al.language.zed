@@ -280,6 +280,13 @@ fn known_dataitem(ws: &Workspace, site: &BoundOccurrence<'_>, node: Node<'_>) ->
         let args = ancestors(name).find(|n| n.kind() == "argument_list")?;
         member_receiver(args.parent()?.child_by_field_name("member")?, site.text)
     });
+    // A report trigger can use a dataitem through with, outside its section.
+    let receiver = receiver.or_else(|| {
+        al_syntax::binding::with_records(name)
+            .next()?
+            .utf8_text(bytes)
+            .ok()
+    });
     let anchor = if let Some(expr) = receiver {
         let resolver = al_syntax::TypeResolver::new(site.tree, site.text);
         let Some(decl) = resolver.resolve_type(
@@ -295,6 +302,14 @@ fn known_dataitem(ws: &Workspace, site: &BoundOccurrence<'_>, node: Node<'_>) ->
         else {
             return false;
         };
+        // Only a dataitem alias is declared in its section header. A trigger
+        // local has its own type, already checked by the member resolver.
+        if !anchor
+            .parent()
+            .is_some_and(|n| n.kind() == "parenthesized_block")
+        {
+            return true;
+        }
         anchor
     } else {
         node

@@ -408,6 +408,8 @@ fn record_system_field(receiver: &ResolvedType, member_name: &str) -> Option<Res
 /// to the same record field as an explicit member access.
 pub(crate) enum AccessTarget {
     SectionName,
+    /// The inner scope may own this name. Do not retry it as a bare use.
+    UnresolvedWith,
     Member {
         receiver: ResolvedType,
         name: String,
@@ -589,23 +591,19 @@ pub(crate) fn access_target(
             // An explicit with scope takes precedence over local variables.
             for value in binding::with_records(name) {
                 let Ok(expr) = value.utf8_text(source) else {
-                    continue;
+                    return Ok(Some(AccessTarget::UnresolvedWith));
                 };
                 let Some(receiver) = resolve_receiver(workspace, uri, resolver, expr, position)?
                     .filter(|ty| ty.type_name.is_identifier("Record"))
                 else {
-                    continue;
+                    return Ok(Some(AccessTarget::UnresolvedWith));
                 };
                 // Only a known inner record can prove a field is absent and
                 // allow lookup to continue in an outer with scope.
                 if receiver.type_subtype.as_deref().is_none_or(|table| {
                     receiver_targets(workspace, Some(uri), table, "Record").is_empty()
                 }) {
-                    return Ok(Some(AccessTarget::Member {
-                        receiver,
-                        name: field_name,
-                        via: MemberAccess::RecordField,
-                    }));
+                    return Ok(Some(AccessTarget::UnresolvedWith));
                 }
                 if let Some(target) = field_on(receiver)? {
                     return Ok(Some(target));

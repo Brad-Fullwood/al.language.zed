@@ -178,13 +178,34 @@ fn dataitem_namespace() {
         column(Shown; D.Qty) { }
         column(Bare; Qty) { }
         trigger OnAfterGetRecord() begin D.Qty := 1; D.Validate(Qty, 2); end;
-    } } }"#;
+    } }
+        trigger OnPostReport() begin with D do Qty := 1; end;
+    }"#;
     assert_eq!(probe(report, "Qty"), Vec::<String>::new());
     let report = &report.replace("D.Validate", "D /* receiver */ .Validate");
     assert_eq!(
         probe(&report.replace("Other.", "Shipping."), "Qty"),
-        ["read", "read", "assignment", "validate"]
+        ["read", "read", "assignment", "validate", "assignment"]
     );
+}
+
+#[test]
+fn missing_inner_receiver_does_not_bind_the_outer_record() {
+    let body = "codeunit 50301 C { procedure P(D: Record Dispatch) begin with D do with M do Qty := 2; end; }";
+    assert_eq!(probe(body, "Qty"), Vec::<String>::new());
+}
+
+#[test]
+fn local_record_in_a_namesake_dataitem_keeps_its_own_namespace() {
+    let report = r#"report 50301 R { dataset { dataitem(D; Other.Dispatch) {
+        trigger OnAfterGetRecord()
+        var
+            Ship: Record Shipping.Dispatch;
+        begin
+            Ship.Qty := 1;
+        end;
+    } } }"#;
+    assert_eq!(probe(report, "Qty"), ["assignment"]);
 }
 
 #[test]
