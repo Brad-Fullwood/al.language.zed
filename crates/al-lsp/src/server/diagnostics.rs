@@ -70,6 +70,7 @@ impl CachedSemanticDiagnostics {
 #[derive(Debug, PartialEq, Eq)]
 enum TransactionAnchor {
     Commit(Option<String>),
+    SubscriberCommit(String),
     Write(String, bool),
     TryFunction,
 }
@@ -90,54 +91,79 @@ fn is_transaction(d: &Diagnostic) -> bool {
     matches!(&d.code, Some(NumberOrString::String(code)) if matches!(code.as_str(), COMMIT_AFTER_DATABASE_CHANGE | DATABASE_WRITE_IN_TRY_STACK))
 }
 
+fn advance(mut pos: Position, text: &str) -> Position {
+    for ch in text.chars() {
+        if ch == '\n' {
+            pos.line += 1;
+            pos.character = 0;
+        } else {
+            pos.character += ch.len_utf16() as u32;
+        }
+    }
+    pos
+}
+
 impl CachedTransactions {
-    // The LSP sends each range relative to the preceding change in the batch.
-    // Its positions are UTF-16, whereas tree-sitter edits use byte columns.
+    // The parser's changed_span works in bytes. The editor needs UTF-16
+    // positions for the common prefix and the two ends of the changed span.
+    pub(crate) fn remap_replacement(&mut self, old: &str, new: &str) {
+        if self.diagnostics.is_empty() || old == new {
+            return;
+        }
+        fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+            a.zip(b)
+                .take_while(|(x, y)| x == y)
+                .map(|(ch, _)| ch.len_utf8())
+                .sum()
+        }
+        let prefix = common_bytes(old.chars(), new.chars());
+        let start = advance(Position::default(), &old[..prefix]);
+        let (old, new) = (&old[prefix..], &new[prefix..]);
+        let suffix = common_bytes(old.chars().rev(), new.chars().rev());
+        self.remap_range(
+            Range::new(start, advance(start, &old[..old.len() - suffix])),
+            advance(start, &new[..new.len() - suffix]),
+        );
+    }
+
+    // Each incremental range is relative to the preceding change in the batch.
     pub(crate) fn remap(&mut self, changes: &[TextDocumentContentChangeEvent]) {
         for change in changes {
-            let Some(range) = change.range else {
-                // Full replacements have no edit coordinates. Recheck their
-                // existing positions against the new parse in the fast pass.
-                continue;
-            };
             if self.diagnostics.is_empty() {
                 break;
             }
-            let mut end = range.start;
-            for ch in change.text.chars() {
-                if ch == '\n' {
-                    end.line += 1;
-                    end.character = 0;
-                } else {
-                    end.character += ch.len_utf16() as u32;
-                }
+            if let Some(range) = change.range {
+                self.remap_range(range, advance(range.start, &change.text));
             }
-            let shift = |pos: Position| {
-                Position::new(
-                    end.line + (pos.line - range.end.line),
-                    if pos.line == range.end.line {
-                        end.character + (pos.character - range.end.character)
-                    } else {
-                        pos.character
-                    },
-                )
-            };
-            let mut old = self.anchors.take();
-            let mut moved = TransactionAnchors::new();
-            self.diagnostics.retain_mut(|d| {
-                let key = (d.range.start, d.range.end);
-                if d.range.start >= range.end {
-                    d.range = Range::new(shift(d.range.start), shift(d.range.end));
-                } else if d.range.end > range.start {
-                    return false;
-                }
-                if let Some(anchor) = old.as_mut().and_then(|map| map.remove(&key)) {
-                    moved.insert((d.range.start, d.range.end), anchor);
-                }
-                true
-            });
-            self.anchors = old.map(|_| moved);
         }
+    }
+
+    fn remap_range(&mut self, range: Range, end: Position) {
+        let shift = |pos: Position| {
+            Position::new(
+                end.line + (pos.line - range.end.line),
+                if pos.line == range.end.line {
+                    end.character + (pos.character - range.end.character)
+                } else {
+                    pos.character
+                },
+            )
+        };
+        let mut old = self.anchors.take();
+        let mut moved = TransactionAnchors::new();
+        self.diagnostics.retain_mut(|d| {
+            let key = (d.range.start, d.range.end);
+            if d.range.start >= range.end {
+                d.range = Range::new(shift(d.range.start), shift(d.range.end));
+            } else if d.range.end > range.start {
+                return false;
+            }
+            if let Some(anchor) = old.as_mut().and_then(|map| map.remove(&key)) {
+                moved.insert((d.range.start, d.range.end), anchor);
+            }
+            true
+        });
+        self.anchors = old.map(|_| moved);
     }
 
     fn retain_supported(&mut self, current: &TransactionAnchors) {
@@ -220,10 +246,21 @@ async fn transaction_anchors(
                     .writes
                     .first()
                     .filter(|w| w.byte_start < commit.byte_start);
-                anchors.insert(
-                    range(commit.range),
-                    TransactionAnchor::Commit(prior.map(|w| w.label.clone())),
-                );
+                // An earlier local write is sufficient on its own. Otherwise
+                // a changed subscription needs a fresh publisher resolution.
+                let evidence = match prior {
+                    Some(write) => TransactionAnchor::Commit(Some(write.label.clone())),
+                    None => sites
+                        .attributes
+                        .iter()
+                        .find(|(name, _)| {
+                            name.eq_ignore_ascii_case(al_insight::attr_names::EVENT_SUBSCRIBER)
+                        })
+                        .map_or(TransactionAnchor::Commit(None), |(_, attr)| {
+                            TransactionAnchor::SubscriberCommit(attr.clone())
+                        }),
+                };
+                anchors.insert(range(commit.range), evidence);
             }
             for write in sites.writes {
                 anchors.insert(
@@ -536,6 +573,12 @@ async fn native_diagnostics_once(
                 native::syntax_diagnostics_fast_at_root(&workspace, &uri, &config, root)
             }
             NativePass::Transaction => {
+                #[cfg(test)]
+                if let Some(pause) =
+                    crate::server::cancel::test_pause::pause_for_workspace(&workspace)
+                {
+                    pause.wait();
+                }
                 native::transaction_diagnostics_for_uri(&workspace, &uri, &config, root)
             }
             NativePass::Full => native::syntax_diagnostics_at_root(&workspace, &uri, &config, root),
@@ -1410,50 +1453,76 @@ async fn schedule_transaction_refresh(
         old.abort();
     }
     let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
-        tokio::time::sleep(TRANSACTION_DEBOUNCE).await;
-        if state.session.is_cancelled()
-            || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
-        {
-            return;
-        }
-        let revision = workspace.generation_revision();
-        let transaction: Vec<Diagnostic> =
-            native_diagnostics_of(&workspace, &uri_task, NativePass::Transaction)
-                .await
-                .iter()
-                .map(syntax_diag_to_lsp)
-                .collect();
-        if state.session.is_cancelled()
-            || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
-            || state
+        // A different open file can invalidate this pass without scheduling
+        // a replacement for this URI. Reuse its cancellation slot and wait
+        // for a quiet revision before retrying the graph.
+        let mut retry = false;
+        loop {
+            let waiting = workspace.generation_revision();
+            tokio::time::sleep(TRANSACTION_DEBOUNCE).await;
+            if state.session.is_cancelled()
+                || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
+            {
+                return;
+            }
+            let revision = workspace.generation_revision();
+            if retry {
+                if project_scope(&workspace).await {
+                    return;
+                }
+                if revision != waiting {
+                    continue;
+                }
+            }
+            retry = true;
+            let transaction: Vec<Diagnostic> =
+                native_diagnostics_of(&workspace, &uri_task, NativePass::Transaction)
+                    .await
+                    .iter()
+                    .map(syntax_diag_to_lsp)
+                    .collect();
+            if state.session.is_cancelled()
+                || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
+            {
+                return;
+            }
+            let unchanged = state
                 .session
                 .transaction_cache
                 .lock()
                 .await
                 .get(&uri_task)
-                .map_or(transaction.is_empty(), |old| old.diagnostics == transaction)
-        {
-            return;
+                .map_or(transaction.is_empty(), |old| old.diagnostics == transaction);
+            if workspace.generation_revision() != revision {
+                continue;
+            }
+            if unchanged {
+                return;
+            }
+            let mut native: Vec<Diagnostic> =
+                native_diagnostics_of(&workspace, &uri_task, NativePass::Fast)
+                    .await
+                    .iter()
+                    .map(syntax_diag_to_lsp)
+                    .collect();
+            let config = workspace.config.read().await.clone();
+            let config = native_lint_config(&workspace, config).await;
+            drop_silenced_native_rules(&mut native, &config);
+            if publish_if_current(
+                &workspace,
+                &client,
+                &state,
+                &uri_task,
+                &text,
+                client_version,
+                FilePass::Transactions(native, transaction, revision),
+            )
+            .await
+                || workspace.generation_revision() == revision
+            {
+                return;
+            }
         }
-        let mut native: Vec<Diagnostic> =
-            native_diagnostics_of(&workspace, &uri_task, NativePass::Fast)
-                .await
-                .iter()
-                .map(syntax_diag_to_lsp)
-                .collect();
-        let config = workspace.config.read().await.clone();
-        let config = native_lint_config(&workspace, config).await;
-        drop_silenced_native_rules(&mut native, &config);
-        publish_if_current(
-            &workspace,
-            &client,
-            &state,
-            &uri_task,
-            &text,
-            client_version,
-            FilePass::Transactions(native, transaction, revision),
-        )
-        .await;
     }));
     tasks.insert(uri.clone(), handle);
 }
@@ -3794,6 +3863,61 @@ mod tests {
             .await
             .diagnostics_scope = al_project::config::DiagnosticsScope::Project;
         (service, sent)
+    }
+
+    #[tokio::test]
+    async fn transaction_refresh_retries_after_another_open_file_changes() {
+        use std::time::Duration;
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let workspace = &server.workspace;
+        workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::OpenFiles;
+        let a = Url::parse("file:///proj/Writer.Codeunit.al").unwrap();
+        let b = Url::parse("file:///proj/Other.Codeunit.al").unwrap();
+        for (uri, source) in [
+            (&a, "codeunit 50140 Writer { procedure Run() var Customer: Record Customer; begin Customer.Modify(); Commit(); end; }"),
+            (&b, "codeunit 50141 Other { }"),
+        ] {
+            workspace.documents.open_with_client_version(uri.clone(), source.into(), 1).unwrap();
+            al_workspace::on_document_change(workspace, uri, source);
+        }
+        let text = workspace.documents.get_text_arc(&a).unwrap();
+        let pause = crate::server::cancel::test_pause::pause_workspace(workspace);
+        schedule_transaction_refresh(server, &a, &text, 1).await;
+        let task = server.transaction_tasks.lock().await.remove(&a).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pause.arrived() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (changed, _) = workspace
+            .documents
+            .apply_versioned_changes_and_get(
+                &b,
+                2,
+                &[al_source::documents::TextChange {
+                    range: None,
+                    text: "codeunit 50141 Other { } // edit".into(),
+                }],
+            )
+            .unwrap();
+        al_workspace::on_document_change(workspace, &b, &changed);
+        drop(pause);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            sent.sent().await.iter().any(|(uri, n)| *uri == a && *n > 0),
+            "A never received a refreshed report"
+        );
+        assert!(server.session.transaction_cache.lock().await[&a]
+            .diagnostics
+            .iter()
+            .any(is_transaction));
     }
 
     #[tokio::test]

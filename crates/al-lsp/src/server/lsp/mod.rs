@@ -2164,6 +2164,13 @@ impl LanguageServer for AlLsp {
         // mutation and the read, feeding a version-skewed snapshot into the
         // debounced diagnostics task.
         let previous = al_workspace::PreviousParse::capture(&self.workspace, &uri);
+        // A range-less change replaces the whole document. Keep the old
+        // overlay just until we map the accepted batch to its final text.
+        let replaced = changes
+            .iter()
+            .any(|c| c.range.is_none())
+            .then(|| self.workspace.documents.get_text_arc(&uri))
+            .flatten();
         match self.workspace.documents.apply_versioned_changes_and_get(
             &uri,
             client_version,
@@ -2172,7 +2179,11 @@ impl LanguageServer for AlLsp {
             Ok((text_arc, _version)) => {
                 // A rejected batch must never move the displayed ranges.
                 if let Some(cached) = self.session.transaction_cache.lock().await.get_mut(&uri) {
-                    cached.remap(&params.content_changes);
+                    if let Some(before) = replaced {
+                        cached.remap_replacement(&before, &text_arc);
+                    } else {
+                        cached.remap(&params.content_changes);
+                    }
                 }
                 // The file's last Microsoft diagnostics stay until the
                 // debounced pass replaces them, so they do not blink out on

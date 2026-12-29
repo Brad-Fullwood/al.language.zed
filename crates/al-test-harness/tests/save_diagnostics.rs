@@ -139,6 +139,82 @@ async fn open_transactions() -> (tempfile::TempDir, LspClient, Problems) {
 }
 
 #[tokio::test]
+async fn transaction_full_replacement_shifts_warnings_in_the_first_report() {
+    let (_root, mut client, mut problems) = open_transactions().await;
+    let uri = client.file_uri(SOURCE);
+    client
+        .change_file_no_wait(SOURCE, &format!("\n{TRANSACTIONS}"))
+        .await;
+    problems
+        .until(&mut client, "whole buffer", Duration::from_secs(5), |p| {
+            p.0[&uri].0 == Some(1)
+        })
+        .await;
+    let mut lines: Vec<_> = problems.0[&uri]
+        .1
+        .iter()
+        .filter(|d| d["code"] == "AL-NL003" || d["code"] == "AL-NL004")
+        .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [8, 9, 10]);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_subscriber_loses_its_post_write_evidence() {
+    use subscribers::{LISTENERS, TABLE_HANDLERS};
+    let root = subscribers::project();
+    let original = fs::read_to_string(root.path().join(LISTENERS)).unwrap();
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "diagnosticsScope": "openFiles", "diagnosticsTrigger": "continuous",
+            "enableCodeAnalysis": false, "backgroundCodeAnalysis": false,
+            "nativeLintRules": {"AL-NL003": true}
+        }}),
+    )
+    .await
+    .unwrap();
+    let uri = client.file_uri(LISTENERS);
+    let mut problems = Problems::default();
+    let limit = Duration::from_secs(10);
+    client.open_file_no_wait(LISTENERS, &original).await;
+    let count = TABLE_HANDLERS.len();
+    problems
+        .until(&mut client, "after event", limit, |p| {
+            p.has(&uri, Some(0), "AL-NL003", count)
+        })
+        .await;
+    let (row, line) = original
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("OnAfterModifyEvent"))
+        .unwrap();
+    let col = line.find("OnAfterModifyEvent").unwrap() as u32;
+    let version = client
+        .change_range_no_wait(
+            LISTENERS,
+            (row as u32, col)..(row as u32, col + 18),
+            "OnBeforeModifyEvent",
+        )
+        .await;
+    problems
+        .until(&mut client, "before event", limit, |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    let first = problems.has(&uri, Some(version), "AL-NL003", count - 1);
+    problems
+        .until(&mut client, "graph agrees", limit, |p| {
+            p.has(&uri, Some(version), "AL-NL003", count - 1)
+        })
+        .await;
+    assert!(first, "the first report still had the post-write warning");
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn transaction_line_deletion_moves_the_surviving_warning() {
     let (_root, mut client, mut problems) = open_transactions().await;
     let uri = client.file_uri(SOURCE);
