@@ -235,9 +235,13 @@ pub fn cmd_doctor(json: bool) -> ExitCode {
         Ok(r) => r,
         Err(code) => return code,
     };
-    let exit_code = doctor_exit_code(&result);
+    print_doctor(&result, json)
+}
+
+fn print_doctor(result: &serde_json::Value, json: bool) -> ExitCode {
+    let exit_code = doctor_exit_code(result);
     if json {
-        print_json(&result);
+        print_json(result);
         return exit_code;
     }
     let checks = [
@@ -298,6 +302,9 @@ pub fn cmd_doctor(json: bool) -> ExitCode {
         );
         transient_loading = true;
     }
+    for line in dependency_warnings(&result["project"]) {
+        println!("{}", terminal_text(&line));
+    }
     if let Some(notes) = result["launchTargets"].as_array() {
         for note in notes.iter().filter_map(serde_json::Value::as_str) {
             println!("[info] {}", terminal_text(note));
@@ -314,6 +321,38 @@ pub fn cmd_doctor(json: bool) -> ExitCode {
         }
     );
     exit_code
+}
+
+fn dependency_warnings(project: &serde_json::Value) -> Vec<String> {
+    let Some(issues) = project["dependencyIssues"].as_array() else {
+        return Vec::new();
+    };
+    let root = text_field(project, "root", "selected project");
+    issues
+        .iter()
+        .map(|issue| {
+            let versions = issue["availableVersions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(terminal_text)
+                .collect::<Vec<_>>();
+            let available = if versions.is_empty() {
+                "none identified".into()
+            } else {
+                versions.join(", ")
+            };
+            format!(
+                "[warn] {root} — {} ({}) {}. Requires >= {}, available {available}. {}",
+                text_field(issue, "name", "Dependency"),
+                text_field(issue, "appId", "unknown ID"),
+                text_field(issue, "status", "unresolved"),
+                text_field(issue, "requiredVersion", "?"),
+                text_field(issue, "advice", "")
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn doctor_exit_code(result: &serde_json::Value) -> ExitCode {
@@ -499,16 +538,40 @@ mod clear_cache_tests {
     }
 
     #[test]
+    fn doctor_warnings_include_scope_versions_and_safe_advice() {
+        assert!(dependency_warnings(&serde_json::json!({})).is_empty());
+        let project = serde_json::json!({"root":"Demo/Consumer","dependencyIssues":[{
+            "name":"Lib\nName","appId":"abc","status":"incompatible","requiredVersion":"2.10",
+            "availableVersions":["2.8","2.9"],"advice":"Update symbols."
+        }]});
+        let lines = dependency_warnings(&project);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains('\n'));
+        assert!(lines[0].contains("Demo/Consumer"));
+        assert!(
+            lines[0].contains(
+                "(abc) incompatible. Requires >= 2.10, available 2.8, 2.9. Update symbols."
+            )
+        );
+    }
+
+    #[test]
     fn doctor_status_is_identical_for_human_and_json_callers() {
         let healthy = serde_json::json!({
             "launchTargets": ["Different environmentName."],
             "altoolInstalled": true,
             "dotnetVersion": "10.0.100",
-            "project": {},
+            "project": {"root":"Demo/Consumer","dependencyIssues":[{
+                "appId":"aaaaaaaa-0000-4000-8000-000000000001","name":"Library",
+                "status":"incompatible","requiredVersion":"2.10.0.0",
+                "availableVersions":["2.9.0.0"],"advice":"Update symbols."
+            }]},
             "indexedSymbols": 1,
             "workspaceFiles": 1,
         });
         assert_eq!(doctor_exit_code(&healthy), ExitCode::SUCCESS);
+        assert_eq!(print_doctor(&healthy, false), ExitCode::SUCCESS);
+        assert_eq!(print_doctor(&healthy, true), ExitCode::SUCCESS);
 
         let loading = serde_json::json!({
             "altoolInstalled": true,

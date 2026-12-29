@@ -11,6 +11,9 @@ use al_project::toolchain::{validate_toolchain, ToolchainValidation};
 
 use crate::Workspace;
 
+mod dependencies;
+#[cfg(test)]
+mod dependency_tests;
 mod launch_targets;
 
 /// The longest `dotnet --version` may run before the diagnostic kills it.
@@ -50,6 +53,8 @@ pub struct ProjectInfo {
     pub version: String,
     pub root: String,
     pub packages: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_issues: Vec<dependencies::DependencyIssue>,
 }
 
 /// Run a full health check on the workspace.
@@ -60,14 +65,7 @@ pub fn doctor(workspace: &Workspace) -> DoctorReport {
     // The guards are dropped before `dotnet` runs. The version check can take
     // up to `DOTNET_VERSION_TIMEOUT`, and holding a read guard through it would
     // block writers of the toolchain and project for that long.
-    let (
-        altool_installed,
-        toolchain_info,
-        toolchain_validation,
-        project_info,
-        project_root,
-        dotnet_root,
-    ) = {
+    let (altool_installed, toolchain_info, toolchain_validation, loaded, dotnet_root) = {
         let tc = workspace.toolchain.try_read().ok();
         let project = workspace.project.try_read().ok();
 
@@ -83,31 +81,31 @@ pub fn doctor(workspace: &Workspace) -> DoctorReport {
         let toolchain_validation = tc_ref.map(validate_toolchain);
 
         let loaded = project.as_deref().and_then(Option::as_ref);
-        let project_info = loaded.map(|p| ProjectInfo {
-            name: p.app_json.name.clone(),
-            publisher: p.app_json.publisher.clone(),
-            version: p.app_json.version.clone(),
-            root: p.root.display().to_string(),
-            packages: p.packages.len(),
-        });
-
         let dotnet_root = tc_ref.map(|t| t.dotnet_root.clone());
 
         (
             tc_ref.is_some(),
             toolchain_info,
             toolchain_validation,
-            project_info,
-            loaded.map(|p| p.root.clone()),
+            loaded.cloned(),
             dotnet_root,
         )
     };
 
+    let project_info = loaded.as_ref().map(|p| ProjectInfo {
+        name: p.app_json.name.clone(),
+        publisher: p.app_json.publisher.clone(),
+        version: p.app_json.version.clone(),
+        root: p.root.display().to_string(),
+        packages: p.packages.len(),
+        dependency_issues: dependencies::issues(workspace, p),
+    });
+
     // Read both files afresh after releasing the workspace locks. The project
     // caches only the configuration selected for commands.
-    let launch_targets = project_root
-        .as_deref()
-        .map(launch_targets::compare)
+    let launch_targets = loaded
+        .as_ref()
+        .map(|p| launch_targets::compare(&p.root))
         .unwrap_or_default();
 
     // Use the toolchain's own `dotnet` when it has one, so the version shown is

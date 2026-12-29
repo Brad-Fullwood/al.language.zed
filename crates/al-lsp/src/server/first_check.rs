@@ -246,6 +246,14 @@ pub(crate) fn doctor_text(report: &DoctorReport, server: &Path, explorer: Option
         ),
         None => line(false, "Project: no app.json was loaded.".to_string()),
     }
+    if let Some(project) = &report.project {
+        for issue in &project.dependency_issues {
+            line(
+                false,
+                al_project::trust::escape_controls(&issue.to_string()),
+            );
+        }
+    }
     match &report.toolchain {
         Some(toolchain) => line(
             true,

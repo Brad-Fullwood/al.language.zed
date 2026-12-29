@@ -200,11 +200,12 @@ pub fn run(cli: Cli) -> ExitCode {
             lsp::cmd_position_query("definition", &file, line, col, cli.json)
         }
         Commands::FieldJourney {
+            export,
             file,
             line,
             col,
             sources,
-        } => commands::journey::run(&file, line, col, &sources, cli.json),
+        } => commands::journey::run(&file, line, col, &sources, cli.json, export),
         Commands::References { file, line, col } => {
             lsp::cmd_position_query("references", &file, line, col, cli.json)
         }

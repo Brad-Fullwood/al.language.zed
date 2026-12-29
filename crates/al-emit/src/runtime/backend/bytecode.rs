@@ -642,7 +642,9 @@ impl<'a> Program<'a> {
         Some(Jump)
     }
 
-    fn predicate_exit(&mut self, value: Node<'_>) -> Option<()> {
+    // The caller emits the final false branch followed by the true arm.
+    // An AND also needs the first comparison patched to the same false arm.
+    fn predicate_test(&mut self, value: Node<'_>) -> Option<(Op, Option<usize>)> {
         // The grammar flattens infix operators. Only join two complete,
         // parenthesised comparisons so no precedence needs to be inferred.
         let grouped = |operand| {
@@ -653,27 +655,30 @@ impl<'a> Program<'a> {
                 && inner.named_child_count() == 3)
                 .then_some(operand)
         };
-        let mut on_false = None;
-        let test = match children(value).as_slice() {
-            [lhs, op, rhs]
-                if self.text(*op).eq_ignore_ascii_case("and")
-                    || self.text(*op).eq_ignore_ascii_case("or") =>
-            {
-                // Both leaves use the same total, read-only subset. An OR
-                // hit returns immediately. An AND miss shares the final false.
+        let parts = children(value);
+        if let [lhs, op, rhs] = parts.as_slice() {
+            let is_or = self.text(*op).eq_ignore_ascii_case("or");
+            if is_or || self.text(*op).eq_ignore_ascii_case("and") {
                 let left = self.comparison(grouped(*lhs)?)?;
                 let branch = self.code.len();
-                if self.text(*op).eq_ignore_ascii_case("or") {
-                    self.code
-                        .extend([(left, branch as i32 + 3), (ReturnTrue, 0)]);
+                if is_or {
+                    // A miss evaluates the right test. A hit skips it.
+                    self.code.extend([(left, branch as i32 + 3), (Jump, 0)]);
                 } else {
                     self.code.push((left, 0));
-                    on_false = Some(branch);
                 }
-                self.comparison(grouped(*rhs)?)?
+                let right = self.comparison(grouped(*rhs)?)?;
+                if is_or {
+                    self.code[branch + 1].1 = self.code.len() as i32 + 2;
+                }
+                return Some((right, (!is_or).then_some(branch)));
             }
-            _ => self.comparison(value)?,
-        };
+        }
+        Some((self.comparison(value)?, None))
+    }
+
+    fn predicate_exit(&mut self, value: Node<'_>) -> Option<()> {
+        let (test, on_false) = self.predicate_test(value)?;
         let target = self.code.len() as i32 + 3;
         if let Some(branch) = on_false {
             self.code[branch].1 = target;
@@ -841,7 +846,12 @@ impl<'a> Program<'a> {
                         self.statement(body, depth + 1)?;
                     }
                 }
-                let test = self.comparison(field("condition")?)?;
+                let condition = field("condition")?;
+                let (test, on_false) = if self.predicate {
+                    self.predicate_test(condition)?
+                } else {
+                    (self.comparison(condition)?, None)
+                };
                 // Comparisons consume both operands and jump on false.
                 if n.kind() == "repeat_statement" {
                     self.code.push((test, start as i32 + 1));
@@ -863,6 +873,9 @@ impl<'a> Program<'a> {
                         self.code[join].1 = self.code.len() as i32 + 1;
                     } else {
                         self.code[branch].1 = self.code.len() as i32 + 1;
+                    }
+                    if let Some(first) = on_false {
+                        self.code[first].1 = self.code[branch].1;
                     }
                 }
             }
@@ -1365,6 +1378,14 @@ mod tests {
                     "exit((Quantity < Minimum) or (Quantity in [2147483647]))", [true, false, true]);
                 membership(["1", "2", "3"],
                     "exit((Quantity in [1..2]) and (Quantity in [2..3]))", [false, true, false]);
+                let guard = "if (Quantity <= 0) oR (Quantity > Minimum) then exit(false); exit(true)";
+                verify("Integer", ["0", "1", "2"], guard, [false, true, false]);
+                verify("Integer", ["0", "-1", "1"], guard, [false, false, false]);
+                verify("Decimal", ["0.001", "0.002", "0.003"], guard, [true, true, false]);
+                let allowed_guard = "if (Quantity in [1,3..5]) AnD (Minimum > 0) then exit(true) else exit(false)";
+                membership(["1", "2", "3"], allowed_guard, [true, false, true]);
+                membership(["4", "5", "6"], allowed_guard, [true, true, false]);
+                membership(["1", "0", "5"], allowed_guard, [false, false, false]);
                 let order = "exit(Quantity in [2..5, 10])";
                 membership(["1", "2", "3"], order, [false, true, true]);
                 membership(["4", "5", "6"], order, [true, true, false]);
@@ -1530,11 +1551,55 @@ mod tests {
     }
 
     #[test]
-    fn strict_compound_exits_require_two_grouped_total_tests() {
-        let accepts = |condition: &str| {
+    fn strict_compound_guards_branch_to_the_correct_arm() {
+        check(
+            "procedure CanShip(Qty: Integer; Available: Integer): Boolean begin
+                if (Qty <= 0) or (Qty > Available) then exit(false); exit(true); end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                // An OR hit skips the second comparison to return false.
+                assert_eq!(
+                    p.code[2..],
+                    [
+                        (Le, 5),
+                        (Jump, 8),
+                        (Load, 1),
+                        (Load, 2),
+                        (Gt, 9),
+                        (ReturnFalse, 0),
+                        (ReturnTrue, 0),
+                    ]
+                );
+            },
+        );
+        check(
+            "procedure Allowed(Status: Integer; Qty: Integer): Boolean begin
+                if (Status in [1,3..5]) and (Qty > 0) then exit(true) else exit(false); end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                // Both the set miss and the quantity miss reach the else.
+                assert_eq!(
+                    p.code[9..],
+                    [
+                        (Jump, 16),
+                        (Load, 2),
+                        (Push, 0),
+                        (Gt, 16),
+                        (ReturnTrue, 0),
+                        (Jump, 17),
+                        (ReturnFalse, 0),
+                    ]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn strict_compound_predicates_require_two_grouped_total_tests() {
+        let accepts = |body: &str| {
             let unit = format!(
                 "codeunit 50100 Probe {{
-                procedure Eligible(A: Integer; B: Integer): Boolean begin exit({condition}); end;
+                procedure Eligible(A: Integer; B: Integer): Boolean begin {body}; end;
             }}"
             );
             compile_unit(&unit, &mut ProcedureCounts::default(), true).is_ok()
@@ -1555,10 +1620,14 @@ mod tests {
             "(A > 0) or (B in [1,])",
             "(A > 0) or (B = )",
         ] {
-            assert!(!accepts(condition), "{condition}");
+            assert!(!accepts(&format!("exit({condition})")), "{condition}");
+            assert!(
+                !accepts(&format!("if {condition} then exit(true)")),
+                "{condition}"
+            );
         }
-        // 169 singletons, two miss jumps and three returns fill all 512
-        // instructions for OR. AND saves one return.
+        // 169 singletons, two miss jumps, a shortcut and two returns fill
+        // all 512 instructions for OR. AND saves one jump.
         let left = (0..85).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
         for (count, fits) in [(84, true), (85, false)] {
             let list = (0..count)
@@ -1567,7 +1636,7 @@ mod tests {
                 .join(",");
             for op in ["and", "or"] {
                 assert_eq!(
-                    accepts(&format!("(A in [{left}]) {op} (B in [{list}])")),
+                    accepts(&format!("exit((A in [{left}]) {op} (B in [{list}]))")),
                     fits
                 );
             }
@@ -1667,6 +1736,8 @@ mod tests {
             predicate.replace("begin", "begin A := B;"),
             predicate.replace("begin", "begin while A < B do"),
             predicate.replace("begin", "begin if A then"),
+            predicate.replace("begin", "begin if (A = B) or (B < 1) then A := B;"),
+            predicate.replace("Integer", "Decimal").replace("begin", "begin if (A = B) and (B < 0.000000000000000001) then"),
             predicate.replace("begin", "var C: Integer; begin"),
             predicate.replace("exit(A >= B);", &"exit(A >= B);".repeat(103)),
             format!("{predicate} procedure Score(X: Integer): Integer begin exit(1 + Eligible(X, X)); end;"),
