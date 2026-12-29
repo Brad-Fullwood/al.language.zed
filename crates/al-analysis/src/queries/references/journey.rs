@@ -76,7 +76,10 @@ pub fn field_journey(
             .map_err(|e| e.to_string())?;
         al_workspace::on_document_change(&ws, &uri, text);
         selected.get_or_insert_with(|| uri.clone());
-        files.insert(uri, path);
+        // Match on_document_change's index key. A canonical Windows path can
+        // have a verbatim prefix that the file URL does not retain.
+        let indexed_path = uri.to_file_path().map_err(|_| "Invalid file path")?;
+        files.insert(uri, indexed_path);
     }
     let uri = selected.as_ref().ok_or(SELECT)?;
     let (table, field, start) = select_field(&ws, &files, uri, position)?;

@@ -54,6 +54,38 @@ fn bound_dispatch_sites_only() {
 }
 
 #[test]
+fn equivalent_paths_share_one_declaration_but_a_second_file_is_ambiguous() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("Dispatch #1.al");
+    let other = root.path().join("Other.al");
+    std::fs::copy(DEMO, &file).unwrap();
+    std::fs::copy(DEMO, &other).unwrap();
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    // On Windows canonicalize supplies a verbatim path alongside the relative one.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_al-explorer"));
+    command
+        .current_dir(root.path())
+        .args([
+            "field-journey",
+            "sub/../Dispatch #1.al",
+            "8",
+            "18",
+            "--json",
+        ])
+        .arg(file.canonicalize().unwrap());
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["sites"].as_array().unwrap().len(), 6);
+    assert_eq!(json["dynamic_lookups"].as_array().unwrap().len(), 1);
+
+    let output = command.arg(other).output().unwrap();
+    assert!(!output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error"], "Ambiguous or missing table Demo Dispatch");
+}
+
+#[test]
 fn refuse_unresolved_or_ambiguous_selections() {
     let scratch = tempfile::tempdir().unwrap();
     let other = scratch.path().join("Duplicate.al");
