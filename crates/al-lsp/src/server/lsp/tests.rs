@@ -2933,10 +2933,14 @@ mod project_diagnostics_close_tests {
             ..Diagnostic::default()
         };
         server
-            .transaction_diagnostic_cache
+            .session
+            .transaction_cache
             .lock()
             .await
-            .insert(uri.clone(), vec![previous]);
+            .entry(uri.clone())
+            .or_default()
+            .diagnostics
+            .push(previous);
 
         diagnostics::publish_diagnostics(server, &uri, text, 1).await;
         settle().await;

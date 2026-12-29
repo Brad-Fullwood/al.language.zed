@@ -166,6 +166,9 @@ fn fail_startup(state: &watch::Sender<WorkspaceInitState>, message: String) -> b
 pub(crate) struct LspSessionState {
     cancelled: Arc<AtomicBool>,
     ended: Arc<tokio::sync::Notify>,
+    /// File and project publishers share the last verified transaction list.
+    pub(crate) transaction_cache:
+        Arc<Mutex<std::collections::HashMap<Url, diagnostics::CachedTransactions>>>,
 }
 
 impl LspSessionState {
@@ -577,10 +580,6 @@ pub struct AlServer {
     /// these without repeating multi-second bridge calls.
     pub(crate) semantic_diagnostic_cache:
         Arc<Mutex<std::collections::HashMap<Url, diagnostics::CachedSemanticDiagnostics>>>,
-    /// Last `AL-NL003/4` findings per document, shown by the first publish of
-    /// the next edit while the call graph pass recomputes them (journey-20).
-    pub(crate) transaction_diagnostic_cache:
-        Arc<Mutex<std::collections::HashMap<Url, Vec<Diagnostic>>>>,
     /// The pending debounced call graph pass per document.
     pub(crate) transaction_tasks:
         Arc<Mutex<std::collections::HashMap<Url, tokio::task::JoinHandle<()>>>>,
@@ -656,7 +655,6 @@ impl AlServer {
             restores: restores::Restores::default(),
             workspace_diagnostic_uris: Arc::new(Mutex::new(std::collections::HashSet::new())),
             semantic_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            transaction_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
             transaction_tasks: Arc::new(Mutex::new(std::collections::HashMap::new())),
             initial_al_settings: tokio::sync::RwLock::new(serde_json::Value::Null),
         }
@@ -677,7 +675,6 @@ impl AlServer {
     pub(crate) fn diagnostic_publication_state(&self) -> diagnostics::DiagnosticPublicationState {
         diagnostics::DiagnosticPublicationState {
             semantic_cache: Arc::clone(&self.semantic_diagnostic_cache),
-            transaction_cache: Arc::clone(&self.transaction_diagnostic_cache),
             published_uris: Arc::clone(&self.workspace_diagnostic_uris),
             session: self.session.clone(),
             initial_pass: self.initial_pass.get().cloned().unwrap_or_default(),
@@ -1247,7 +1244,7 @@ impl AlServer {
             (advisory, package_paths_changed)
         };
         self.semantic_diagnostic_cache.lock().await.clear();
-        self.transaction_diagnostic_cache.lock().await.clear();
+        self.session.transaction_cache.lock().await.clear();
         if let Some(advisory) = advisory {
             self.client
                 .show_message(MessageType::WARNING, advisory)
@@ -2167,12 +2164,27 @@ impl LanguageServer for AlLsp {
         // mutation and the read, feeding a version-skewed snapshot into the
         // debounced diagnostics task.
         let previous = al_workspace::PreviousParse::capture(&self.workspace, &uri);
+        // A range-less change replaces the whole document. Keep the old
+        // overlay just until we map the accepted batch to its final text.
+        let replaced = changes
+            .iter()
+            .any(|c| c.range.is_none())
+            .then(|| self.workspace.documents.get_text_arc(&uri))
+            .flatten();
         match self.workspace.documents.apply_versioned_changes_and_get(
             &uri,
             client_version,
             &changes,
         ) {
             Ok((text_arc, _version)) => {
+                // A rejected batch must never move the displayed ranges.
+                if let Some(cached) = self.session.transaction_cache.lock().await.get_mut(&uri) {
+                    if let Some(before) = replaced {
+                        cached.remap_replacement(&before, &text_arc);
+                    } else {
+                        cached.remap(&params.content_changes);
+                    }
+                }
                 // The file's last Microsoft diagnostics stay until the
                 // debounced pass replaces them, so they do not blink out on
                 // every keystroke.
@@ -2296,7 +2308,7 @@ impl LanguageServer for AlLsp {
         {
             self.semantic_diagnostic_cache.lock().await.remove(&uri);
         }
-        self.transaction_diagnostic_cache.lock().await.remove(&uri);
+        self.session.transaction_cache.lock().await.remove(&uri);
         if let Some(task) = self.transaction_tasks.lock().await.remove(&uri) {
             task.abort();
         }

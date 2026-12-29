@@ -228,6 +228,52 @@ fn open_file(server: &AlServer, uri: &Url, text: &str) {
     al_workspace::on_document_change(&server.workspace, uri, text);
 }
 
+#[tokio::test]
+async fn stale_transaction_scheduler_cannot_cancel_a_reopened_buffers_refresh() {
+    let uri = Url::parse("file:///proj/Example.al").unwrap();
+    let (service, _socket) = LspService::new(crate::server::AlLsp::new);
+    let server = service.inner();
+    open_file(server, &uri, BROKEN);
+    let previous = server.workspace.documents.get_text_arc(&uri).unwrap();
+    assert!(server.workspace.documents.close(&uri));
+    open_file(server, &uri, BROKEN);
+    let current = server.workspace.documents.get_text_arc(&uri).unwrap();
+    schedule_transaction_refresh(server, &uri, &current, 1).await;
+    let pending = server.transaction_tasks.lock().await[&uri].id();
+    schedule_transaction_refresh(server, &uri, &previous, 1).await;
+    assert_eq!(server.transaction_tasks.lock().await[&uri].id(), pending);
+}
+
+#[tokio::test]
+async fn an_old_transaction_pass_cannot_restore_a_changed_publishers_warning() {
+    let uri = Url::parse("file:///proj/Subscriber.al").unwrap();
+    let (service, _socket) = LspService::new(crate::server::AlLsp::new);
+    let server = service.inner();
+    open_file(server, &uri, BROKEN);
+    let text = server.workspace.documents.get_text_arc(&uri).unwrap();
+    let revision = server.workspace.generation_revision();
+    server.workspace.mark_generation_changed();
+    let state = server.diagnostic_publication_state();
+    assert!(
+        !publish_if_current(
+            &server.workspace,
+            &server.client,
+            &state,
+            &uri,
+            &text,
+            1,
+            FilePass::Transactions(vec![], vec![Diagnostic::default()], revision),
+        )
+        .await
+    );
+    assert!(!server
+        .session
+        .transaction_cache
+        .lock()
+        .await
+        .contains_key(&uri));
+}
+
 async fn file_compilation(server: &AlServer) -> FilePass {
     FilePass::Compiler(
         vec![],

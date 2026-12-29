@@ -94,6 +94,311 @@ impl Problems {
     }
 }
 
+const TRANSACTIONS: &str = "codeunit 50102 Main
+{
+    [TryFunction]
+    local procedure Attempt()
+    var
+        Entry: Record Customer;
+    begin
+        Entry.Modify();
+        /* 🦀 */ Commit();
+        Commit();
+    end;
+    local procedure Commit(Value: Integer)
+    begin
+    end;
+}
+";
+
+async fn open_transactions() -> (tempfile::TempDir, LspClient, Problems) {
+    let root = project();
+    let original = TRANSACTIONS;
+    replace(root.path(), SOURCE, original);
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "diagnosticsScope": "openFiles", "diagnosticsTrigger": "continuous",
+            "enableCodeAnalysis": false, "backgroundCodeAnalysis": false,
+            "nativeLintRules": {"AL-NL003": true, "AL-NL004": true}
+        }}),
+    )
+    .await
+    .unwrap();
+    let uri = client.file_uri(SOURCE);
+    let mut problems = Problems::default();
+    assert_eq!(client.open_file_no_wait(SOURCE, original).await, 0);
+    let limit = Duration::from_secs(10);
+    problems
+        .until(&mut client, "initial warnings", limit, |p| {
+            p.has(&uri, Some(0), "AL-NL003", 2) && p.has(&uri, Some(0), "AL-NL004", 1)
+        })
+        .await;
+
+    (root, client, problems)
+}
+
+#[tokio::test]
+async fn transaction_full_replacement_shifts_warnings_in_the_first_report() {
+    let (_root, mut client, mut problems) = open_transactions().await;
+    let uri = client.file_uri(SOURCE);
+    client
+        .change_file_no_wait(SOURCE, &format!("\n{TRANSACTIONS}"))
+        .await;
+    problems
+        .until(&mut client, "whole buffer", Duration::from_secs(5), |p| {
+            p.0[&uri].0 == Some(1)
+        })
+        .await;
+    let mut lines: Vec<_> = problems.0[&uri]
+        .1
+        .iter()
+        .filter(|d| d["code"] == "AL-NL003" || d["code"] == "AL-NL004")
+        .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [8, 9, 10]);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_subscriber_loses_its_post_write_evidence() {
+    use subscribers::{LISTENERS, TABLE_HANDLERS};
+    let root = subscribers::project();
+    let original = fs::read_to_string(root.path().join(LISTENERS)).unwrap();
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "diagnosticsScope": "openFiles", "diagnosticsTrigger": "continuous",
+            "enableCodeAnalysis": false, "backgroundCodeAnalysis": false,
+            "nativeLintRules": {"AL-NL003": true}
+        }}),
+    )
+    .await
+    .unwrap();
+    let uri = client.file_uri(LISTENERS);
+    let mut problems = Problems::default();
+    let limit = Duration::from_secs(10);
+    client.open_file_no_wait(LISTENERS, &original).await;
+    let count = TABLE_HANDLERS.len();
+    problems
+        .until(&mut client, "after event", limit, |p| {
+            p.has(&uri, Some(0), "AL-NL003", count)
+        })
+        .await;
+    let (row, line) = original
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("OnAfterModifyEvent"))
+        .unwrap();
+    let col = line.find("OnAfterModifyEvent").unwrap() as u32;
+    let version = client
+        .change_range_no_wait(
+            LISTENERS,
+            (row as u32, col)..(row as u32, col + 18),
+            "OnBeforeModifyEvent",
+        )
+        .await;
+    problems
+        .until(&mut client, "before event", limit, |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    let first = problems.has(&uri, Some(version), "AL-NL003", count - 1);
+    problems
+        .until(&mut client, "graph agrees", limit, |p| {
+            p.has(&uri, Some(version), "AL-NL003", count - 1)
+        })
+        .await;
+    assert!(first, "the first report still had the post-write warning");
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_line_deletion_moves_the_surviving_warning() {
+    let (_root, mut client, mut problems) = open_transactions().await;
+    let uri = client.file_uri(SOURCE);
+    let version = client
+        .change_range_no_wait(SOURCE, (8, 0)..(9, 0), "")
+        .await;
+    problems
+        .until(&mut client, "line deletion", Duration::from_secs(5), |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    let commits: Vec<_> = problems.0[&uri]
+        .1
+        .iter()
+        .filter(|d| d["code"] == "AL-NL003")
+        .map(|d| &d["range"])
+        .collect();
+    assert_eq!(
+        commits,
+        [&json!({"start":{"line":8,"character":8},"end":{"line":8,"character":14}})]
+    );
+    assert!(problems.has(&uri, Some(version), "AL-NL004", 1));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_local_overload_replaces_the_builtin() {
+    let (_root, mut client, mut problems) = open_transactions().await;
+    let uri = client.file_uri(SOURCE);
+    let version = client
+        .change_range_no_wait(SOURCE, (9, 15)..(9, 15), "1")
+        .await;
+    problems
+        .until(&mut client, "local overload", Duration::from_secs(5), |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    assert!(
+        problems.has(&uri, Some(version), "AL-NL003", 1),
+        "{problems:?}"
+    );
+    assert!(problems.0[&uri]
+        .1
+        .iter()
+        .any(|d| d["code"] == "AL-NL003" && d["range"]["start"]["line"] == 8));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_zero_argument_declaration_shadows_both_calls() {
+    let (_root, mut client, mut problems) = open_transactions().await;
+    let uri = client.file_uri(SOURCE);
+    let start = "    local procedure Commit(".len() as u32;
+    let end = start + "Value: Integer".len() as u32;
+    let version = client
+        .change_range_no_wait(SOURCE, (11, start)..(11, end), "")
+        .await;
+    problems
+        .until(&mut client, "local shadow", Duration::from_secs(5), |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    assert!(problems.has(&uri, Some(version), "AL-NL003", 0));
+    assert!(problems.has(&uri, Some(version), "AL-NL004", 1));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_publisher_change_survives_an_unrelated_subscriber_edit() {
+    use subscribers::{ENTRY, LISTENERS, TABLE_HANDLERS};
+    let root = subscribers::project();
+    let original = fs::read_to_string(root.path().join(LISTENERS)).unwrap();
+    let table = fs::read_to_string(root.path().join(ENTRY)).unwrap();
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "diagnosticsScope": "project", "diagnosticsTrigger": "continuous",
+            "enableCodeAnalysis": false, "backgroundCodeAnalysis": false,
+            "nativeLintRules": {"AL-NL003": true}
+        }}),
+    )
+    .await
+    .unwrap();
+    let uri = client.file_uri(LISTENERS);
+    let mut problems = Problems::default();
+    let limit = Duration::from_secs(10);
+    client.open_file_no_wait(LISTENERS, &original).await;
+    let count = TABLE_HANDLERS.len();
+    problems
+        .until(&mut client, "initial subscribers", limit, |p| {
+            p.has(&uri, Some(0), "AL-NL003", count)
+        })
+        .await;
+    // The file refresh can finish silently if the project already sent its list.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    replace(root.path(), ENTRY, &table.replace("50112", "50115"));
+    client.files_changed_on_disk(&[(ENTRY, 2)]).await;
+    problems
+        .until(&mut client, "publisher changed", limit, |p| {
+            p.has(&uri, Some(0), "AL-NL003", count - 1)
+        })
+        .await;
+    let version = client
+        .change_range_no_wait(LISTENERS, (0, 0)..(0, 0), " ")
+        .await;
+    problems
+        .until(&mut client, "subscriber edited", limit, |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    assert!(
+        problems.has(&uri, Some(version), "AL-NL003", count - 1),
+        "unexpected subscriber count {}",
+        problems.0[&uri]
+            .1
+            .iter()
+            .filter(|d| d["code"] == "AL-NL003")
+            .count()
+    );
+    client.shutdown().await;
+}
+
+/// A correction must be visible in the first versioned report, even before
+/// the quiet-time call graph refresh. Keep a second commit in the same file.
+#[tokio::test]
+async fn unsaved_transaction_correction_reaches_the_first_report() {
+    let (root, mut client, mut problems) = open_transactions().await;
+    let original = TRANSACTIONS;
+    let uri = client.file_uri(SOURCE);
+    let limit = Duration::from_secs(10);
+    let col = "        /* 🦀 */ ".encode_utf16().count() as u32;
+    let start = Instant::now();
+    let version = client
+        .change_range_no_wait(SOURCE, (8, col)..(8, col + 9), "")
+        .await;
+    problems
+        .until(&mut client, "first edited report", limit, |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    let first = start.elapsed();
+    let correct = |p: &Problems| {
+        p.has(&uri, Some(version), "AL-NL003", 1)
+            && p.has(&uri, Some(version), "AL-NL004", 1)
+            && p.0[&uri]
+                .1
+                .iter()
+                .any(|d| d["code"] == "AL-NL003" && d["range"]["start"]["line"] == 9)
+    };
+    let prompt = correct(&problems);
+    problems
+        .until(&mut client, "corrected warnings", limit, correct)
+        .await;
+    eprintln!("first report {first:?}, corrected {:?}", start.elapsed());
+    assert!(prompt, "the first report still showed a deleted Commit()");
+
+    // Removing the write also invalidates the still-present second Commit.
+    let version = client
+        .change_range_no_wait(SOURCE, (7, 8)..(7, 23), "")
+        .await;
+    problems
+        .until(&mut client, "write removed", limit, |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    for code in ["AL-NL003", "AL-NL004"] {
+        assert!(problems.has(&uri, Some(version), code, 0), "{problems:?}");
+    }
+
+    // Undo without saving. The delayed analysis must still restore both rules.
+    client.change_file_no_wait(SOURCE, original).await;
+    problems
+        .until(&mut client, "unsaved undo", limit, |p| {
+            p.has(&uri, Some(version + 1), "AL-NL003", 2)
+                && p.has(&uri, Some(version + 1), "AL-NL004", 1)
+        })
+        .await;
+    assert_eq!(
+        fs::read_to_string(root.path().join(SOURCE)).unwrap(),
+        original
+    );
+    client.shutdown().await;
+}
+
 #[tokio::test]
 async fn subscriber_commit_warnings_follow_edits_undo_and_the_unopened_table() {
     use subscribers::{ENTRY, LISTENERS, TABLE_HANDLERS};

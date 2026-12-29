@@ -225,20 +225,14 @@ fn is_diagnostic_anchor(sites: &ProcedureEffectSites) -> bool {
     !sites.writes.is_empty() || !sites.commits.is_empty() || is_try_function(sites)
 }
 
-// The effect collector records bare calls by spelling. Only a zero-argument
-// call without a matching declaration on this object can be the built-in.
-fn object_sites(
-    scope: tree_sitter::Node<'_>,
-    tree: &tree_sitter::Tree,
-    source: &str,
-) -> Vec<LocalSites> {
-    let procedures = al_insight::calls::node_effect_sites(scope, tree, source);
-    let mut counts = HashMap::new();
-    for sites in &procedures {
-        *counts.entry(sites.name.identifier_key()).or_insert(0usize) += 1;
-    }
-    let mut local_arities = Vec::new();
-    if counts.contains_key("commit") {
+/// Object-local overloads shared by the graph pass and the editor's validation
+/// of previously reported sites. Parameter lookup skips procedure bodies.
+#[derive(Default)]
+pub struct CommitOverloads(Vec<Option<std::ops::RangeInclusive<usize>>>);
+
+impl CommitOverloads {
+    pub fn in_object(scope: tree_sitter::Node<'_>, source: &str) -> Self {
+        let mut local_arities = Vec::new();
         super::definition::visit_procedure_headers(scope, |decl, name| {
             if al_syntax::node_text_clean(name, source.as_bytes())
                 .is_some_and(|n| n.is_identifier("Commit"))
@@ -246,15 +240,20 @@ fn object_sites(
                 local_arities.push(parameter_counts(decl));
             }
         });
+        Self(local_arities)
     }
-    let shadowed = local_arities
-        .iter()
-        .any(|arity| arity.as_ref().is_none_or(|range| range.contains(&0)));
-    let mut local = Vec::new();
-    for mut sites in procedures {
-        // Caller bodies are pooled by name before the graph chooses a
-        // subscriber, event or procedure node. Count across all three roles.
-        let ambiguous_caller = counts[&sites.name.identifier_key()] > 1;
+
+    /// Keep only built-in calls. Return whether to ignore the graph's
+    /// name-only edge to a local Commit declaration for this procedure.
+    pub fn retain_builtin(
+        &self,
+        scope: tree_sitter::Node<'_>,
+        sites: &mut ProcedureEffectSites,
+    ) -> bool {
+        let local_arities = &self.0;
+        let shadowed = local_arities
+            .iter()
+            .any(|arity| arity.as_ref().is_none_or(|range| range.contains(&0)));
         let mut ignore_local_commit = false;
         if !sites.commits.is_empty() {
             let mut commits = std::mem::take(&mut sites.commits).into_vec();
@@ -279,6 +278,31 @@ fn object_sites(
             });
             sites.commits = commits.into_boxed_slice();
         }
+        ignore_local_commit
+    }
+}
+
+fn object_sites(
+    scope: tree_sitter::Node<'_>,
+    tree: &tree_sitter::Tree,
+    source: &str,
+) -> Vec<LocalSites> {
+    let procedures = al_insight::calls::node_effect_sites(scope, tree, source);
+    let mut counts = HashMap::new();
+    for sites in &procedures {
+        *counts.entry(sites.name.identifier_key()).or_insert(0usize) += 1;
+    }
+    let overloads = if counts.contains_key("commit") {
+        CommitOverloads::in_object(scope, source)
+    } else {
+        CommitOverloads::default()
+    };
+    let mut local = Vec::new();
+    for mut sites in procedures {
+        // Caller bodies are pooled by name before the graph chooses a
+        // subscriber, event or procedure node. Count across all three roles.
+        let ambiguous_caller = counts[&sites.name.identifier_key()] > 1;
+        let ignore_local_commit = overloads.retain_builtin(scope, &mut sites);
         if is_diagnostic_anchor(&sites)
             || ambiguous_caller
             || ignore_local_commit

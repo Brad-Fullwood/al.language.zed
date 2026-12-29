@@ -65,12 +65,220 @@ impl CachedSemanticDiagnostics {
     }
 }
 
+/// Local evidence for a verified warning. Only the quiet-time graph pass
+/// can prove reachability, but a removed call or write disproves its old site.
+#[derive(Debug, PartialEq, Eq)]
+enum TransactionAnchor {
+    Commit(Option<String>),
+    SubscriberCommit(String),
+    Write(String, bool),
+    TryFunction,
+}
+
+type TransactionAnchors = std::collections::BTreeMap<(Position, Position), TransactionAnchor>;
+
+#[derive(Debug, Default)]
+pub(crate) struct CachedTransactions {
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    anchors: Option<TransactionAnchors>,
+    verified_buffer: std::sync::Weak<String>,
+}
+
+fn is_transaction(d: &Diagnostic) -> bool {
+    use al_analysis::queries::transaction_lint::{
+        COMMIT_AFTER_DATABASE_CHANGE, DATABASE_WRITE_IN_TRY_STACK,
+    };
+    matches!(&d.code, Some(NumberOrString::String(code)) if matches!(code.as_str(), COMMIT_AFTER_DATABASE_CHANGE | DATABASE_WRITE_IN_TRY_STACK))
+}
+
+fn advance(mut pos: Position, text: &str) -> Position {
+    for ch in text.chars() {
+        if ch == '\n' {
+            pos.line += 1;
+            pos.character = 0;
+        } else {
+            pos.character += ch.len_utf16() as u32;
+        }
+    }
+    pos
+}
+
+impl CachedTransactions {
+    // The parser's changed_span works in bytes. The editor needs UTF-16
+    // positions for the common prefix and the two ends of the changed span.
+    pub(crate) fn remap_replacement(&mut self, old: &str, new: &str) {
+        if self.diagnostics.is_empty() || old == new {
+            return;
+        }
+        fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+            a.zip(b)
+                .take_while(|(x, y)| x == y)
+                .map(|(ch, _)| ch.len_utf8())
+                .sum()
+        }
+        let prefix = common_bytes(old.chars(), new.chars());
+        let start = advance(Position::default(), &old[..prefix]);
+        let (old, new) = (&old[prefix..], &new[prefix..]);
+        let suffix = common_bytes(old.chars().rev(), new.chars().rev());
+        self.remap_range(
+            Range::new(start, advance(start, &old[..old.len() - suffix])),
+            advance(start, &new[..new.len() - suffix]),
+        );
+    }
+
+    // Each incremental range is relative to the preceding change in the batch.
+    pub(crate) fn remap(&mut self, changes: &[TextDocumentContentChangeEvent]) {
+        for change in changes {
+            if self.diagnostics.is_empty() {
+                break;
+            }
+            if let Some(range) = change.range {
+                self.remap_range(range, advance(range.start, &change.text));
+            }
+        }
+    }
+
+    fn remap_range(&mut self, range: Range, end: Position) {
+        let shift = |pos: Position| {
+            Position::new(
+                end.line + (pos.line - range.end.line),
+                if pos.line == range.end.line {
+                    end.character + (pos.character - range.end.character)
+                } else {
+                    pos.character
+                },
+            )
+        };
+        let mut old = self.anchors.take();
+        let mut moved = TransactionAnchors::new();
+        self.diagnostics.retain_mut(|d| {
+            let key = (d.range.start, d.range.end);
+            if d.range.start >= range.end {
+                d.range = Range::new(shift(d.range.start), shift(d.range.end));
+            } else if d.range.end > range.start {
+                return false;
+            }
+            if let Some(anchor) = old.as_mut().and_then(|map| map.remove(&key)) {
+                moved.insert((d.range.start, d.range.end), anchor);
+            }
+            true
+        });
+        self.anchors = old.map(|_| moved);
+    }
+
+    fn retain_supported(&mut self, current: &TransactionAnchors) {
+        let Some(previous) = &self.anchors else {
+            return;
+        };
+        self.diagnostics.retain(|d| {
+            previous
+                .get(&(d.range.start, d.range.end))
+                .is_none_or(|anchor| current.get(&(d.range.start, d.range.end)) == Some(anchor))
+        });
+    }
+}
+
+/// Reuse the transaction lint collector on the open overlay only. Never
+/// request the workspace call graph or read a saved file on the edit path.
+async fn transaction_anchors(
+    workspace: &al_workspace::Workspace,
+    uri: &Url,
+    text: &Arc<String>,
+    positions: Vec<Position>,
+) -> Option<TransactionAnchors> {
+    let (source, tree) = workspace.documents.get_cached_parse(uri)?;
+    if !Arc::ptr_eq(&source, text) {
+        return None;
+    }
+    crate::server::cancel::spawn_blocking(move || {
+        let range = |r: al_insight::calls::SourceRange| {
+            (
+                Position::new(r.start_line, r.start_character),
+                Position::new(r.end_line, r.end_character),
+            )
+        };
+        let mut anchors = TransactionAnchors::new();
+        let lines = al_syntax::SourceLines::new(source.as_bytes());
+        let mut seen = std::collections::HashSet::new();
+        let mut overloads = std::collections::HashMap::new();
+        for position in positions {
+            let pos = al_syntax::types::SyntaxPosition {
+                line: position.line,
+                character: position.character,
+            };
+            let Some(procedure) = lines.node_at_position(&tree, pos).and_then(|node| {
+                al_syntax::find_ancestor(node, |n| {
+                    matches!(n.kind(), "procedure_declaration" | "trigger_declaration")
+                })
+            }) else {
+                continue;
+            };
+            if !seen.insert(procedure.id()) {
+                continue;
+            }
+            let Some(mut sites) =
+                al_insight::calls::procedure_effect_sites(procedure, &tree, &source)
+            else {
+                continue;
+            };
+            if !sites.commits.is_empty() {
+                use al_analysis::queries::transaction_lint::CommitOverloads;
+                let scope =
+                    al_syntax::find_ancestor(procedure, |n| n.kind() == "object_declaration")
+                        .unwrap_or(tree.root_node());
+                overloads
+                    .entry(scope.id())
+                    .or_insert_with(|| CommitOverloads::in_object(scope, &source))
+                    .retain_builtin(scope, &mut sites);
+            }
+            let is_try = sites
+                .attributes
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("TryFunction"));
+            if is_try {
+                anchors.insert(
+                    range(sites.declaration_range),
+                    TransactionAnchor::TryFunction,
+                );
+            }
+            for commit in &sites.commits {
+                let prior = sites
+                    .writes
+                    .first()
+                    .filter(|w| w.byte_start < commit.byte_start);
+                // An earlier local write is sufficient on its own. Otherwise
+                // a changed subscription needs a fresh publisher resolution.
+                let evidence = match prior {
+                    Some(write) => TransactionAnchor::Commit(Some(write.label.clone())),
+                    None => sites
+                        .attributes
+                        .iter()
+                        .find(|(name, _)| {
+                            name.eq_ignore_ascii_case(al_insight::attr_names::EVENT_SUBSCRIBER)
+                        })
+                        .map_or(TransactionAnchor::Commit(None), |(_, attr)| {
+                            TransactionAnchor::SubscriberCommit(attr.clone())
+                        }),
+                };
+                anchors.insert(range(commit.range), evidence);
+            }
+            for write in sites.writes {
+                anchors.insert(
+                    range(write.range),
+                    TransactionAnchor::Write(write.label, is_try),
+                );
+            }
+        }
+        anchors
+    })
+    .await
+    .ok()
+}
+
 pub(crate) struct DiagnosticPublicationState {
     pub(crate) semantic_cache: std::sync::Arc<
         tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
     >,
-    pub(crate) transaction_cache:
-        Arc<tokio::sync::Mutex<std::collections::HashMap<Url, Vec<Diagnostic>>>>,
     pub(crate) published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
     pub(crate) session: LspSessionState,
     pub(crate) initial_pass: std::sync::Weak<StartupPass>,
@@ -365,6 +573,12 @@ async fn native_diagnostics_once(
                 native::syntax_diagnostics_fast_at_root(&workspace, &uri, &config, root)
             }
             NativePass::Transaction => {
+                #[cfg(test)]
+                if let Some(pause) =
+                    crate::server::cancel::test_pause::pause_for_workspace(&workspace)
+                {
+                    pause.wait();
+                }
                 native::transaction_diagnostics_for_uri(&workspace, &uri, &config, root)
             }
             NativePass::Full => native::syntax_diagnostics_at_root(&workspace, &uri, &config, root),
@@ -812,6 +1026,37 @@ async fn publish_workspace_and_collect(
             if session.is_cancelled() {
                 return false;
             }
+            // Only a complete project pass can replace the graph findings.
+            // Prepare local evidence before taking the per-report send lock.
+            let transactions = if !staged.without_transactions {
+                if let Some((text, _)) = &input.document {
+                    let findings: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| is_transaction(d))
+                        .cloned()
+                        .collect();
+                    let anchors = if findings.is_empty() {
+                        None
+                    } else {
+                        transaction_anchors(
+                            &workspace,
+                            &uri,
+                            text,
+                            findings.iter().map(|d| d.range.start).collect(),
+                        )
+                        .await
+                    };
+                    Some(CachedTransactions {
+                        diagnostics: findings,
+                        anchors,
+                        verified_buffer: Arc::downgrade(text),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut sent = workspace.diagnostic_publication.lock().await;
             if !project_scope(&workspace).await {
                 return false;
@@ -819,6 +1064,22 @@ async fn publish_workspace_and_collect(
             if !input.is_current(&workspace, &uri) {
                 tracing::debug!(uri = %uri, "project diagnostics: input changed after staging, skipped");
                 continue;
+            }
+            if let Some(transactions) = transactions {
+                let mut cache = session.transaction_cache.lock().await;
+                if !input.is_current(&workspace, &uri) {
+                    continue;
+                }
+                if workspace.generation_revision() == revision {
+                    if transactions.diagnostics.is_empty() {
+                        cache.remove(&uri);
+                    } else {
+                        cache.insert(uri.clone(), transactions);
+                    }
+                } else if !transactions.diagnostics.is_empty() || cache.contains_key(&uri) {
+                    // Another file can change a call path without changing this buffer.
+                    continue;
+                }
             }
             // A removed file can have an old compiler entry until the next
             // project analysis. Never resurrect diagnostics for that path.
@@ -1040,7 +1301,7 @@ pub(crate) async fn publish_queued_diagnostics(
     // The transaction rules (AL-NL003/4) rebuild the resolved call graph,
     // which takes seconds in a project that loads dependency source
     // (journey-20) and blocks the next edit while it holds the file index.
-    // Phase 1 shows the file's last transaction findings and
+    // Phase 1 keeps findings whose local evidence still matches and
     // `schedule_transaction_refresh` recomputes them once typing pauses.
     // Standard route checked: the call graph is cached per workspace
     // revision, and every edit moves the revision, so a cache alone does not
@@ -1183,53 +1444,85 @@ async fn schedule_transaction_refresh(
     let state = server.diagnostic_publication_state();
     let (uri_task, text) = (uri.clone(), Arc::clone(text));
     let mut tasks = server.transaction_tasks.lock().await;
+    // An older publisher may resume here after a newer edit queued its refresh.
+    if !snapshot_is_current(&workspace, uri, &text, client_version) {
+        return;
+    }
     tasks.retain(|_, handle| !handle.is_finished());
     if let Some(old) = tasks.remove(uri) {
         old.abort();
     }
     let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
-        tokio::time::sleep(TRANSACTION_DEBOUNCE).await;
-        if state.session.is_cancelled()
-            || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
-        {
-            return;
-        }
-        let transaction: Vec<Diagnostic> =
-            native_diagnostics_of(&workspace, &uri_task, NativePass::Transaction)
-                .await
-                .iter()
-                .map(syntax_diag_to_lsp)
-                .collect();
-        if state.session.is_cancelled()
-            || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
-            || state
+        // A different open file can invalidate this pass without scheduling
+        // a replacement for this URI. Reuse its cancellation slot and wait
+        // for a quiet revision before retrying the graph.
+        let mut retry = false;
+        loop {
+            let waiting = workspace.generation_revision();
+            tokio::time::sleep(TRANSACTION_DEBOUNCE).await;
+            if state.session.is_cancelled()
+                || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
+            {
+                return;
+            }
+            let revision = workspace.generation_revision();
+            if retry {
+                if project_scope(&workspace).await {
+                    return;
+                }
+                if revision != waiting {
+                    continue;
+                }
+            }
+            retry = true;
+            let transaction: Vec<Diagnostic> =
+                native_diagnostics_of(&workspace, &uri_task, NativePass::Transaction)
+                    .await
+                    .iter()
+                    .map(syntax_diag_to_lsp)
+                    .collect();
+            if state.session.is_cancelled()
+                || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
+            {
+                return;
+            }
+            let unchanged = state
+                .session
                 .transaction_cache
                 .lock()
                 .await
                 .get(&uri_task)
-                .map_or(transaction.is_empty(), |old| *old == transaction)
-        {
-            return;
+                .map_or(transaction.is_empty(), |old| old.diagnostics == transaction);
+            if workspace.generation_revision() != revision {
+                continue;
+            }
+            if unchanged {
+                return;
+            }
+            let mut native: Vec<Diagnostic> =
+                native_diagnostics_of(&workspace, &uri_task, NativePass::Fast)
+                    .await
+                    .iter()
+                    .map(syntax_diag_to_lsp)
+                    .collect();
+            let config = workspace.config.read().await.clone();
+            let config = native_lint_config(&workspace, config).await;
+            drop_silenced_native_rules(&mut native, &config);
+            if publish_if_current(
+                &workspace,
+                &client,
+                &state,
+                &uri_task,
+                &text,
+                client_version,
+                FilePass::Transactions(native, transaction, revision),
+            )
+            .await
+                || workspace.generation_revision() == revision
+            {
+                return;
+            }
         }
-        let mut native: Vec<Diagnostic> =
-            native_diagnostics_of(&workspace, &uri_task, NativePass::Fast)
-                .await
-                .iter()
-                .map(syntax_diag_to_lsp)
-                .collect();
-        let config = workspace.config.read().await.clone();
-        let config = native_lint_config(&workspace, config).await;
-        drop_silenced_native_rules(&mut native, &config);
-        publish_if_current(
-            &workspace,
-            &client,
-            &state,
-            &uri_task,
-            &text,
-            client_version,
-            FilePass::Transactions(native, transaction),
-        )
-        .await;
     }));
     tasks.insert(uri.clone(), handle);
 }
@@ -1240,7 +1533,7 @@ enum FilePass {
     Opened(Vec<Diagnostic>),
     Native(Vec<Diagnostic>),
     Compiler(Vec<Diagnostic>, Box<FileCompilation>),
-    Transactions(Vec<Diagnostic>, Vec<Diagnostic>),
+    Transactions(Vec<Diagnostic>, Vec<Diagnostic>, u64),
 }
 
 /// Publish `diagnostics` for `uri` only while the document still holds `text`
@@ -1261,6 +1554,27 @@ async fn publish_if_current(
     client_version: i32,
     pass: FilePass,
 ) -> bool {
+    // Collect outside the send lock, only for files with transaction findings.
+    // The snapshot check below guards both cache mutation and publication.
+    let positions =
+        |findings: &[Diagnostic]| findings.iter().map(|d| d.range.start).collect::<Vec<_>>();
+    let sites = match &pass {
+        FilePass::Native(_) => state
+            .session
+            .transaction_cache
+            .lock()
+            .await
+            .get(uri)
+            .map(|old| positions(&old.diagnostics))
+            .unwrap_or_default(),
+        FilePass::Transactions(_, findings, _) => positions(findings),
+        _ => Vec::new(),
+    };
+    let anchors = if sites.is_empty() {
+        None
+    } else {
+        transaction_anchors(workspace, uri, text, sites).await
+    };
     let mut publication = workspace.diagnostic_publication.lock().await;
     if state.session.is_cancelled() || !snapshot_is_current(workspace, uri, text, client_version) {
         return false;
@@ -1285,7 +1599,21 @@ async fn publish_if_current(
             publication.forget(uri.as_str());
             native
         }
-        FilePass::Native(native) => native,
+        FilePass::Native(native) => {
+            if let Some(anchors) = anchors {
+                if let Some(old) = state.session.transaction_cache.lock().await.get_mut(uri) {
+                    // A graph pass for this buffer may have replaced the list
+                    // while we were checking the previous set of positions.
+                    if !snapshot_is_current(workspace, uri, text, client_version) {
+                        return false;
+                    }
+                    if !old.verified_buffer.ptr_eq(&Arc::downgrade(text)) {
+                        old.retain_supported(&anchors);
+                    }
+                }
+            }
+            native
+        }
         FilePass::Compiler(native, output) => {
             // Config changes clear the compiler cache. Check *after* taking
             // its lock so an older pass cannot refill it after a clear.
@@ -1304,17 +1632,26 @@ async fn publish_if_current(
             );
             native
         }
-        FilePass::Transactions(native, diagnostics) => {
-            state
-                .transaction_cache
-                .lock()
-                .await
-                .insert(uri.clone(), diagnostics);
+        FilePass::Transactions(native, diagnostics, revision) => {
+            let mut cache = state.session.transaction_cache.lock().await;
+            if workspace.generation_revision() != revision
+                || !snapshot_is_current(workspace, uri, text, client_version)
+            {
+                return false;
+            }
+            cache.insert(
+                uri.clone(),
+                CachedTransactions {
+                    diagnostics,
+                    anchors,
+                    verified_buffer: Arc::downgrade(text),
+                },
+            );
             native
         }
     };
-    let checked = if let Some(cached) = state.transaction_cache.lock().await.get(uri) {
-        diagnostics.extend_from_slice(cached);
+    let checked = if let Some(cached) = state.session.transaction_cache.lock().await.get(uri) {
+        diagnostics.extend_from_slice(&cached.diagnostics);
         true
     } else {
         false
@@ -3526,6 +3863,61 @@ mod tests {
             .await
             .diagnostics_scope = al_project::config::DiagnosticsScope::Project;
         (service, sent)
+    }
+
+    #[tokio::test]
+    async fn transaction_refresh_retries_after_another_open_file_changes() {
+        use std::time::Duration;
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let workspace = &server.workspace;
+        workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::OpenFiles;
+        let a = Url::parse("file:///proj/Writer.Codeunit.al").unwrap();
+        let b = Url::parse("file:///proj/Other.Codeunit.al").unwrap();
+        for (uri, source) in [
+            (&a, "codeunit 50140 Writer { procedure Run() var Customer: Record Customer; begin Customer.Modify(); Commit(); end; }"),
+            (&b, "codeunit 50141 Other { }"),
+        ] {
+            workspace.documents.open_with_client_version(uri.clone(), source.into(), 1).unwrap();
+            al_workspace::on_document_change(workspace, uri, source);
+        }
+        let text = workspace.documents.get_text_arc(&a).unwrap();
+        let pause = crate::server::cancel::test_pause::pause_workspace(workspace);
+        schedule_transaction_refresh(server, &a, &text, 1).await;
+        let task = server.transaction_tasks.lock().await.remove(&a).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pause.arrived() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (changed, _) = workspace
+            .documents
+            .apply_versioned_changes_and_get(
+                &b,
+                2,
+                &[al_source::documents::TextChange {
+                    range: None,
+                    text: "codeunit 50141 Other { } // edit".into(),
+                }],
+            )
+            .unwrap();
+        al_workspace::on_document_change(workspace, &b, &changed);
+        drop(pause);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            sent.sent().await.iter().any(|(uri, n)| *uri == a && *n > 0),
+            "A never received a refreshed report"
+        );
+        assert!(server.session.transaction_cache.lock().await[&a]
+            .diagnostics
+            .iter()
+            .any(is_transaction));
     }
 
     #[tokio::test]
