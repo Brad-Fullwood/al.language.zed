@@ -1929,6 +1929,7 @@ fn every_top_level_command_has_a_structured_black_box_path() {
         &["hover", "src/HelloWorld.al", "1", "1"],
         &["definition", "src/HelloWorld.al", "1", "1"],
         &["references", "src/HelloWorld.al", "1", "1"],
+        &["field-journey", "src/WorkOrderStaging.Table.al", "13", "18"],
         &["signature", "src/HelloWorld.al", "1", "1"],
         &["clear-cache"],
         &["completions", "src/HelloWorld.al", "1", "1"],
