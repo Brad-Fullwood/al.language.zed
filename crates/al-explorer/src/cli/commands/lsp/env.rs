@@ -303,7 +303,7 @@ fn print_doctor(result: &serde_json::Value, json: bool) -> ExitCode {
         transient_loading = true;
     }
     for line in dependency_warnings(&result["project"]) {
-        println!("{line}");
+        println!("{}", terminal_text(&line));
     }
     if let Some(notes) = result["launchTargets"].as_array() {
         for note in notes.iter().filter_map(serde_json::Value::as_str) {
