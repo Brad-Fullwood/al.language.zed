@@ -58,6 +58,21 @@ pub struct LiveArgs {
     pub live_timeout_ms: u64,
 }
 
+/// Standalone Field Journey formats, written to stdout.
+#[derive(clap::Args)]
+#[group(multiple = false)]
+pub struct JourneyExport {
+    /// Markdown with source links
+    #[arg(long)]
+    pub markdown: bool,
+    /// Linked SVG diagram
+    #[arg(long)]
+    pub svg: bool,
+    /// Offline HTML with a diagram and expandable evidence
+    #[arg(long)]
+    pub html: bool,
+}
+
 #[derive(Parser)]
 #[command(
     name = "al-explorer",
@@ -361,6 +376,8 @@ Examples:
         after_help = "Example: al-explorer field-journey Dispatch.al 8 18 Card.al List.al --json"
     )]
     FieldJourney {
+        #[command(flatten)]
+        export: JourneyExport,
         file: std::path::PathBuf,
         line: u32,
         col: u32,

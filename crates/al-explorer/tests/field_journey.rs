@@ -355,3 +355,371 @@ fn invalid_json_path() {
         message
     );
 }
+
+#[test]
+fn exports_link_static_evidence_and_separate_dynamic_leads() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Route #1 (A&B) [x]%.al");
+    let source = std::fs::read_to_string(DEMO)
+        .unwrap()
+        .replace("Demo Routing", "Demo <script>& [x](bad)");
+    std::fs::write(&file, source).unwrap();
+    for flag in ["--markdown", "--svg", "--html"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+            .arg("field-journey")
+            .arg(&file)
+            .args(["8", "18", flag])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let doc = String::from_utf8(output.stdout).unwrap();
+        for pos in [
+            "8C18", "17C18", "29C27", "60C34", "87C40", "102C27", "39C24",
+        ] {
+            assert!(
+                doc.contains(&format!(
+                    "Route%20%231%20%28A%26B%29%20%5Bx%5D%25.al#L{pos}"
+                )),
+                "{doc}"
+            );
+        }
+        for label in [
+            "assignment",
+            "Book",
+            "validate",
+            "ApplyOverride",
+            "subscriber",
+            "page Demo Dispatch Card",
+            "report Demo Dispatch List",
+            "unknown",
+            "RecordRef.Field",
+            "Unresolved references are omitted",
+        ] {
+            assert!(doc.contains(label), "{doc}");
+        }
+        assert!(!doc.contains("<script>") && !doc.contains(dir.path().to_str().unwrap()));
+        if flag == "--markdown" {
+            assert!(!doc.contains("[x](bad)"));
+        } else {
+            assert!(doc.contains("<svg") && doc.contains("&lt;script&gt;&amp;"));
+            assert_eq!(doc.contains("<details"), flag == "--html");
+        }
+    }
+}
+
+#[test]
+fn exports_reject_conflicts_and_invalid_selections() {
+    for args in [
+        &["8", "18", "--html", "--svg"][..],
+        &["8", "18", "--markdown", "--json"],
+        &["8", "18", "--svg", "--compact"],
+        &["8", "18", "--html", "--fields", "sites"],
+        &["17", "18", "--html"],
+        &["8", "18", "--svg", "--ask-tenant"],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("<svg"));
+    }
+}
+
+fn write_extra_reference(extra: &Path) {
+    std::fs::write(
+        extra,
+        r#"codeunit 50212 Extra
+{
+    procedure CopyValue(D: Record "Demo Dispatch")
+    begin
+        D."Route Code" := 'TEST';
+    end;
+}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn links_are_relative_to_the_declaration_even_from_another_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let tables = dir.path().join("Tables");
+    std::fs::create_dir(&tables).unwrap();
+    let file = tables.join("Dispatch.al");
+    std::fs::copy(DEMO, &file).unwrap();
+    let extra = dir.path().join("Café #2.al");
+    write_extra_reference(&extra);
+    let out = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .current_dir(dir.path())
+        .args([
+            "field-journey",
+            "Tables/Dispatch.al",
+            "8",
+            "18",
+            "Café #2.al",
+            "--html",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let html = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        html.contains(r#"href="./../Caf%C3%A9%20%232.al#L5C11""#),
+        "{html}"
+    );
+    assert!(html.contains(r#"href="./Dispatch.al#L8C18""#));
+    assert_eq!(html.matches("<details ").count(), 8);
+    assert_eq!(html.matches("<path ").count(), 8); // trunk + seven bound sites
+    assert!(!html.contains("<script") && !html.contains("file://"));
+}
+
+fn export_from(root: &std::path::Path, file: &str, extras: &[&str], flag: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .current_dir(root)
+        .args(["field-journey", file, "8", "18"])
+        .args(extras)
+        .arg(flag)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn export_beside_symlink_never_points_to_namesake() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("Tables")).unwrap();
+    std::fs::copy(DEMO, root.join("Tables/Dispatch.al")).unwrap();
+    std::fs::write(root.join("Dispatch.al"), "// unrelated").unwrap();
+    std::os::unix::fs::symlink("Tables/Dispatch.al", root.join("DispatchLink.al")).unwrap();
+    for flag in ["--svg", "--markdown", "--html"] {
+        let doc = export_from(root, "DispatchLink.al", &[], flag);
+        assert_eq!(doc.matches("./Tables/Dispatch.al#L").count(), 7, "{doc}");
+        assert!(!doc.contains("./Dispatch.al#L"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn export_beside_symlinked_directory_uses_the_entered_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Project/Sources")).unwrap();
+    std::fs::create_dir_all(root.join("Project/Tables")).unwrap();
+    std::fs::create_dir(root.join("Tables")).unwrap();
+    std::fs::copy(DEMO, root.join("Project/Tables/Dispatch.al")).unwrap();
+    std::fs::write(root.join("Tables/Dispatch.al"), "// unrelated").unwrap();
+    std::os::unix::fs::symlink("Project/Sources", root.join("Alias")).unwrap();
+    std::os::unix::fs::symlink("../Tables/Dispatch.al", root.join("Alias/Dispatch.al")).unwrap();
+
+    for input in ["Alias/Dispatch.al", "Tables/../Alias/Dispatch.al"] {
+        for flag in ["--svg", "--markdown", "--html"] {
+            let doc = export_from(&root, input, &[], flag);
+            assert_eq!(
+                doc.matches("./../Project/Tables/Dispatch.al#L").count(),
+                7,
+                "{doc}"
+            );
+        }
+    }
+}
+
+fn source_links<'a>(doc: &'a str, flag: &str) -> Vec<&'a str> {
+    let (start, end) = if flag == "--markdown" {
+        ("](", ')')
+    } else {
+        ("href=\"", '"')
+    };
+    doc.split(start)
+        .skip(1)
+        .map(|part| part.split_once(end).unwrap().0)
+        .filter(|link| !link.starts_with('#'))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn export_rebases_nested_alias_without_disclosing_profile() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("PrivateProfile");
+    std::fs::create_dir_all(profile.join("Project/Sources")).unwrap();
+    std::fs::create_dir_all(profile.join("Project/Tables")).unwrap();
+    std::fs::create_dir(profile.join("Tables")).unwrap();
+    let source = profile.join("Project/Tables/Dispatch.al");
+    std::fs::copy(DEMO, &source).unwrap();
+    std::fs::write(profile.join("Tables/Dispatch.al"), "// namesake").unwrap();
+    symlink("PrivateProfile", root.join("EnteredProfile")).unwrap();
+    symlink("Project/Sources", profile.join("Alias")).unwrap();
+    symlink("../Tables/Dispatch.al", profile.join("Alias/Dispatch.al")).unwrap();
+    let base = url::Url::from_directory_path(root.join("EnteredProfile/Alias")).unwrap();
+    for flag in ["--markdown", "--html", "--svg"] {
+        let doc = export_from(root, "EnteredProfile/Alias/Dispatch.al", &[], flag);
+        assert!(!doc.contains("Profile"), "{doc}");
+        let links = source_links(&doc, flag);
+        assert_eq!(links.len(), 7);
+        for link in links {
+            assert_eq!(
+                link.split_once('#').unwrap().0,
+                "./../Project/Tables/Dispatch.al"
+            );
+            let resolved = base.join(link).unwrap().to_file_path().unwrap();
+            assert_eq!(
+                resolved.canonicalize().unwrap(),
+                source.canonicalize().unwrap()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn export_refuses_to_disclose_an_external_source_but_json_keeps_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("App")).unwrap();
+    std::fs::write(root.join("App/app.json"), "{}").unwrap();
+    let source = root.join("PrivateProfile.al");
+    std::fs::copy(DEMO, &source).unwrap();
+    std::os::unix::fs::symlink("../PrivateProfile.al", root.join("App/Dispatch.al")).unwrap();
+    let invoke = |flag| {
+        Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+            .current_dir(root)
+            .args(["field-journey", "App/Dispatch.al", "8", "18", flag])
+            .output()
+            .unwrap()
+    };
+    for flag in ["--markdown", "--html", "--svg"] {
+        let output = invoke(flag);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("PrivateProfile"));
+    }
+    let output = invoke("--json");
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        reported_file(&report["sites"][0]),
+        source.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn export_keeps_links_short_through_an_alternate_ancestor_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("Project");
+    std::fs::create_dir_all(project.join("Tables")).unwrap();
+    let source = project.join("Tables/Dispatch.al");
+    std::fs::copy(DEMO, &source).unwrap();
+    let extra = project.join("Café #2.al");
+    write_extra_reference(&extra);
+    // Model a Windows case alias on Unix without requiring a case-insensitive mount.
+    #[cfg(unix)]
+    if !root.join("PROJECT").exists() {
+        std::os::unix::fs::symlink("Project", root.join("PROJECT")).unwrap();
+    }
+    let input = "PROJECT/Tables/Dispatch.al";
+    let base = url::Url::from_directory_path(root.join("PROJECT/Tables")).unwrap();
+    for flag in ["--markdown", "--svg", "--html"] {
+        let doc = export_from(root, input, &["PROJECT/Café #2.al"], flag);
+        assert_eq!(doc.matches("./Dispatch.al#L").count(), 7);
+        let links = source_links(&doc, flag);
+        assert_eq!(links.len(), 8);
+        assert!(links.contains(&"./Dispatch.al#L8C18"));
+        assert!(links.contains(&"./../Caf%C3%A9%20%232.al#L5C11"));
+        for link in links {
+            let target = match link.split_once('#').unwrap().0 {
+                "./Dispatch.al" => &source,
+                "./../Caf%C3%A9%20%232.al" => &extra,
+                _ => panic!("unexpected source link: {link}"),
+            };
+            let resolved = base.join(link).unwrap().to_file_path().unwrap();
+            assert_eq!(
+                resolved.canonicalize().unwrap(),
+                target.canonicalize().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn export_markdown_names_do_not_form_gfm_autolinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = std::fs::read_to_string(DEMO)
+        .unwrap()
+        .replace("Demo Routing", "www.example.test")
+        .replace("Demo Dispatch Card", "https://example.test")
+        .replace("Demo Dispatch List", "user@example.test");
+    std::fs::write(dir.path().join("Dispatch.al"), src).unwrap();
+    let doc = export_from(dir.path(), "Dispatch.al", &[], "--markdown");
+    for name in ["www.", "https:", "user@"] {
+        assert!(!doc.contains(name), "{doc}");
+    }
+    assert_eq!(doc.matches("](./Dispatch.al#L").count(), 7);
+}
+
+#[test]
+fn export_diagram_allows_two_cells_per_wide_glyph() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "運送".repeat(15);
+    let procedure = "変更".repeat(15);
+    let src = std::fs::read_to_string(DEMO)
+        .unwrap()
+        .replace("Demo Routing", &name)
+        .replace("ApplyOverride", &format!("\"{procedure}\""));
+    std::fs::write(dir.path().join("Dispatch.al"), src).unwrap();
+    for flag in ["--html", "--svg"] {
+        let doc = export_from(dir.path(), "Dispatch.al", &[], flag);
+        assert!(
+            doc.contains(&format!("{name}.{procedure} [subscriber]")),
+            "{doc}"
+        );
+        let width: usize = doc
+            .split_once("viewBox=\"0 0 ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(width >= 56 + 60 * 16 + 34 * 9, "{width}");
+    }
+}
+
+#[test]
+fn export_identifies_same_named_dynamic_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::copy(DEMO, root.join("Dispatch.al")).unwrap();
+    for (id, name) in [(50201, "First"), (50202, "Second")] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(
+            root.join(name).join("Shared.al"),
+            format!(
+                r#"codeunit {id} "{name} Import"
+{{
+    procedure ImportValue(Target: RecordRef; Number: Integer)
+    var
+        Slot: FieldRef;
+    begin
+        Slot := Target.Field(Number);
+    end;
+}}"#
+            ),
+        )
+        .unwrap();
+    }
+    for flag in ["--svg", "--html", "--markdown"] {
+        let doc = export_from(
+            root,
+            "Dispatch.al",
+            &["First/Shared.al", "Second/Shared.al"],
+            flag,
+        );
+        for name in ["First", "Second"] {
+            assert!(doc.contains(&format!("{name}/Shared.al:7:24")), "{doc}");
+        }
+    }
+}

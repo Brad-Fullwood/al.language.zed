@@ -209,8 +209,8 @@ Strict mode adds numeric forms that default mode keeps in typed AL.
 Strict mode also supports a limited Boolean return type. A procedure such as
 `Eligible(Quantity: Decimal; Minimum: Decimal): Boolean` can use
 `exit(Quantity >= Minimum);`. All parameters must be passed by value and share
-one type, Integer or Decimal. Each `if` condition must compare a bare parameter
-with another parameter or a numeric literal on either side using `=`, `<>`,
+one type, Integer or Decimal. Compare a bare parameter with another
+parameter or a numeric literal, in either order, using `=`, `<>`,
 `<`, `<=`, `>` or `>=`. An `exit` can return such a comparison or the bare
 literal `true` or `false`, as in `if Quantity <= 0 then exit(false); exit(true);`.
 Other examples include `exit(0 <= Quantity);`
@@ -218,13 +218,13 @@ and `if Balance < -0.01 then exit(Balance <> 0);`. Numeric literals allow one op
 sign and follow the limits above. Decimal parameters accept Integer literals.
 Integer parameters reject dotted literals. Falling through returns false.
 Locals, assignments, loops, calls and arithmetic are unsupported in these
-predicates. Numeric procedures cannot call them. Default mode keeps predicates
-in typed AL.
+predicates. Numeric procedures cannot call them. Default mode keeps comparison
+predicates in typed AL and rejects predicates using `in`.
 
-An Integer parameter can also use `in` with non-overlapping literal values
+In strict mode, an Integer parameter can use `in` with non-overlapping literal values
 and ascending ranges, as in `exit(Quantity in [2..5, 10]);`. A Boolean
-`exit` can join two tests with `and` or `or` when each test has its own
-parentheses. For example, with Integer parameters:
+procedure can join two tests with `and` or `or` in an `exit` or an `if` condition
+when each test has its own parentheses. For example, with Integer parameters:
 
 ```al
 exit((Qty > 0) and (Qty <= Available));
@@ -232,7 +232,7 @@ exit((Status in [1,3..5]) or (Status = Override));
 ```
 
 Use one expression per procedure exit. Strict mode rejects ungrouped
-operands, chains of three tests and compound `if` conditions.
+operands and chains of three or more tests.
 
 Strict mode also compiles explicit calls to unique `local` numeric procedures
 in the same codeunit. For example, `Round(Net(Amount, Discount) + Tax(Net(Amount, Discount)), 0.01)`
@@ -300,7 +300,7 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 | `graph` | `--format json\|dot\|summary` (summary, the default, prints node and edge counts), global `--scope workspace\|packages\|all` | Insight graph export. The daemon exports every loaded package by default, and an explicit scope over 50000 nodes plus edges is refused with an error that names the size and the cap. Without `--scope`, a graph over the cap falls back to scope workspace, prints one stderr line with the counts and exits 0. An explicit `--scope all` over the cap keeps the error and exit 1. `--scope workspace` keeps the workspace's objects and the nodes one edge away |
 | `insight-stats` | | Node/edge counts |
 | `impact <symbol>` | `--table` | Who consumes this symbol/table |
-| `field-journey <file> <line> <col> [sources]...` | `--json` or `--compact` | [Trace one declared table field](#field-journey) in the supplied files offline |
+| `field-journey <file> <line> <col> [sources]...` | `--json`, `--compact`, `--markdown`, `--svg`, `--html` | [Trace one declared table field](#field-journey) in the supplied files offline |
 | `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery. `--table` alone gives the events the table publishes and the events with a `var` record of it, and with `--object` it keeps only the events with such a record. `--field` keeps events with a `var` record whose table has the field: the `--table` when one is given (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
 | `metrics <file>` or `metrics --all` | `--threshold-cyclomatic N --threshold-cognitive N` | Complexity |
 | `dead-code` | | Unused procedures/fields/subscribers (with confidence). Exit 1 on a medium or high confidence finding, exit 0 when all findings are low |
@@ -332,6 +332,32 @@ The scan runs without a daemon or tenant. It reports assignments, writes via
 `Validate` and `ModifyAll`, reads and uncertain uses. It omits unresolved
 references and lists dynamic `RecordRef.Field` lookups separately because
 their targets are unknown. Subscriber labels do not establish execution order.
+
+Choose one export format and redirect stdout beside the declaration file.
+The HTML diagram links to expandable evidence and needs no JavaScript or
+network access. The SVG and Markdown link directly to the AL sources.
+
+```sh
+cd crates/al-explorer/tests/fixtures
+al-explorer field-journey Dispatch.al 8 18 --markdown > journey.md
+al-explorer field-journey Dispatch.al 8 18 --svg > journey.svg
+al-explorer field-journey Dispatch.al 8 18 --html > journey.html
+```
+
+The CLI writes to stdout and cannot detect the destination. Save the export
+beside the declaration path as entered, including when that path is a symlink.
+If the directory is a symlink, open the export through the same directory
+path you supplied to the CLI. Links point from there to the resolved sources.
+Keep this relative directory structure when moving the export. Links include
+`#L29C27` for line 29, column 27.
+Viewers that ignore fragments still show the coordinates in the link text.
+Exports include object names and relative paths. To build links, the CLI walks
+up the entered directory path as far as the first directory containing
+`app.json` or the working directory, whichever it reaches first. If it reaches
+neither, it uses only the declaration directory. The export fails if a source
+cannot be linked within that boundary. Local `--json` and `--compact` output
+keeps resolved file paths, which can include user names. Use the synthetic
+fixture for public examples.
 
 ## Debug & profiling
 

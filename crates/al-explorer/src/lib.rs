@@ -17,6 +17,7 @@ pub mod types;
 pub mod views;
 
 mod app;
+mod journey_export;
 mod tui;
 
 // The TUI `App` lives in `app` but several `views` modules (and the unit tests
