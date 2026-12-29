@@ -1,7 +1,14 @@
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const DEMO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/Dispatch.al");
+
+fn reported_file(site: &Value) -> PathBuf {
+    Path::new(site["file"].as_str().unwrap())
+        .canonicalize()
+        .unwrap()
+}
 
 fn run(args: &[&str]) -> Output {
     let scratch = tempfile::tempdir().unwrap();
@@ -76,8 +83,14 @@ fn equivalent_paths_share_one_declaration_but_a_second_file_is_ambiguous() {
     let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["sites"].as_array().unwrap().len(), 6);
-    assert_eq!(json["dynamic_lookups"].as_array().unwrap().len(), 1);
+    let sites = json["sites"].as_array().unwrap();
+    let lookups = json["dynamic_lookups"].as_array().unwrap();
+    assert_eq!(sites.len(), 6);
+    assert_eq!(lookups.len(), 1);
+    let expected = file.canonicalize().unwrap();
+    for location in sites.iter().chain(lookups) {
+        assert_eq!(reported_file(location), expected, "{location}");
+    }
 
     let output = command.arg(other).output().unwrap();
     assert!(!output.status.success());
@@ -126,9 +139,10 @@ fn explicit_source_set_with_utf16_and_an_unresolved_receiver() {
     assert!(output.status.success(), "{output:?}");
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     let sites = json["sites"].as_array().unwrap();
+    let expected = extra.canonicalize().unwrap();
     let extra_sites = sites
         .iter()
-        .filter(|s| s["file"] == path)
+        .filter(|s| reported_file(s) == expected)
         .collect::<Vec<_>>();
     assert_eq!(extra_sites.len(), 1, "{json}");
     assert_eq!(extra_sites[0]["kind"], "read");
@@ -158,11 +172,12 @@ fn validate_value_is_a_read_even_when_the_destination_has_the_same_name() {
     let path = extra.to_str().unwrap();
     let output = run(&["8", "18", path, "--json"]);
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected = extra.canonicalize().unwrap();
     let uses = json["sites"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|s| s["file"] == path)
+        .filter(|s| reported_file(s) == expected)
         .map(|s| s["kind"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(uses, ["read", "validate", "read", "unknown"]);
