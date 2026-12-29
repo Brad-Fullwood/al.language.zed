@@ -209,8 +209,8 @@ Strict mode adds numeric forms that default mode keeps in typed AL.
 Strict mode also supports a limited Boolean return type. A procedure such as
 `Eligible(Quantity: Decimal; Minimum: Decimal): Boolean` can use
 `exit(Quantity >= Minimum);`. All parameters must be passed by value and share
-one type, Integer or Decimal. Each `if` condition must compare a bare parameter
-with another parameter or a numeric literal on either side using `=`, `<>`,
+one type, Integer or Decimal. Compare a bare parameter with another
+parameter or a numeric literal, in either order, using `=`, `<>`,
 `<`, `<=`, `>` or `>=`. An `exit` can return such a comparison or the bare
 literal `true` or `false`, as in `if Quantity <= 0 then exit(false); exit(true);`.
 Other examples include `exit(0 <= Quantity);`
@@ -223,8 +223,8 @@ in typed AL.
 
 An Integer parameter can also use `in` with non-overlapping literal values
 and ascending ranges, as in `exit(Quantity in [2..5, 10]);`. A Boolean
-`exit` can join two tests with `and` or `or` when each test has its own
-parentheses. For example, with Integer parameters:
+procedure can join two tests with `and` or `or` in an `exit` or an `if` condition
+when each test has its own parentheses. For example, with Integer parameters:
 
 ```al
 exit((Qty > 0) and (Qty <= Available));
@@ -232,7 +232,7 @@ exit((Status in [1,3..5]) or (Status = Override));
 ```
 
 Use one expression per procedure exit. Strict mode rejects ungrouped
-operands, chains of three tests and compound `if` conditions.
+operands and chains of three or more tests.
 
 Strict mode also compiles explicit calls to unique `local` numeric procedures
 in the same codeunit. For example, `Round(Net(Amount, Discount) + Tax(Net(Amount, Discount)), 0.01)`
