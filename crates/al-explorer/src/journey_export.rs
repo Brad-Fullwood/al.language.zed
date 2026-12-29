@@ -108,16 +108,16 @@ pub(crate) fn render(
     format: Format,
     input: &Path,
 ) -> Result<String, &'static str> {
-    // stdout has no known destination. Resolve the supplied directory, not
-    // the final symlink: the export belongs beside the input as entered.
+    // Viewers resolve ".." against the entered URL before following symlinks.
+    // Canonicalising the parent here can send links to a different directory.
     let parent = input
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let directory = parent
-        .canonicalize()
-        .map_err(|_| "Invalid declaration directory")?;
+    let directory = std::path::absolute(parent).map_err(|_| "Invalid declaration directory")?;
     let base = Url::from_directory_path(directory).map_err(|_| "Invalid declaration path")?;
+    // from_directory_path preserves ".." on Unix. Parse as a viewer would.
+    let base = Url::parse(base.as_str()).map_err(|_| "Invalid declaration path")?;
     let title = escape(
         &format!("{}.{}", journey.table, journey.field),
         format == Format::Markdown,

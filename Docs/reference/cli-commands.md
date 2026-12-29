@@ -346,8 +346,10 @@ al-explorer field-journey Dispatch.al 8 18 --html > journey.html
 
 The CLI writes to stdout and cannot detect the destination. Save the export
 beside the declaration path as entered, including when that path is a symlink.
-Links point from that directory to the resolved sources. Keep this relative
-directory structure when moving the export. Links include `#L29C27` for line 29, column 27.
+If the directory is a symlink, open the export through the same directory
+path you supplied to the CLI. Links point from there to the resolved sources.
+Keep this relative directory structure when moving the export. Links include
+`#L29C27` for line 29, column 27.
 Viewers that ignore fragments still show the coordinates in the link text.
 Exports include object names and relative paths. Use the synthetic fixture
 for public examples.

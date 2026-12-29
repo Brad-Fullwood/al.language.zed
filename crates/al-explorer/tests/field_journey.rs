@@ -494,6 +494,31 @@ fn export_beside_symlink_never_points_to_namesake() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn export_beside_symlinked_directory_uses_the_entered_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Project/Sources")).unwrap();
+    std::fs::create_dir_all(root.join("Project/Tables")).unwrap();
+    std::fs::create_dir(root.join("Tables")).unwrap();
+    std::fs::copy(DEMO, root.join("Project/Tables/Dispatch.al")).unwrap();
+    std::fs::write(root.join("Tables/Dispatch.al"), "// unrelated").unwrap();
+    std::os::unix::fs::symlink("Project/Sources", root.join("Alias")).unwrap();
+    std::os::unix::fs::symlink("../Tables/Dispatch.al", root.join("Alias/Dispatch.al")).unwrap();
+
+    for input in ["Alias/Dispatch.al", "Tables/../Alias/Dispatch.al"] {
+        for flag in ["--svg", "--markdown", "--html"] {
+            let doc = export_from(&root, input, &[], flag);
+            assert_eq!(
+                doc.matches("./../Project/Tables/Dispatch.al#L").count(),
+                7,
+                "{doc}"
+            );
+        }
+    }
+}
+
 #[test]
 fn export_markdown_names_do_not_form_gfm_autolinks() {
     let dir = tempfile::tempdir().unwrap();
