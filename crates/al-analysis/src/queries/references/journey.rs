@@ -1,5 +1,5 @@
 //! An explicit source set, with the same declaration identity as Find References.
-use super::{visit_occurrences, BoundOccurrence, Position, SearchScope, Workspace};
+use super::{visit_occurrences, BoundOccurrence, Location, Position, SearchScope, Workspace};
 use crate::queries::{
     call_context::argument_expressions,
     impact::{use_of, ImpactType},
@@ -82,24 +82,16 @@ pub fn field_journey(
         files.insert(uri, indexed_path);
     }
     let uri = selected.as_ref().ok_or(SELECT)?;
-    let (table, field, start) = select_field(&ws, &files, uri, position)?;
+    let (text, tree) = al_source::parsing::get_or_parse(&ws.documents, uri).ok_or(SELECT)?;
+    let node = al_syntax::find_node_at_position(&tree, &text, position.into()).ok_or(SELECT)?;
+    let (object, field, start) = selected_field(&text, node, position).ok_or(SELECT)?;
+    let table = unique_table(&ws, &text, object, &field)?;
     let mut sites = Vec::new();
-    visit_occurrences(
-        &ws,
-        uri,
-        start,
-        SearchScope::Workspace { scope_locals: true },
-        || false,
-        |site| {
-            if let Some(row) = describe(&ws, &site, &files[site.uri]) {
-                sites.push(row);
-            }
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    if !sites.iter().any(|s| s.kind == "declaration") {
-        return Err(SELECT.into());
-    }
+    visit_field_sites(&ws, uri, start, |site| {
+        if let Some(row) = describe(&ws, &site, &files[site.uri]) {
+            sites.push(row);
+        }
+    })?;
     sites.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
     let mut dynamic_lookups = Vec::new();
     for (uri, path) in files {
@@ -125,29 +117,91 @@ pub fn field_journey(
     })
 }
 
-fn select_field(
+/// None leaves interface navigation in charge. A selected field owns the
+/// request even when its declaration is ambiguous or it has no direct writes.
+pub(crate) fn field_writers(
     ws: &Workspace,
-    files: &BTreeMap<Url, PathBuf>,
     uri: &Url,
+    text: &str,
+    node: Node<'_>,
     position: Position,
-) -> Result<(String, String, Position), String> {
-    let (text, tree) = al_source::parsing::get_or_parse(&ws.documents, uri).ok_or(SELECT)?;
-    let node = al_syntax::find_node_at_position(&tree, &text, position.into()).ok_or(SELECT)?;
-    let header = crate::resolution::field_header_at(&text, node).ok_or(SELECT)?;
-    let object = ancestors(node)
-        .find(|n| n.kind() == "object_declaration")
-        .ok_or(SELECT)?;
-    if object
-        .child_by_field_name("kind")
-        .is_none_or(|k| k.kind() != "kw_table")
-        || position.character >= header.range.end.character
-    {
+) -> Option<Vec<Location>> {
+    let (object, field, start) = selected_field(text, node, position)?;
+    if unique_table(ws, text, object, &field).is_err() {
+        return Some(Vec::new());
+    }
+    let mut writers = Vec::new();
+    let result = visit_field_sites(ws, uri, start, |site| {
+        if matches!(
+            classified_site(ws, &site),
+            Some((_, _, "assignment" | "validate" | "modifyAll"))
+        ) {
+            writers.push(Location {
+                uri: site.uri.clone(),
+                range: site.range,
+            });
+        }
+    });
+    Some(if result.is_ok() { writers } else { Vec::new() })
+}
+
+fn visit_field_sites(
+    ws: &Workspace,
+    uri: &Url,
+    start: Position,
+    mut emit: impl FnMut(BoundOccurrence<'_>),
+) -> Result<(), String> {
+    let mut found_declaration = false;
+    visit_occurrences(
+        ws,
+        uri,
+        start,
+        SearchScope::Workspace { scope_locals: true },
+        || false,
+        |site| {
+            found_declaration |= site.declaration && site.uri == uri && site.range.start == start;
+            emit(site);
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if !found_declaration {
         return Err(SELECT.into());
     }
+    Ok(())
+}
+
+fn selected_field<'tree>(
+    text: &str,
+    node: Node<'tree>,
+    position: Position,
+) -> Option<(Node<'tree>, String, Position)> {
+    let header = crate::resolution::field_header_at(text, node)?;
+    let object = ancestors(node).find(|n| n.kind() == "object_declaration")?;
+    if object.child_by_field_name("kind")?.kind() != "kw_table"
+        || position.character >= header.range.end.character
+    {
+        return None;
+    }
+    Some((
+        object,
+        al_syntax::clean_identifier(header.name),
+        header.range.start,
+    ))
+}
+
+fn unique_table(
+    ws: &Workspace,
+    text: &str,
+    object: Node<'_>,
+    field: &str,
+) -> Result<String, String> {
     let table = table_name(object, text.as_bytes()).ok_or(SELECT)?;
-    let field = al_syntax::clean_identifier(header.name);
-    let tables = files
-        .values()
+    // A table and a page of the same name can share a file and index key.
+    let mut paths = ws.file_index.object_paths(&table);
+    paths.sort_unstable();
+    paths.dedup();
+    let tables = paths
+        .iter()
         .flat_map(|path| ws.file_index.object_infos_in(path))
         .filter(|o| o.kind == "table" && o.name.is_identifier(&table))
         .count();
@@ -155,19 +209,22 @@ fn select_field(
         return Err(format!("Ambiguous or missing table {table}"));
     }
 
-    let declarations = al_syntax::find_variable_references_under(object, &text, &field)
+    let declarations = al_syntax::find_variable_references_under(object, text, field)
         .into_iter()
         .filter_map(|r| object.descendant_for_byte_range(r.start_byte, r.end_byte))
-        .filter(|&n| crate::resolution::field_header_at(&text, n).is_some())
+        .filter(|&n| crate::resolution::field_header_at(text, n).is_some())
         .count();
     if declarations != 1 {
         return Err(format!("Ambiguous or missing field {field}"));
     }
 
-    Ok((table, field, header.range.start))
+    Ok(table)
 }
 
-fn describe(ws: &Workspace, site: &BoundOccurrence<'_>, file: &Path) -> Option<Site> {
+fn classified_site<'a>(
+    ws: &Workspace,
+    site: &BoundOccurrence<'a>,
+) -> Option<(Node<'a>, Node<'a>, &'static str)> {
     if site.literal {
         return None;
     }
@@ -186,11 +243,6 @@ fn describe(ws: &Workspace, site: &BoundOccurrence<'_>, file: &Path) -> Option<S
     {
         return None;
     }
-    let bytes = site.text.as_bytes();
-    let kind = owner
-        .child_by_field_name("kind")
-        .and_then(|k| k.utf8_text(bytes).ok())
-        .unwrap_or("");
     if matches!(
         owner.child_by_field_name("kind")?.kind(),
         "kw_report" | "kw_reportextension" | "kw_query"
@@ -198,6 +250,16 @@ fn describe(ws: &Workspace, site: &BoundOccurrence<'_>, file: &Path) -> Option<S
     {
         return None;
     }
+    Some((node, owner, classify(ws, site, node)))
+}
+
+fn describe(ws: &Workspace, site: &BoundOccurrence<'_>, file: &Path) -> Option<Site> {
+    let (node, owner, usage) = classified_site(ws, site)?;
+    let bytes = site.text.as_bytes();
+    let kind = owner
+        .child_by_field_name("kind")
+        .and_then(|k| k.utf8_text(bytes).ok())
+        .unwrap_or("");
     let name = al_syntax::extract_object_name(owner, bytes).unwrap_or_default();
     let procedure =
         al_syntax::find_procedure_at(site.tree, site.text, site.range.start.into()).map(|p| p.name);
@@ -217,7 +279,7 @@ fn describe(ws: &Workspace, site: &BoundOccurrence<'_>, file: &Path) -> Option<S
         object: format!("{kind} {name}"),
         procedure,
         subscriber,
-        kind: classify(ws, site, node),
+        kind: usage,
     })
 }
 
