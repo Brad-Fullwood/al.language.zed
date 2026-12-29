@@ -1,4 +1,4 @@
-use super::{print_json, report_error, terminal_text};
+use super::{json_text, report_error, terminal_text};
 use al_analysis::queries::references::journey::field_journey;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,7 +9,12 @@ pub fn run(file: &Path, line: u32, col: u32, sources: &[PathBuf], json: bool) ->
         Err(error) => return report_error(&error, json),
     };
     if json {
-        print_json(&result);
+        match json_text(&result) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                return report_error(&format!("Cannot encode field journey: {error}"), true)
+            }
+        }
     } else {
         println!(
             "{}.{}",

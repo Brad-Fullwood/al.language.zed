@@ -135,3 +135,111 @@ fn validate_value_is_a_read_even_when_the_destination_has_the_same_name() {
         .collect::<Vec<_>>();
     assert_eq!(uses, ["read", "validate", "read", "unknown"]);
 }
+
+fn probe(body: &str, name: &str) -> Vec<String> {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("Table.al");
+    let usage = root.path().join("Usage.al");
+    let src = format!("namespace Shipping;\ntable 50300 Dispatch {{ fields {{ field(1; {name}; Integer) {{ }} }} {} }}", body.strip_prefix("inside:").unwrap_or(""));
+    std::fs::write(&table, src.replace("Status; Integer", "Status; Option")).unwrap();
+    std::fs::write(
+        &usage,
+        if body.starts_with("inside:") {
+            ""
+        } else {
+            body
+        },
+    )
+    .unwrap();
+    let col = src.lines().nth(1).unwrap().find(name).unwrap() + 1;
+    let out = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .arg("field-journey")
+        .arg(table)
+        .arg("2")
+        .arg(col.to_string())
+        .arg(usage)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    json["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap().to_owned())
+        .filter(|k| k != "declaration")
+        .collect()
+}
+
+#[test]
+fn dataitem_namespace() {
+    let report = r#"report 50301 R { dataset { dataitem(D; Other.Dispatch) {
+        column(Shown; D.Qty) { }
+        column(Bare; Qty) { }
+        trigger OnAfterGetRecord() begin D.Qty := 1; D.Validate(Qty, 2); end;
+    } } }"#;
+    assert_eq!(probe(report, "Qty"), Vec::<String>::new());
+    let report = &report.replace("D.Validate", "D /* receiver */ .Validate");
+    assert_eq!(
+        probe(&report.replace("Other.", "Shipping."), "Qty"),
+        ["read", "read", "assignment", "validate"]
+    );
+}
+
+#[test]
+fn missing_inner_record() {
+    let body = "codeunit 50301 C { procedure P(D: Record Dispatch; M: Record Partner) begin with D do with M do Qty := 2; end; }";
+    assert!(probe(body, "Qty").is_empty());
+    let known =
+        format!("{body} table 50302 Partner {{ fields {{ field(2; Other; Integer) {{ }} }} }}");
+    assert_eq!(probe(&known, "Qty"), ["assignment"]);
+}
+
+#[test]
+fn option_constant() {
+    assert_eq!(probe("codeunit 50301 C { procedure P(D: Record Dispatch) begin D.Status := D.Status::Open; D.Validate(Status, D.Status::Open); end; }","Status"), ["assignment","validate"]);
+}
+
+#[test]
+fn proven_value_calls() {
+    assert_eq!(probe("codeunit 50301 C { procedure P(D: Record Dispatch) begin Format(D.Qty); D.Validate(Qty, Abs(D.Qty)); D.ModifyAll(Qty, 50); Mutate(D.Qty); end; procedure Mutate(var V: Integer) begin end; }","Qty"), ["read","validate","read","modifyAll","unknown"]);
+}
+
+#[test]
+fn implicit_validate() {
+    assert_eq!(
+        probe("inside:procedure P() begin Validate(Qty, 2); end;", "Qty"),
+        ["validate"]
+    );
+}
+
+#[test]
+fn commented_receiver() {
+    assert_eq!(probe("codeunit 50301 C { procedure P(D: Record Dispatch) begin D /* comment */ .Validate(Qty, 2); end; }","Qty"), ["validate"]);
+}
+
+#[test]
+fn shadowed_validate() {
+    for receiver in ["", "D."] {
+        let src=format!("inside:procedure P(D: Record Dispatch) begin {receiver}Validate(Qty, 2); end; procedure Validate(var Q: Integer; V: Integer) begin end;");
+        assert!(!probe(&src, "Qty").iter().any(|k| k == "validate"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_json_path() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(std::ffi::OsStr::from_bytes(b"Bad\xff.al"));
+    std::fs::copy(DEMO, &file).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .arg("field-journey")
+        .arg(file)
+        .args(["8", "18", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"].is_string());
+}
