@@ -94,6 +94,99 @@ impl Problems {
     }
 }
 
+/// A correction must be visible in the first versioned report, even before
+/// the quiet-time call graph refresh. Keep a second commit in the same file.
+#[tokio::test]
+async fn unsaved_transaction_correction_reaches_the_first_report() {
+    let root = project();
+    let original = "codeunit 50102 Main
+{
+    [TryFunction]
+    local procedure Attempt()
+    var
+        Entry: Record Customer;
+    begin
+        Entry.Modify();
+        /* 🦀 */ Commit();
+        Commit();
+    end;
+}
+";
+    replace(root.path(), SOURCE, original);
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "diagnosticsScope": "openFiles", "diagnosticsTrigger": "continuous",
+            "enableCodeAnalysis": false, "backgroundCodeAnalysis": false,
+            "nativeLintRules": {"AL-NL003": true, "AL-NL004": true}
+        }}),
+    )
+    .await
+    .unwrap();
+    let uri = client.file_uri(SOURCE);
+    let mut problems = Problems::default();
+    assert_eq!(client.open_file_no_wait(SOURCE, original).await, 0);
+    let limit = Duration::from_secs(10);
+    problems
+        .until(&mut client, "initial warnings", limit, |p| {
+            p.has(&uri, Some(0), "AL-NL003", 2) && p.has(&uri, Some(0), "AL-NL004", 1)
+        })
+        .await;
+
+    let col = "        /* 🦀 */ ".encode_utf16().count() as u32;
+    let start = Instant::now();
+    let version = client
+        .change_range_no_wait(SOURCE, (8, col)..(8, col + 9), "")
+        .await;
+    problems
+        .until(&mut client, "first edited report", limit, |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    let first = start.elapsed();
+    let correct = |p: &Problems| {
+        p.has(&uri, Some(version), "AL-NL003", 1)
+            && p.has(&uri, Some(version), "AL-NL004", 1)
+            && p.0[&uri]
+                .1
+                .iter()
+                .any(|d| d["code"] == "AL-NL003" && d["range"]["start"]["line"] == 9)
+    };
+    let prompt = correct(&problems);
+    problems
+        .until(&mut client, "corrected warnings", limit, correct)
+        .await;
+    eprintln!("first report {first:?}, corrected {:?}", start.elapsed());
+    assert!(prompt, "the first report still showed a deleted Commit()");
+
+    // Removing the write also invalidates the still-present second Commit.
+    let version = client
+        .change_range_no_wait(SOURCE, (7, 8)..(7, 23), "")
+        .await;
+    problems
+        .until(&mut client, "write removed", limit, |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    for code in ["AL-NL003", "AL-NL004"] {
+        assert!(problems.has(&uri, Some(version), code, 0), "{problems:?}");
+    }
+
+    // Undo without saving. The delayed analysis must still restore both rules.
+    client.change_file_no_wait(SOURCE, original).await;
+    problems
+        .until(&mut client, "unsaved undo", limit, |p| {
+            p.has(&uri, Some(version + 1), "AL-NL003", 2)
+                && p.has(&uri, Some(version + 1), "AL-NL004", 1)
+        })
+        .await;
+    assert_eq!(
+        fs::read_to_string(root.path().join(SOURCE)).unwrap(),
+        original
+    );
+    client.shutdown().await;
+}
+
 #[tokio::test]
 async fn subscriber_commit_warnings_follow_edits_undo_and_the_unopened_table() {
     use subscribers::{ENTRY, LISTENERS, TABLE_HANDLERS};

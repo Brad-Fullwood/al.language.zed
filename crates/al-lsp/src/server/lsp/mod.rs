@@ -580,7 +580,7 @@ pub struct AlServer {
     /// Last `AL-NL003/4` findings per document, shown by the first publish of
     /// the next edit while the call graph pass recomputes them (journey-20).
     pub(crate) transaction_diagnostic_cache:
-        Arc<Mutex<std::collections::HashMap<Url, Vec<Diagnostic>>>>,
+        Arc<Mutex<std::collections::HashMap<Url, diagnostics::CachedTransactions>>>,
     /// The pending debounced call graph pass per document.
     pub(crate) transaction_tasks:
         Arc<Mutex<std::collections::HashMap<Url, tokio::task::JoinHandle<()>>>>,

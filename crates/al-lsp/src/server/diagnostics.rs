@@ -65,12 +65,117 @@ impl CachedSemanticDiagnostics {
     }
 }
 
+/// Local evidence for a verified warning. Only the quiet-time graph pass
+/// can prove reachability, but a removed call or write disproves its old site.
+#[derive(PartialEq, Eq)]
+enum TransactionAnchor {
+    Commit(Option<String>),
+    Write(String, bool),
+    TryFunction,
+}
+
+type TransactionAnchors = std::collections::BTreeMap<(Position, Position), TransactionAnchor>;
+
+#[derive(Default)]
+pub(crate) struct CachedTransactions {
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    anchors: Option<TransactionAnchors>,
+    verified_buffer: std::sync::Weak<String>,
+}
+
+impl CachedTransactions {
+    fn retain_supported(&mut self, current: &TransactionAnchors) {
+        let Some(previous) = &self.anchors else {
+            return;
+        };
+        self.diagnostics.retain(|d| {
+            previous
+                .get(&(d.range.start, d.range.end))
+                .is_none_or(|anchor| current.get(&(d.range.start, d.range.end)) == Some(anchor))
+        });
+    }
+}
+
+/// Reuse the transaction lint collector on the open overlay only. Never
+/// request the workspace call graph or read a saved file on the edit path.
+async fn transaction_anchors(
+    workspace: &al_workspace::Workspace,
+    uri: &Url,
+    text: &Arc<String>,
+    positions: Vec<Position>,
+) -> Option<TransactionAnchors> {
+    let (source, tree) = workspace.documents.get_cached_parse(uri)?;
+    if !Arc::ptr_eq(&source, text) {
+        return None;
+    }
+    crate::server::cancel::spawn_blocking(move || {
+        let range = |r: al_insight::calls::SourceRange| {
+            (
+                Position::new(r.start_line, r.start_character),
+                Position::new(r.end_line, r.end_character),
+            )
+        };
+        let mut anchors = TransactionAnchors::new();
+        let lines = al_syntax::SourceLines::new(source.as_bytes());
+        let mut seen = std::collections::HashSet::new();
+        for position in positions {
+            let pos = al_syntax::types::SyntaxPosition {
+                line: position.line,
+                character: position.character,
+            };
+            let Some(procedure) = lines.node_at_position(&tree, pos).and_then(|node| {
+                al_syntax::find_ancestor(node, |n| {
+                    matches!(n.kind(), "procedure_declaration" | "trigger_declaration")
+                })
+            }) else {
+                continue;
+            };
+            if !seen.insert(procedure.id()) {
+                continue;
+            }
+            let Some(sites) = al_insight::calls::procedure_effect_sites(procedure, &tree, &source)
+            else {
+                continue;
+            };
+            let is_try = sites
+                .attributes
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("TryFunction"));
+            if is_try {
+                anchors.insert(
+                    range(sites.declaration_range),
+                    TransactionAnchor::TryFunction,
+                );
+            }
+            for commit in &sites.commits {
+                let prior = sites
+                    .writes
+                    .first()
+                    .filter(|w| w.byte_start < commit.byte_start);
+                anchors.insert(
+                    range(commit.range),
+                    TransactionAnchor::Commit(prior.map(|w| w.label.clone())),
+                );
+            }
+            for write in sites.writes {
+                anchors.insert(
+                    range(write.range),
+                    TransactionAnchor::Write(write.label, is_try),
+                );
+            }
+        }
+        anchors
+    })
+    .await
+    .ok()
+}
+
 pub(crate) struct DiagnosticPublicationState {
     pub(crate) semantic_cache: std::sync::Arc<
         tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
     >,
     pub(crate) transaction_cache:
-        Arc<tokio::sync::Mutex<std::collections::HashMap<Url, Vec<Diagnostic>>>>,
+        Arc<tokio::sync::Mutex<std::collections::HashMap<Url, CachedTransactions>>>,
     pub(crate) published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
     pub(crate) session: LspSessionState,
     pub(crate) initial_pass: std::sync::Weak<StartupPass>,
@@ -1040,7 +1145,7 @@ pub(crate) async fn publish_queued_diagnostics(
     // The transaction rules (AL-NL003/4) rebuild the resolved call graph,
     // which takes seconds in a project that loads dependency source
     // (journey-20) and blocks the next edit while it holds the file index.
-    // Phase 1 shows the file's last transaction findings and
+    // Phase 1 keeps findings whose local evidence still matches and
     // `schedule_transaction_refresh` recomputes them once typing pauses.
     // Standard route checked: the call graph is cached per workspace
     // revision, and every edit moves the revision, so a cache alone does not
@@ -1183,6 +1288,10 @@ async fn schedule_transaction_refresh(
     let state = server.diagnostic_publication_state();
     let (uri_task, text) = (uri.clone(), Arc::clone(text));
     let mut tasks = server.transaction_tasks.lock().await;
+    // An older publisher may resume here after a newer edit queued its refresh.
+    if !snapshot_is_current(&workspace, uri, &text, client_version) {
+        return;
+    }
     tasks.retain(|_, handle| !handle.is_finished());
     if let Some(old) = tasks.remove(uri) {
         old.abort();
@@ -1207,7 +1316,7 @@ async fn schedule_transaction_refresh(
                 .lock()
                 .await
                 .get(&uri_task)
-                .map_or(transaction.is_empty(), |old| *old == transaction)
+                .map_or(transaction.is_empty(), |old| old.diagnostics == transaction)
         {
             return;
         }
@@ -1261,6 +1370,26 @@ async fn publish_if_current(
     client_version: i32,
     pass: FilePass,
 ) -> bool {
+    // Collect outside the send lock, only for files with transaction findings.
+    // The snapshot check below guards both cache mutation and publication.
+    let positions =
+        |findings: &[Diagnostic]| findings.iter().map(|d| d.range.start).collect::<Vec<_>>();
+    let sites = match &pass {
+        FilePass::Native(_) => state
+            .transaction_cache
+            .lock()
+            .await
+            .get(uri)
+            .map(|old| positions(&old.diagnostics))
+            .unwrap_or_default(),
+        FilePass::Transactions(_, findings) => positions(findings),
+        _ => Vec::new(),
+    };
+    let anchors = if sites.is_empty() {
+        None
+    } else {
+        transaction_anchors(workspace, uri, text, sites).await
+    };
     let mut publication = workspace.diagnostic_publication.lock().await;
     if state.session.is_cancelled() || !snapshot_is_current(workspace, uri, text, client_version) {
         return false;
@@ -1285,7 +1414,18 @@ async fn publish_if_current(
             publication.forget(uri.as_str());
             native
         }
-        FilePass::Native(native) => native,
+        FilePass::Native(native) => {
+            if let Some(anchors) = anchors {
+                if let Some(old) = state.transaction_cache.lock().await.get_mut(uri) {
+                    // A graph pass for this buffer may have replaced the list
+                    // while we were checking the previous set of positions.
+                    if !old.verified_buffer.ptr_eq(&Arc::downgrade(text)) {
+                        old.retain_supported(&anchors);
+                    }
+                }
+            }
+            native
+        }
         FilePass::Compiler(native, output) => {
             // Config changes clear the compiler cache. Check *after* taking
             // its lock so an older pass cannot refill it after a clear.
@@ -1305,16 +1445,19 @@ async fn publish_if_current(
             native
         }
         FilePass::Transactions(native, diagnostics) => {
-            state
-                .transaction_cache
-                .lock()
-                .await
-                .insert(uri.clone(), diagnostics);
+            state.transaction_cache.lock().await.insert(
+                uri.clone(),
+                CachedTransactions {
+                    diagnostics,
+                    anchors,
+                    verified_buffer: Arc::downgrade(text),
+                },
+            );
             native
         }
     };
     let checked = if let Some(cached) = state.transaction_cache.lock().await.get(uri) {
-        diagnostics.extend_from_slice(cached);
+        diagnostics.extend_from_slice(&cached.diagnostics);
         true
     } else {
         false
