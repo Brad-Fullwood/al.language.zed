@@ -218,10 +218,10 @@ and `if Balance < -0.01 then exit(Balance <> 0);`. Numeric literals allow one op
 sign and follow the limits above. Decimal parameters accept Integer literals.
 Integer parameters reject dotted literals. Falling through returns false.
 Locals, assignments, loops, calls and arithmetic are unsupported in these
-predicates. Numeric procedures cannot call them. Default mode keeps predicates
-in typed AL.
+predicates. Numeric procedures cannot call them. Default mode keeps comparison
+predicates in typed AL and rejects predicates using `in`.
 
-An Integer parameter can also use `in` with non-overlapping literal values
+In strict mode, an Integer parameter can use `in` with non-overlapping literal values
 and ascending ranges, as in `exit(Quantity in [2..5, 10]);`. A Boolean
 procedure can join two tests with `and` or `or` in an `exit` or an `if` condition
 when each test has its own parentheses. For example, with Integer parameters:
