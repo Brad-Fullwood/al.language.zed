@@ -585,6 +585,63 @@ impl<'a> Program<'a> {
         Some(())
     }
 
+    // The grammar leaves bracket contents unstructured. Check the original
+    // spelling before token spacing can turn separated dots into a range.
+    pub(super) fn integer_set(text: &str) -> Option<Vec<(i32, i32)>> {
+        let mut intervals = Vec::new();
+        for member in text.strip_prefix('[')?.strip_suffix(']')?.split(',') {
+            // Every member needs at least a load, push and branch.
+            if intervals.len() >= MAX_INSTRUCTIONS / 3 {
+                return None;
+            }
+            let (lo, hi) = member.split_once("..").unwrap_or((member, member));
+            let lo = Self::signed_integer(lo.trim())?;
+            let hi = Self::signed_integer(hi.trim())?;
+            if lo > hi || intervals.iter().any(|&(a, b)| lo <= b && a <= hi) {
+                return None;
+            }
+            intervals.push((lo, hi));
+        }
+        Some(intervals)
+    }
+
+    fn integer_membership(&mut self, lhs: Node<'_>, rhs: Node<'_>, negated: bool) -> Option<Op> {
+        let name = only(only(only(lhs)?)?)?;
+        let set = only(only(only(rhs)?)?)?;
+        if self.number != Number::Integer
+            || name.kind() != "name"
+            || set.kind() != "bracketed_block"
+        {
+            return None;
+        }
+        let slot = self.slot(name)?;
+        let mut hits = Vec::new();
+        for (lo, hi) in Self::integer_set(self.text(set))? {
+            // A bare parameter is immutable. Below the lower bound, skip
+            // the upper test. Otherwise branch on a match (not > hi).
+            if lo != hi {
+                let next = self.code.len() as i32 + 7;
+                self.code.extend([(Load, slot), (Push, lo), (Ge, next)]);
+            }
+            let hit = if lo == hi { Ne } else { Gt };
+            self.code.extend([(Load, slot), (Push, hi), (hit, 0)]);
+            if self.code.len() >= MAX_INSTRUCTIONS {
+                return None;
+            }
+            hits.push(self.code.len() - 1);
+        }
+        // The caller appends the false jump, followed by the true path.
+        // For NOT, misses skip that jump and hits take it.
+        if negated {
+            self.code.push((Jump, self.code.len() as i32 + 3));
+        }
+        let target = self.code.len() as i32 + if negated { 1 } else { 2 };
+        for hit in hits {
+            self.code[hit].1 = target;
+        }
+        Some(Jump)
+    }
+
     fn comparison(&mut self, mut expr: Node<'_>) -> Option<Op> {
         // Peel only wrappers around a whole predicate. In particular, the
         // NOT in "not A < B" belongs to A and must fail the operand checks.
@@ -612,6 +669,11 @@ impl<'a> Program<'a> {
             };
         }
         let parts = children(expr);
+        if let [lhs, op, rhs] = parts.as_slice() {
+            if self.predicate && self.text(*op).eq_ignore_ascii_case("in") {
+                return self.integer_membership(*lhs, *rhs, negated);
+            }
+        }
         let (i, test) = parts.iter().enumerate().find_map(|(i, n)| {
             let (op, inverse) = match self.text(*n) {
                 "=" => (Eq, Ne),
@@ -1189,7 +1251,7 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(INTERP_STACK_BYTES)
             .spawn(|| {
-                let verify = |ty: &str, inputs: [&str; 3], body: &str, expected: [bool; 3]| {
+                let verify_modes = |ty: &str, inputs: [&str; 3], body: &str, expected: [bool; 3], strict_only: bool| {
                     let source = format!("codeunit 50100 Probe {{
                         procedure Eligible(Quantity: {ty}; Minimum: {ty}): Boolean
                         begin {body}; end;
@@ -1198,13 +1260,19 @@ mod tests {
                     let generated = compile_unit(&source, &mut counts, true).unwrap();
                     assert_eq!((counts.bytecode, counts.typed), (1, 0));
                     let mut mixed_counts = ProcedureCounts::default();
-                    let mixed = compile_unit(&source, &mut mixed_counts, false).unwrap();
-                    assert_eq!((mixed_counts.bytecode, mixed_counts.typed), (0, 1));
+                    let mixed = compile_unit(&source, &mut mixed_counts, false);
+                    let mut units = vec![source, generated];
+                    if strict_only {
+                        assert!(mixed.is_err());
+                    } else {
+                        units.push(mixed.unwrap());
+                        assert_eq!((mixed_counts.bytecode, mixed_counts.typed), (0, 1));
+                    }
                     let value = |s: &str| match ty {
                         "Integer" => Value::Integer(s.parse().unwrap()),
                         _ => Value::Decimal(s.parse().unwrap()),
                     };
-                    for unit in [&source, &generated, &mixed] {
+                    for unit in &units {
                         let index = Arc::new(FileIndex::new());
                         index.add_file("Probe.al".into(), unit.to_owned());
                         let mut ctx = DispatchCtx::new_pure(index);
@@ -1219,6 +1287,7 @@ mod tests {
                         }
                     }
                 };
+                let verify = |ty, inputs, body, expected| verify_modes(ty, inputs, body, expected, false);
                 // Expectations in order of Quantity below, at and above Minimum.
                 for (body, expected) in [
                     ("exit(Quantity >= Minimum)", [false, true, true]),
@@ -1247,6 +1316,18 @@ mod tests {
                         verify(ty, inputs, body, expected);
                     }
                 }
+                let membership = |inputs, body, expected| verify_modes("Integer", inputs, body, expected, true);
+                let order = "exit(Quantity in [2..5, 10])";
+                membership(["1", "2", "3"], order, [false, true, true]);
+                membership(["4", "5", "6"], order, [true, true, false]);
+                membership(["9", "10", "11"], order, [false, true, false]);
+                membership(["1", "2", "6"],
+                    "if not (Quantity IN [2..5, 10]) then exit(false); exit(true)", [false, true, false]);
+                membership(["1", "2", "6"], "if Quantity in [2..5] then exit(true)", [false, true, false]);
+                membership(["-4", "-3", "0"],
+                    "if Quantity in [0, -3 .. -1] then exit(true) else exit(false)", [false, true, true]);
+                membership(["-2147483647", "0", "2147483647"],
+                    "exit(Quantity in [-2147483647, 2147483647])", [true, false, true]);
                 let integers = ["-2147483647", "0", "2147483647"];
                 verify("Integer", integers, "if Quantity <= 0 then exit(false); exit(true)", [false, false, true]);
                 verify("Decimal", ["-1", "0", "1"], "if Quantity < 0 then exit(FaLsE); exit(Quantity >= Minimum)", [false, true, true]);
@@ -1401,6 +1482,68 @@ mod tests {
     }
 
     #[test]
+    fn strict_membership_counts_each_branch_against_the_instruction_budget() {
+        // Three instructions per singleton, plus the miss jump and two returns.
+        for (count, fits) in [(169, true), (170, false)] {
+            let list = (0..count)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let unit = format!(
+                "codeunit 50100 Probe {{
+                procedure Eligible(A: Integer): Boolean begin exit(A in [{list}]); end;
+            }}"
+            );
+            assert_eq!(
+                compile_unit(&unit, &mut ProcedureCounts::default(), true).is_ok(),
+                fits
+            );
+        }
+    }
+
+    #[test]
+    fn strict_membership_rejects_unproven_sets_and_selectors() {
+        for condition in [
+            "A in []",
+            "A in [1,]",
+            "A in [1,,2]",
+            "A in [1..]",
+            "A in [..2]",
+            "A in [5..2]",
+            "A in [1..3, 3]",
+            "A in [1, +1]",
+            "A in [1..2..3]",
+            "A in [1 . . 2]",
+            "A in [1, 2 /* bound */]",
+            "A in [1.5]",
+            "A in ['1']",
+            "A in [B]",
+            "A in [1..B]",
+            "A in [Abs(B)]",
+            "A in [1 + 2]",
+            "A in [2147483648]",
+            "A in [-2147483648]",
+            "A + B in [1]",
+            "Abs(A) in [1]",
+            "Unknown in [1]",
+            "not A in [1]",
+            "A in [1] or B in [2]",
+            "A in [1][2]",
+            "A in [1] = true",
+        ] {
+            let unit = format!(
+                "codeunit 50100 Probe {{
+                procedure Eligible(A: Integer; B: Integer): Boolean begin exit({condition}); end;
+            }}"
+            );
+            assert!(
+                compile_unit(&unit, &mut ProcedureCounts::default(), true).is_err(),
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
     fn strict_predicates_reject_unsupported_inputs_and_numeric_calls() {
         let predicate =
             "local procedure Eligible(A: Integer; B: Integer): Boolean begin exit(A >= B); end;";
@@ -1417,6 +1560,7 @@ mod tests {
             predicate.replace("B: Integer", "B: Decimal"),
             predicate.replace("A: Integer", "var A: Integer"),
             predicate.replace("): Boolean", ") Result: Boolean"),
+            predicate.replace("Integer", "Decimal").replace("A >= B", "A in [1..2]"),
             predicate.replace("A >= B", "A"),
             predicate.replace("A >= B", "A >= B = A"),
             predicate.replace("A >= B", "A >= Unknown"),

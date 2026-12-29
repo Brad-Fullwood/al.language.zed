@@ -294,7 +294,7 @@ fn omit_translation_notes(node: Node, source: &str, omit: &mut HashSet<usize>) -
 
 // Only individual tokens survive. In particular a documentation comment owns
 // an entire XML subtree, so dropping just the delimiter would leak its text.
-fn tokens(root: Node, source: &str, names: &mut Names) -> Result<String, String> {
+fn tokens(root: Node, source: &str, names: &mut Names, strict: bool) -> Result<String, String> {
     let mut out = String::new();
     let mut valid = true;
     let mut omit = HashSet::new();
@@ -345,8 +345,14 @@ fn tokens(root: Node, source: &str, names: &mut Names) -> Result<String, String>
                         && numeric_arguments(node, source))
             }
             "bracketed_block" => {
-                parent == Some("type_reference")
-                    && matches!(parts(node).as_slice(), [n] if n.kind() == "integer")
+                // Only strict lowering proves the selector and every set member.
+                // Keep index suffixes, attributes and typed fallback excluded.
+                (parent == Some("type_reference")
+                    && matches!(parts(node).as_slice(), [n] if n.kind() == "integer"))
+                    || (strict
+                        && parent == Some("primary_expression")
+                        && path.iter().any(|n| n.kind() == "begin_end_block")
+                        && bytecode::Program::integer_set(text).is_some())
             }
             "object_section" => page_section(node, source, &mut cards),
             "property_assignment" => omit_translation_notes(node, source, &mut omit),
@@ -536,7 +542,12 @@ pub(super) fn compile_unit(
     require_bytecode: bool,
 ) -> Result<String, String> {
     let mut names = Names::default();
-    let clean = tokens(parse(source)?.root_node(), source, &mut names)?;
+    let clean = tokens(
+        parse(source)?.root_node(),
+        source,
+        &mut names,
+        require_bytecode,
+    )?;
     if clean.is_empty() {
         return Ok(clean);
     }
