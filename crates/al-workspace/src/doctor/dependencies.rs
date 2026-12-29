@@ -21,8 +21,25 @@ pub struct DependencyIssue {
     advice: String,
 }
 
-fn identity(id: &str) -> Option<String> {
-    normalized_guid(id).filter(|id| id != "00000000-0000-0000-0000-000000000000")
+impl std::fmt::Display for DependencyIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let available = if self.available_versions.is_empty() {
+            "none identified".into()
+        } else {
+            self.available_versions.join(", ")
+        };
+        write!(
+            f,
+            "{} ({}) {}. Requires >= {}, available {available}. {}",
+            self.name, self.app_id, self.status, self.required_version, self.advice
+        )
+    }
+}
+
+// Validate syntax only. SymbolPackage::satisfies_dependency compares the
+// original ID spelling case-insensitively, including braces and hyphens.
+fn valid_id(id: &str) -> bool {
+    normalized_guid(id).is_some_and(|id| id != "00000000-0000-0000-0000-000000000000")
 }
 
 // version_at_least also accepts equal non-numeric strings. They cannot
@@ -51,7 +68,8 @@ pub(super) fn issues(workspace: &Workspace, project: &AlProject) -> Vec<Dependen
     let siblings: Vec<_> = roots
         .iter()
         .filter_map(|root| load_app_manifest(root).ok())
-        .filter_map(|app| Some((identity(&app.id)?, app.version)))
+        .filter(|app| valid_id(&app.id))
+        .map(|app| (app.id, app.version))
         .collect();
 
     let failed: BTreeSet<_> = workspace
@@ -61,16 +79,19 @@ pub(super) fn issues(workspace: &Workspace, project: &AlProject) -> Vec<Dependen
         .iter()
         .map(|failure| failure.path.clone())
         .collect();
+    let loaded = workspace
+        .package_info
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
     let mut packages = Vec::new();
     let mut unidentified = None;
     // The project already applied the configured cache, extra folder order,
     // trust checks and filename selection. Read each selected manifest once.
     for path in &project.packages {
         let manifest = read_app_manifest_file(path).ok();
-        if let Some((id, version)) =
-            manifest.and_then(|app| Some((identity(&app.app_id)?, app.version)))
-        {
-            packages.push((id, version, failed.contains(path)));
+        if let Some(app) = manifest.filter(|app| valid_id(&app.app_id)) {
+            packages.push((app.app_id, app.version, path));
         } else {
             unidentified.get_or_insert(path);
         }
@@ -78,10 +99,9 @@ pub(super) fn issues(workspace: &Workspace, project: &AlProject) -> Vec<Dependen
 
     let mut issues = Vec::new();
     for dep in &project.app_json.dependencies {
-        let id = identity(&dep.id);
-        let matches = |candidate: &str| id.as_deref() == Some(candidate);
+        let matches = |candidate: &str| dep.id.eq_ignore_ascii_case(candidate);
         let local: Vec<_> = siblings.iter().filter(|(app, _)| matches(app)).collect();
-        let valid = id.is_some() && numeric(&dep.version);
+        let valid = valid_id(&dep.id) && numeric(&dep.version);
         if valid
             && local.len() == 1
             && numeric(&local[0].1)
@@ -89,22 +109,16 @@ pub(super) fn issues(workspace: &Workspace, project: &AlProject) -> Vec<Dependen
         {
             continue;
         }
-        let mut versions = Vec::new();
-        let mut usable = Vec::new();
-        for (app, version, failed) in &packages {
-            if matches(app) {
-                versions.push(version.clone());
-                if !failed && numeric(version) {
-                    usable.push(version.as_str());
-                }
-            }
-        }
-        // The loader already chooses the newest build. Only report a tie at
-        // the top, where package order determines which copy supplies symbols.
-        let newest = usable
-            .iter()
-            .copied()
-            .reduce(|a, b| if version_at_least(a, b) { a } else { b });
+        let candidates: Vec<_> = packages.iter().filter(|(app, _, _)| matches(app)).collect();
+        let mut versions: Vec<_> = candidates.iter().map(|(_, v, _)| v.clone()).collect();
+        // The loader keeps the first incomparable version. Never infer its
+        // winner from a sorted or filtered list of on-disk versions.
+        let winner = loaded.iter().find(|pkg| matches(&pkg.app_id));
+        let selected = winner.and_then(|pkg| {
+            candidates
+                .iter()
+                .find(|(_, v, path)| *v == pkg.version && !failed.contains(*path))
+        });
         let (status, advice) = if !valid {
             (
                 "unresolved",
@@ -115,18 +129,60 @@ pub(super) fn issues(workspace: &Workspace, project: &AlProject) -> Vec<Dependen
                 "ambiguous",
                 "Multiple indexed projects declare this app ID. Check their app.json files.".into(),
             )
-        } else if let Some(best) = newest.filter(|v| version_at_least(v, &dep.version)) {
-            if usable.iter().filter(|v| version_at_least(v, best)).count() == 1 {
-                continue;
+        } else if let Some((_, version, path)) = selected {
+            if !numeric(version) {
+                (
+                    "unresolved",
+                    format!(
+                        "Loaded version {version} from {} is not numeric. Check its manifest.",
+                        path.display()
+                    ),
+                )
+            } else if !version_at_least(version, &dep.version) {
+                (
+                    "incompatible",
+                    format!(
+                        "Loaded {version} from {}. Update its symbols to meet the minimum.",
+                        path.display()
+                    ),
+                )
+            } else {
+                let tied = candidates
+                    .iter()
+                    .filter(|(_, v, path)| {
+                        !failed.contains(*path)
+                            && version_at_least(v, version)
+                            && version_at_least(version, v)
+                    })
+                    .count();
+                if tied == 1 {
+                    continue;
+                }
+                ("ambiguous",format!("Several packages share version {version}. {} comes first. Check the symbol folder order.",path.display()))
             }
-            (
-                "ambiguous",
-                format!("Several packages share version {best}. Check their order in the symbol folders."),
-            )
-        } else if usable.len() != versions.len() {
+        } else if let Some((_, _, path)) = candidates
+            .iter()
+            .find(|(_, _, path)| failed.contains(*path))
+        {
             (
                 "unresolved",
-                "Check the matching package version and symbol load errors with al-explorer diag."
+                format!(
+                    "Could not load symbols from {}. Check or replace this package.",
+                    path.display()
+                ),
+            )
+        } else if let Some((_, _, path)) = candidates.first() {
+            (
+                "unresolved",
+                format!(
+                    "No matching indexed version for {}. Check the package and reload the project.",
+                    path.display()
+                ),
+            )
+        } else if winner.is_some() {
+            (
+                "unresolved",
+                "The indexed package is no longer in the selected folders. Reload the project."
                     .into(),
             )
         } else if local.iter().any(|(_, v)| !numeric(v)) {

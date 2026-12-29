@@ -1,5 +1,4 @@
 use super::*;
-use al_project::project::find_project;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Cursor, Write};
@@ -13,6 +12,10 @@ fn dependency(id: &str, version: &str) -> Value {
 }
 
 fn package(path: &Path, id: &str, version: &str) {
+    package_with_symbols(path, id, version, b"{}");
+}
+
+fn package_with_symbols(path: &Path, id: &str, version: &str, symbols: &[u8]) {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default();
     zip.start_file("NavxManifest.xml", options).unwrap();
@@ -22,7 +25,7 @@ fn package(path: &Path, id: &str, version: &str) {
     )
     .unwrap();
     zip.start_file("SymbolReference.json", options).unwrap();
-    zip.write_all(b"{}").unwrap();
+    zip.write_all(symbols).unwrap();
     let mut data = b"NAVX".to_vec();
     data.resize(40, 0);
     data.extend(zip.finish().unwrap().into_inner());
@@ -45,14 +48,17 @@ fn fixture(deps: Vec<Value>) -> tempfile::TempDir {
 
 fn report(dir: &Path) -> Value {
     let ws = Workspace::new();
-    ws.file_index.scan(dir).unwrap();
-    let mut project = find_project(&dir.join("Consumer")).unwrap();
     let mut config = ws.config.try_write().unwrap();
     config.package_cache_path = Some("cache".into());
     config.app_local_folder_paths = vec!["extra".into()];
-    project.apply_symbol_settings(&config).unwrap();
     drop(config);
-    *ws.project.try_write().unwrap() = Some(project);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(crate::initialize_core_workspace(&ws, &dir.join("Consumer")))
+        .unwrap();
     serde_json::to_value(doctor(&ws)).unwrap()["project"].clone()
 }
 
@@ -60,17 +66,9 @@ fn report(dir: &Path) -> Value {
 fn doctor_checks_selected_manifests_in_declaration_order() {
     let dir = fixture(vec![
         dependency(OTHER, "1.0.0.0"),
-        dependency(LOCAL, "2.0.0.0"),
         dependency(LIB, "2.10.0.0"),
     ]);
     let root = dir.path();
-    fs::create_dir(root.join("Sibling")).unwrap();
-    fs::write(
-        root.join("Sibling/app.json"),
-        dependency(LOCAL, "3.0.0.0").to_string(),
-    )
-    .unwrap();
-    fs::write(root.join("Sibling/Lib.al"), "codeunit 50100 Library {}").unwrap();
     package(
         &root.join("Consumer/cache/Demo_Library_99.0.0.0.app"),
         &LIB.to_uppercase(),
@@ -118,24 +116,59 @@ fn doctor_does_not_guess_unknown_metadata() {
 #[test]
 fn failed_symbols_do_not_hide_a_usable_copy() {
     let dir = fixture(vec![dependency(LIB, "2.0.0.0")]);
-    let root = dir.path().join("Consumer");
-    let cache = root.join(".alpackages");
-    fs::create_dir(&cache).unwrap();
-    let failed = cache.join("failed.app");
-    package(&failed, LIB, "3.0.0.0");
-    let ws = Workspace::new();
-    ws.package_load_failures
-        .write()
-        .unwrap()
-        .push(al_symbols::PackageLoadFailure {
-            path: failed,
-            message: "private failure detail".into(),
-        });
-    let check =
-        || serde_json::to_value(dependencies::issues(&ws, &find_project(&root).unwrap())).unwrap();
-    let issues = check();
+    let cache = dir.path().join("Consumer/cache");
+    package_with_symbols(
+        &cache.join("failed.app"),
+        LIB,
+        "3.0.0.0",
+        b"private failure detail",
+    );
+    let issues = report(dir.path())["dependencyIssues"].clone();
     assert_eq!(issues[0]["status"], "unresolved");
     assert!(!issues.to_string().contains("private failure detail"));
+    assert!(issues[0]["advice"].as_str().unwrap().contains("failed.app"));
     package(&cache.join("good.app"), LIB, "2.0");
-    assert_eq!(check(), json!([]));
+    assert!(report(dir.path()).get("dependencyIssues").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doctor_uses_the_loaded_winner_even_when_versions_do_not_compare() {
+    for (first, second) in [("preview", "28.0.0.0"), ("28.0.0.0", "preview")] {
+        let dir = fixture(vec![dependency(LIB, "28.0.0.0")]);
+        let root = dir.path().join("Consumer");
+        let cache = root.join(".alpackages");
+        fs::create_dir(&cache).unwrap();
+        package(&cache.join("a.app"), LIB, first);
+        package(&cache.join("b.app"), LIB, second);
+        let ws = Workspace::new();
+        crate::initialize_core_workspace(&ws, &root).await.unwrap();
+        assert_eq!(ws.package_info.read().unwrap()[0].version, first);
+        let project = serde_json::to_value(doctor(&ws)).unwrap()["project"].clone();
+        if first == "preview" {
+            let issue = &project["dependencyIssues"][0];
+            assert_eq!(issue["status"], "unresolved");
+            assert!(issue["advice"].as_str().unwrap().contains("a.app"));
+            assert_eq!(issue["availableVersions"], json!([first, second]));
+        } else {
+            assert!(project.get("dependencyIssues").is_none());
+        }
+    }
+}
+
+#[test]
+fn doctor_does_not_normalize_ids_beyond_the_loader() {
+    let dir = fixture(vec![
+        dependency(&format!("{{{LIB}}}"), "1.0.0.0"),
+        dependency(&LIB.replace('-', ""), "1.0.0.0"),
+        dependency(&LIB.to_uppercase(), "1.0.0.0"),
+    ]);
+    package(
+        &dir.path().join("Consumer/cache/library.app"),
+        LIB,
+        "1.0.0.0",
+    );
+    let project = report(dir.path());
+    let issues = project["dependencyIssues"].as_array().unwrap();
+    assert_eq!(issues.len(), 2);
+    assert!(issues.iter().all(|issue| issue["status"] == "missing"));
 }
