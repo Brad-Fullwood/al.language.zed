@@ -794,6 +794,8 @@ codeunit 50111 Queue
     local procedure Route(Account: Record Customer; Planned: Date; Allowed: Boolean) begin end;"#;
         for (call, expected) in [
             ("Route(|, Due)", "Enabled"),
+            ("Route(En|abled, Due + 1)", "Enabled"),
+            ("Route(|, NextDue() - /* days */ 2 * Amount)", "Enabled"),
             ("Route(E|, NextDue())", "Enabled"),
             ("Route(Ena|bled, NextDue())", "Enabled"),
             ("Route(|Enabled /* keep */, 'No, thanks')", "Amount"),
@@ -826,6 +828,106 @@ codeunit 50111 Queue
                 assert!(names.contains(&name), "missing {name} in {call}: {names:?}");
             }
         }
+    }
+
+    #[test]
+    fn temporal_arguments_select_the_same_overload_in_both_declaration_orders() {
+        let ws = Workspace::new();
+        let date = "local procedure Slot(Flag: Boolean; Planned: Date) begin end;";
+        let time = "local procedure Slot(CountArg: Integer; Planned: Time) begin end;";
+        let datetime =
+            "local procedure Slot(Account: Record Customer; Planned: DateTime) begin end;";
+        for order in [[date, time, datetime], [datetime, time, date]] {
+            let declarations = order.join("\n");
+            for (value, expected) in [
+                ("Due + 1", &["Enabled"][..]),
+                ("Due + - /* days */ Amount", &["Enabled"][..]),
+                ("StartAt + Span", &["Amount"][..]),
+                ("StartAt + (/* seconds */ Span)", &["Amount"][..]),
+                ("Time", &["Amount"][..]),
+                ("TIME()", &["Amount"][..]),
+                ("Stamp + (Stamp - Stamp)", &["Cust"][..]),
+                ("NextDue() - 2 * Amount", &["Enabled"][..]),
+                ("Due + Due", &["Amount", "Cust", "Enabled"][..]),
+                ("1 + Due", &["Amount", "Cust", "Enabled"][..]),
+                ("Missing + 1", &["Amount", "Cust", "Enabled"][..]),
+            ] {
+                let items = complete_with_variables(
+                    &ws,
+                    &format!("Slot(|, {value})"),
+                    &declarations,
+                    "StartAt: Time; Stamp: DateTime; Span: Duration;",
+                );
+                let mut names: Vec<_> = labels(&items)
+                    .into_iter()
+                    .filter(|name| matches!(*name, "Enabled" | "Amount" | "Cust"))
+                    .collect();
+                names.sort_unstable();
+                assert_eq!(names, expected, "{value} with {declarations}");
+            }
+        }
+    }
+
+    #[test]
+    fn temporal_keyword_can_be_a_variable_or_a_call() {
+        let ws = Workspace::new();
+        // System.Time is a static member. Load the same SystemClass as an
+        // offline editor. The test above also exercises unqualified Time
+        // before the member catalogue is ready.
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
+        let overloads = "local procedure Slot(Flag: Boolean; Planned: Date) begin end;
+                         local procedure Slot(CountArg: Integer; Planned: Time) begin end;";
+        // alc 18 accepts all three spellings. A local named Time hides the
+        // implicit call, but Time() still calls the function.
+        for (vars, proc, expr, expected) in [
+            ("Time: Date;", "", "Time", "Enabled"),
+            ("Time: Date;", "", "Time()", "Amount"),
+            ("Time: Date;", "", "System.Time", "Amount"),
+            (
+                "",
+                "local procedure Time(): Date begin exit(0D); end;",
+                "Time",
+                "Enabled",
+            ),
+            (
+                "",
+                "local procedure Time(): Date begin exit(0D); end;",
+                "Time()",
+                "Enabled",
+            ),
+            (
+                "",
+                "local procedure Time(): Date begin exit(0D); end;",
+                "System.Time()",
+                "Amount",
+            ),
+            ("Integer: Date;", "", "Integer", "Enabled"),
+        ] {
+            let items = complete_with_variables(
+                &ws,
+                &format!("Slot(|, {expr})"),
+                &format!("{overloads}\n{proc}"),
+                vars,
+            );
+            let names: Vec<_> = labels(&items)
+                .into_iter()
+                .filter(|name| matches!(*name, "Enabled" | "Amount"))
+                .collect();
+            assert_eq!(names, [expected], "{vars} {proc} {expr}");
+        }
+        let items = complete_with_variables(
+            &ws,
+            "Slot(|, Time)",
+            "local procedure Slot(Flag: Boolean; var Planned: Date) begin end;
+             local procedure Slot(CountArg: Integer; Planned: Time) begin end;",
+            "Time: Date;",
+        );
+        let names = labels(&items);
+        assert!(
+            names.contains(&"Enabled") && !names.contains(&"Amount"),
+            "{names:?}"
+        );
     }
 
     #[test]

@@ -538,7 +538,7 @@ impl<'a> CallContext<'a> {
             "member_suffix" | "index_suffix" => true,
             "primary_expression" => last
                 .named_child(0)
-                .filter(|n| n.kind() == "name")
+                .filter(|n| matches!(n.kind(), "name" | "type_keyword"))
                 .and_then(|n| n.utf8_text(self.text.as_bytes()).ok())
                 .is_some_and(|raw| {
                     self.resolver
@@ -552,26 +552,30 @@ impl<'a> CallContext<'a> {
     pub(super) fn postfix_type(&self, postfix: Node<'_>) -> Option<TypeShape> {
         // Preserve the distinction between an explicitly qualified type
         // and a single name that happens to contain a dot.
-        if postfix.named_child_count() == 1 {
-            let value = postfix.named_child(0)?.named_child(0)?;
-            if value.kind() == "name" {
-                let raw = value.utf8_text(self.text.as_bytes()).ok()?;
-                if let Some(var) = self
-                    .resolver
-                    .resolve_type(&raw.unquote_identifier(), self.position.into())
-                {
-                    return Some(TypeShape::parse(
-                        &resolution::type_text::variable_type_detail(&var),
-                    ));
-                }
+        let value = postfix.named_child(0)?.named_child(0)?;
+        let alone = postfix.named_child_count() == 1;
+        if alone && matches!(value.kind(), "name" | "type_keyword") {
+            let raw = value.utf8_text(self.text.as_bytes()).ok()?;
+            if let Some(var) = self
+                .resolver
+                .resolve_type(&raw.unquote_identifier(), self.position.into())
+            {
+                return Some(TypeShape::parse(
+                    &resolution::type_text::variable_type_detail(&var),
+                ));
             }
         }
-        let ty = self
-            .resolve_chain(resolution::access_path::Receiver {
+        let ty = if alone && value.kind() == "type_keyword" {
+            // A bare keyword can name a function (Time) but a static
+            // receiver such as ErrorInfo is not itself an argument value.
+            self.named_call_result(value.utf8_text(self.text.as_bytes()).ok()?, None)
+        } else {
+            self.resolve_chain(resolution::access_path::Receiver {
                 postfix,
                 end: postfix.end_byte(),
             })
-            .ok()??;
+        }
+        .ok()??;
         Some(TypeShape::parse(
             &resolution::type_text::format_type_detail(&ty.type_name, ty.type_subtype.as_deref()),
         ))

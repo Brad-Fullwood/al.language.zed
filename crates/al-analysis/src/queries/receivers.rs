@@ -125,6 +125,7 @@ impl CallContext<'_> {
                 return Ok(ty.map(|ty| parse_type_expr(&ty.to_text())));
             }
             "name" => {}
+            "type_keyword" if call.is_some() => {}
             _ => return self.resolve_text(raw),
         }
         let name = raw.unquote_identifier();
@@ -135,10 +136,14 @@ impl CallContext<'_> {
                 return Ok(Some(ty));
             }
         }
-        let signatures = signature::local_signatures(self, &name, 0);
+        self.named_call_result(&name, call)
+    }
+
+    pub(super) fn named_call_result(&self, name: &str, call: Option<Node<'_>>) -> Resolved {
+        let signatures = signature::local_signatures(self, name, 0);
         if signatures.is_empty() {
             let types = signature::builtin_types(self.workspace)?;
-            return Ok(globals::return_type(&types, self.target(), &name).map(parse_type_expr));
+            return Ok(globals::return_type(&types, self.target(), name).map(parse_type_expr));
         }
         Ok(self.call_result(call, &signatures))
     }

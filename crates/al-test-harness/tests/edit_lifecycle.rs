@@ -1058,11 +1058,19 @@ async fn editing_the_first_argument_uses_the_unsaved_argument_to_its_right() {
     // then delete, retype and undo. None of these changes are on disk.
     for (before, old, new, left, recipient) in [
         ("Cust, ", "InvoiceReady", "DeliveryDate", "Cu", false),
+        ("Cust, DeliveryDate", "", " + 1", "Cu", false),
         ("", "Cust", "", "", false),
         ("", "", "InvoiceReady /* 📦 */", "Invoice", false),
         (
+            "InvoiceReady /* 📦 */, DeliveryDate",
+            " + 1",
+            " - /* days */ 2 * 3",
+            "Invoice",
+            false,
+        ),
+        (
             "InvoiceReady /* 📦 */, ",
-            "DeliveryDate",
+            "DeliveryDate - /* days */ 2 * 3",
             "DeliveryAllowed",
             "Invoice",
             true,

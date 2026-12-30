@@ -990,6 +990,41 @@ codeunit 50111 Caller
     }
 
     #[test]
+    fn date_arithmetic_on_either_side_of_the_cursor_selects_the_matching_signature() {
+        let ws = Workspace::new();
+        for (call, active) in [
+            ("Route(|, Due + 1)", 0),
+            ("Route(En|abled, Due + /* days */ 2 * Steps)", 0),
+            ("Route(Due - 1, |)", 1),
+            ("Route(Due - (/* days */ -Steps), |)", 1),
+            ("Route(|, Due + (Time() - Time))", 0),
+            ("Route((Due + 1), En|abled)", 1),
+        ] {
+            let declarations = [
+                "local procedure Route(Flag: Boolean; WhenDue: Date) begin end;",
+                "local procedure Route(WhenDue: Date; Flag: Boolean) begin end;",
+            ];
+            for first in [0, 1] {
+                let src = format!(
+                    "codeunit 50100 Dispatcher {{ {} {}
+                        procedure RunTest()
+                        var Due: Date; Steps: Integer; Enabled: Boolean;
+                        begin {call}; end;
+                    }}",
+                    declarations[first],
+                    declarations[1 - first],
+                );
+                let help = at_marker(&ws, &src).unwrap();
+                assert_eq!(help.signatures.len(), 2);
+                assert_eq!(help.active_parameter, Some(active));
+                let selected = help.active_signature.unwrap() as usize;
+                let parameter = &help.signatures[selected].parameters[active as usize];
+                assert_eq!(parameter.label, "Flag: Boolean", "{call}: {help:?}");
+            }
+        }
+    }
+
+    #[test]
     fn previous_arguments_select_the_displayed_overload_without_hiding_alternatives() {
         let ws = Workspace::new();
         for (argument, selected) in [
