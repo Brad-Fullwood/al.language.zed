@@ -260,6 +260,7 @@ page 50130 Example
         };
         for tail in [
             "        MaxLength = 30; }\n",
+            "        MaxLength = 30; } page 50131 Other { Caption = 'Other';\n}\n",
             "        MaxLength = 30; /* note\n            continued */\n}\n",
             "}\npage 50131 Other\n{\n    Caption = 'Other';\n}\n",
         ] {

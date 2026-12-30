@@ -6,7 +6,8 @@
 
 use super::options::{indent_unit, BlankLinesBetweenProcedures, BraceStyle, FormatOptions};
 use super::text::{
-    first_top_level, has_line_comment_outside_strings, join_lines, leading_ws, strip_comments,
+    contains_char_outside_strings, first_top_level, has_line_comment_outside_strings, join_lines,
+    leading_ws, strip_comments,
 };
 
 /// Byte offset of the property-assignment `=` (the first top-level `=` that is
@@ -122,10 +123,13 @@ pub(super) fn sort_object_properties(text: String, options: &FormatOptions) -> S
         in_block = still_open;
         depth = (depth + crate::count_net_delimiters(&code, '{', '}')).max(0);
 
-        // Moving a brace or just the start of a trailing block comment could
-        // put a sibling outside the object or inside the comment.
+        // A line can close one object and open another without changing depth.
+        // Keep braces and the start of a trailing block comment in place.
         let complete = in_property && ends_property_group(&code);
-        if !in_property || depth != 1 || (complete && in_block) {
+        if !in_property
+            || contains_char_outside_strings(&code, &['{', '}'])
+            || (complete && in_block)
+        {
             flush(&mut run, &mut out);
             out.append(&mut group);
             out.push(line.to_string());
@@ -554,7 +558,7 @@ codeunit 50100 T
 page 50130 Example
 {
     SourceTable = Customer;
-    ApplicationArea = All; /* joined */ Caption = 'A; B', // label options
+    ApplicationArea = All; /* joined } */ Caption = 'A; {B}', // label options
         MaxLength = 30;
     Editable = true;
 }
@@ -569,7 +573,7 @@ page 50130 Example
             "\
 page 50130 Example
 {
-    ApplicationArea = All; /* joined */ Caption = 'A; B', // label options
+    ApplicationArea = All; /* joined } */ Caption = 'A; {B}', // label options
         MaxLength = 30;
     Editable = true;
     SourceTable = Customer;
