@@ -20,6 +20,89 @@ fn run(args: &[&str]) -> Output {
         .unwrap()
 }
 
+const FORMATS: &[&[&str]] = &[
+    &[],
+    &["--json"],
+    &["--compact"],
+    &["--markdown"],
+    &["--svg"],
+    &["--html"],
+];
+
+#[test]
+fn dispatch_uses_match_the_declaration() {
+    for format in FORMATS {
+        let declaration = run(&[&["8", "20"][..], format].concat());
+        assert!(declaration.status.success(), "{declaration:?}");
+        for (line, col) in [("17", "21"), ("29", "31"), ("60", "37")] {
+            let output = run(&[&[line, col][..], format].concat());
+            assert!(output.status.success(), "{line}:{col} {output:?}");
+            assert_eq!(output.stdout, declaration.stdout, "{line}:{col} {format:?}");
+        }
+    }
+}
+
+#[test]
+fn cross_file_use_keeps_declaration_spelling_and_export_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("Tables")).unwrap();
+    let table = "Tables/Dispatch.al";
+    let usage = "Writer.al";
+    std::fs::write(
+        dir.path().join(table),
+        "namespace Shipping;\ntable 50300 Dispatch { fields { field(1; Qty; Integer) {} } }",
+    )
+    .unwrap();
+    let prefix = "        /* 🚚 */ D.";
+    let source = format!(
+        "codeunit 50301 Writer {{
+    procedure Book(D: Record Shipping.Dispatch; Other: Record Missing.Dispatch)
+    begin
+{prefix}qty := 1;
+        Other.Qty := 2;
+    end;
+}}"
+    );
+    std::fs::write(dir.path().join(usage), source).unwrap();
+    let column = (prefix.encode_utf16().count() + 1).to_string();
+    let query = |args: &[&str], format: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+            .current_dir(dir.path())
+            .arg("field-journey")
+            .args(args)
+            .args(format)
+            .output()
+            .unwrap()
+    };
+    for format in FORMATS {
+        let declaration = query(&[table, "2", "42", usage], format);
+        assert!(declaration.status.success(), "{declaration:?}");
+        let selected = query(&[usage, "4", &column, table], format);
+        assert!(selected.status.success(), "{selected:?}");
+        assert_eq!(selected.stdout, declaration.stdout, "{format:?}");
+        if *format == ["--json"] {
+            let json: Value = serde_json::from_slice(&selected.stdout).unwrap();
+            assert_eq!(json["field"], "Qty");
+            let sites = json["sites"].as_array().unwrap();
+            assert_eq!(sites.len(), 2, "{json}");
+            assert_eq!(sites[0]["kind"], "declaration");
+            assert_eq!(
+                reported_file(&sites[0]),
+                dir.path().join(table).canonicalize().unwrap()
+            );
+            assert_eq!(sites[1]["kind"], "assignment");
+            assert_eq!(
+                reported_file(&sites[1]),
+                dir.path().join(usage).canonicalize().unwrap()
+            );
+            assert_eq!(sites[1]["line"], 4);
+            assert_eq!(sites[1]["column"], prefix.encode_utf16().count() + 1);
+        }
+    }
+    let output = query(&[usage, "5", "16", table], &["--json"]);
+    assert!(!output.status.success(), "{output:?}");
+}
+
 #[test]
 fn bound_dispatch_sites_only() {
     let output = run(&["8", "18", "--compact"]);
@@ -108,7 +191,11 @@ fn refuse_unresolved_or_ambiguous_selections() {
     )
     .unwrap();
     for args in [
-        &["17", "18", "--json"][..],
+        &["17", "21", other.to_str().unwrap(), "--json"][..],
+        &["17", "12", "--json"],  // receiver
+        &["17", "30", "--json"],  // past the closing quote
+        &["100", "25", "--json"], // comment
+        &["101", "31", "--json"], // string
         &["0", "18", "--json"],
         &["8", "18", other.to_str().unwrap(), "--json"],
         &["8", "18", "--ask-tenant", "--json"],
@@ -414,7 +501,7 @@ fn exports_reject_conflicts_and_invalid_selections() {
         &["8", "18", "--markdown", "--json"],
         &["8", "18", "--svg", "--compact"],
         &["8", "18", "--html", "--fields", "sites"],
-        &["17", "18", "--html"],
+        &["100", "25", "--html"],
         &["8", "18", "--svg", "--ask-tenant"],
     ] {
         let output = run(args);

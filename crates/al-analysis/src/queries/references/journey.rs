@@ -23,6 +23,9 @@ use url::Url;
 
 #[derive(Serialize)]
 pub struct Journey {
+    /// As supplied, so relative export links respect symlinked directories.
+    #[serde(skip)]
+    pub declaration_path: PathBuf,
     pub table: String,
     pub field: String,
     pub sites: Vec<Site>,
@@ -49,9 +52,10 @@ pub struct Site {
     pub kind: &'static str,
 }
 
-const SELECT: &str = "Select the name of a declared table field (1-based line and UTF-16 column)";
+const SELECT: &str =
+    "Select a table field declaration or an unambiguous field use (1-based line and UTF-16 column)";
 
-/// The first file holds the declaration. Only explicitly supplied files are indexed.
+/// The first file holds the selection. Only explicitly supplied files are indexed.
 pub fn field_journey(
     file: &Path,
     line: u32,
@@ -66,6 +70,7 @@ pub fn field_journey(
     let mut files = BTreeMap::new();
     let mut selected = None;
     for path in std::iter::once(file).chain(others.iter().map(PathBuf::as_path)) {
+        let entered = path;
         let path = path
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -85,26 +90,38 @@ pub fn field_journey(
         // Match on_document_change's index key. A canonical Windows path can
         // have a verbatim prefix that the file URL does not retain.
         let indexed_path = uri.to_file_path().map_err(|_| "Invalid file path")?;
-        files.insert(uri, indexed_path);
+        files.insert(uri, (indexed_path, entered));
     }
     let uri = selected.as_ref().ok_or(SELECT)?;
     let (text, tree) = al_source::parsing::get_or_parse(&ws.documents, uri).ok_or(SELECT)?;
     let node = al_syntax::find_node_at_position(&tree, &text, position.into()).ok_or(SELECT)?;
-    let (object, field, start) = selected_field(&text, node, position).ok_or(SELECT)?;
-    // CLI journeys still start exclusively at a base-table declaration.
-    if object.child_by_field_name("kind").map(|n| n.kind()) != Some("kw_table") {
-        return Err(SELECT.into());
-    }
-    let table = unique_table(&ws, uri, &text, object, &field)?;
+    let (table, field, (uri, start)) =
+        if let Some((object, field, start)) = selected_field(&text, node, position) {
+            if !base_table(object) {
+                return Err(SELECT.into());
+            }
+            let table = unique_table(&ws, uri, &text, object, &field)?;
+            (table, field, (uri.clone(), start))
+        } else {
+            let name = field_use_name(node, &text).ok_or(SELECT)?;
+            let (spelling, target) =
+                resolve_field_use(&ws, uri, &text, &tree, name, position).ok_or(SELECT)?;
+            let declaration = unique_target(&ws, &target, &spelling).ok_or(SELECT)?;
+            if !declaration.base {
+                return Err(SELECT.into());
+            }
+            (declaration.table, declaration.field, target)
+        };
+    let declaration_path = files.get(&uri).ok_or(SELECT)?.1.to_owned();
     let mut sites = Vec::new();
-    visit_field_sites(&ws, uri, start, |site| {
-        if let Some(row) = describe(&ws, &site, &files[site.uri]) {
+    visit_field_sites(&ws, &uri, start, |site| {
+        if let Some(row) = describe(&ws, &site, &files[site.uri].0) {
             sites.push(row);
         }
     })?;
     sites.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
     let mut dynamic_lookups = Vec::new();
-    for (uri, path) in files {
+    for (uri, (path, _)) in files {
         let (text, tree) =
             al_source::parsing::get_or_parse(&ws.documents, &uri).ok_or("Missing source")?;
         let resolver = al_syntax::TypeResolver::new(&tree, &text);
@@ -119,6 +136,7 @@ pub fn field_journey(
         });
     }
     Ok(Journey {
+        declaration_path,
         table,
         field,
         sites,
@@ -144,56 +162,75 @@ pub(crate) fn field_writers(
         }
         (field, (uri.clone(), start))
     } else {
-        let name = outermost_name(node);
-        let bytes = text.as_bytes();
-        let bare = is_bare_use(name, bytes)
-            && al_syntax::binding::in_code(name)
-            && !al_syntax::binding::is_call(name)
-            && (ancestors(name).any(is_table) || with_records(name).next().is_some());
-        // Page sources are flat token lists. Code, Type etc. have no
-        // identifier wrapper, unlike the same member in a procedure.
-        if member_receiver(name, text).is_none()
-            && !(al_syntax::binding::is_reference_name(node, bytes)
-                && (bare
-                    || al_syntax::binding::is_member_access(name)
-                    || field_argument(name, bytes).is_some()))
-        {
-            return None;
-        }
-        let range = al_syntax::ts_range_to_syntax(&name.range(), bytes);
-        if position.line != range.start.line
-            || position.character < range.start.character
-            || position.character >= range.end.character
-            || name.parent().is_some_and(|n| {
-                matches!(
-                    n.kind(),
-                    "member_call_suffix" | "scope_suffix" | "scope_call_suffix"
-                )
-            })
-        {
-            return Some(Vec::new());
-        }
-        let site = BoundOccurrence {
-            uri,
-            text,
-            tree,
-            span: name.range(),
-            range: range.into(),
-            declaration: false,
-            literal: false,
-        };
-        let ctx = CallContext::new(ws, uri, text, tree, site.range.start);
-        let Some(target) = record_field(&ctx, name, false) else {
+        let name = field_use_name(node, text)?;
+        let Some((field, target)) = resolve_field_use(ws, uri, text, tree, name, position) else {
             return Some(Vec::new());
         };
-        let field = al_syntax::node_text_clean(name, bytes)?;
-        if eligible_site(ws, &site).is_none() || !unique_target(ws, &target, &field) {
+        if unique_target(ws, &target, &field).is_none() {
             return Some(Vec::new());
         }
         (field, target)
     };
 
     Some(collect_writers(ws, uri, text, tree, &field, target))
+}
+
+fn field_use_name<'a>(node: Node<'a>, text: &str) -> Option<Node<'a>> {
+    let name = outermost_name(node);
+    let bytes = text.as_bytes();
+    let bare = is_bare_use(name, bytes)
+        && al_syntax::binding::in_code(name)
+        && !al_syntax::binding::is_call(name)
+        && (ancestors(name).any(is_table) || with_records(name).next().is_some());
+    // Page sources are flat token lists. Code, Type etc. have no
+    // identifier wrapper, unlike the same member in a procedure.
+    if member_receiver(name, text).is_none()
+        && !(al_syntax::binding::is_reference_name(node, bytes)
+            && (bare
+                || al_syntax::binding::is_member_access(name)
+                || field_argument(name, bytes).is_some()))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn resolve_field_use(
+    ws: &Workspace,
+    uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    name: Node<'_>,
+    position: Position,
+) -> Option<(String, (Url, Position))> {
+    let bytes = text.as_bytes();
+    let range = al_syntax::ts_range_to_syntax(&name.range(), bytes);
+    if position.line != range.start.line
+        || position.character < range.start.character
+        || position.character >= range.end.character
+        || name.parent().is_some_and(|n| {
+            matches!(
+                n.kind(),
+                "member_call_suffix" | "scope_suffix" | "scope_call_suffix"
+            )
+        })
+    {
+        return None;
+    }
+    let site = BoundOccurrence {
+        uri,
+        text,
+        tree,
+        span: name.range(),
+        range: range.into(),
+        declaration: false,
+        literal: false,
+    };
+    let ctx = CallContext::new(ws, uri, text, tree, site.range.start);
+    let target = record_field(&ctx, name, false)?;
+    let field = al_syntax::node_text_clean(name, bytes)?;
+    eligible_site(ws, &site)?;
+    Some((field, target))
 }
 
 fn collect_writers(
@@ -288,17 +325,34 @@ fn collect_writers(
     writers
 }
 
-fn unique_target(ws: &Workspace, (uri, start): &(Url, Position), field: &str) -> bool {
-    let Some((text, tree)) = crate::queries::binding::binding_source(ws, uri) else {
-        return false;
-    };
-    al_syntax::find_node_at_position(&tree, &text, (*start).into())
-        .and_then(|node| selected_field(&text, node, *start))
-        .is_some_and(|(object, name, pos)| {
-            pos == *start
-                && name.is_identifier(field)
-                && unique_table(ws, uri, &text, object, field).is_ok()
-        })
+struct Declaration {
+    table: String,
+    field: String,
+    base: bool,
+}
+
+fn base_table(object: Node<'_>) -> bool {
+    object
+        .child_by_field_name("kind")
+        .is_some_and(|k| k.kind() == "kw_table")
+}
+
+fn unique_target(
+    ws: &Workspace,
+    (uri, start): &(Url, Position),
+    spelling: &str,
+) -> Option<Declaration> {
+    let (text, tree) = crate::queries::binding::binding_source(ws, uri)?;
+    let node = al_syntax::find_node_at_position(&tree, &text, (*start).into())?;
+    let (object, field, pos) = selected_field(&text, node, *start)?;
+    if pos != *start || !field.is_identifier(spelling) {
+        return None;
+    }
+    Some(Declaration {
+        table: unique_table(ws, uri, &text, object, spelling).ok()?,
+        field,
+        base: base_table(object),
+    })
 }
 
 // TypeResolver returns the first match and permits object names as a

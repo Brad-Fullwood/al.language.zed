@@ -321,13 +321,16 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 
 ### Field Journey
 
-Select the field name in its table declaration using a 1-based line and
-1-based UTF-16 column. Append any other AL files to search. From the repository
+Select the field name in its table declaration or at an unambiguous use
+such as an assignment, a `Validate` argument or a `Rec` reference. Use a
+1-based line and 1-based UTF-16 column. Append the other AL files to search,
+including the declaration if it is in another file. The graph always starts
+at the declaration. From the repository
 root, trace `"Route Code"` in the [dispatch fixture](../../crates/al-explorer/tests/fixtures/Dispatch.al):
 
 ```sh
 al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18
-al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18 --compact
+al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 29 31 --compact
 ```
 
 The scan runs without a daemon or tenant. It reports assignments, writes via

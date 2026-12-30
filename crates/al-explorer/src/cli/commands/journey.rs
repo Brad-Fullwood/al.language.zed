@@ -33,7 +33,7 @@ pub fn run(
         Err(error) => return report_error(&error, json),
     };
     if let Some(format) = format {
-        match journey_export::render(&result, format, file) {
+        match journey_export::render(&result, format, &result.declaration_path) {
             Ok(document) => println!("{}", terminal_lines(&document)),
             Err(error) => return report_error(error, false),
         }

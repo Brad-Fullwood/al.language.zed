@@ -369,7 +369,9 @@ Examples:
     },
     /// Trace a declared table field offline in the supplied AL files only.
     ///
-    /// Select the field name, using a 1-based line and UTF-16 column.
+    /// Select the field name at its declaration or an unambiguous use, using
+    /// a 1-based line and UTF-16 column. Include the declaring file in sources
+    /// when selecting a use in another file.
     /// Reports static assignment, two-argument Record.Validate, read and
     /// unknown sites. Dynamic targets and runtime flow are outside the scan.
     #[command(
