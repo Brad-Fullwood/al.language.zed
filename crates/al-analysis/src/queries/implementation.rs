@@ -1,6 +1,6 @@
 //! Go-to-implementations query.
 //!
-//! Returns all codeunits that implement a given AL interface name.
+//! Find direct table field writers or codeunits implementing an AL interface.
 
 use crate::resolution::{
     type_text::split_last,
@@ -13,13 +13,14 @@ use url::Url;
 use super::{Location, Position, Range};
 use al_workspace::Workspace;
 
-/// Find all codeunits that implement the interface whose name is at `position`.
+/// On a declared table field, return direct writers from the indexed workspace.
+/// Otherwise find all codeunits implementing the interface at `position`.
 ///
 /// `None` means the document is not loaded or `position` is not on a name;
 /// an empty `Vec` means nothing implements it. Matches the `Option` that
 /// `document_symbols` and `folding_ranges` use for the same distinction.
 ///
-/// Sources searched:
+/// Interface sources searched:
 /// 1. Symbol index (from .app packages) — codeunits with `implements` populated.
 /// 2. Workspace source files — scanned via cached parse trees for `implements_clause` nodes.
 #[must_use]
@@ -30,6 +31,12 @@ pub fn find_implementations(
 ) -> Option<Vec<Location>> {
     let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
     let node = al_syntax::find_node_at_position(&tree, &text, position.into())?;
+    if let Some(mut writers) =
+        super::references::journey::field_writers(workspace, uri, &text, node, position)
+    {
+        sort_locations(&mut writers);
+        return Some(writers);
+    }
     let interface_name = super::node_clean_name(node, text.as_bytes())?;
 
     let namespaces = interface_namespaces(workspace, &interface_name);
@@ -114,6 +121,11 @@ pub fn find_implementations(
         }
     }
 
+    sort_locations(&mut locations);
+    Some(locations)
+}
+
+fn sort_locations(locations: &mut [Location]) {
     // DashMap iteration is shard order, so an unsorted result reordered the
     // picker between identical requests.
     locations.sort_by(|left, right| {
@@ -128,7 +140,6 @@ pub fn find_implementations(
                 right.range.start.character,
             ))
     });
-    Some(locations)
 }
 
 /// Walk the parsed name backwards. The raw receiver scanner stops at a
@@ -740,5 +751,278 @@ mod tests {
             ranges.iter().map(|r| r.start.line).collect::<Vec<_>>(),
             vec![4]
         );
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    fn open(ws: &Workspace, name: &str, source: &str) -> Url {
+        let uri = Url::parse(&format!("file:///proj/{name}.al")).unwrap();
+        ws.documents.open(uri.clone(), source.to_owned()).unwrap();
+        al_workspace::on_document_change(ws, &uri, source);
+        uri
+    }
+
+    #[test]
+    fn incomplete_property_keeps_contextual_field_declarations_visible() {
+        for name in ["Code", "Value", "Type"] {
+            let ws = Workspace::new();
+            open(&ws, "Writer", &format!(
+                "codeunit 50101 Writer {{ procedure Write(var D: Record Demo) begin D.{name} := 'A'; end; }}"
+            ));
+            let edit = |extra: &str| {
+                let text = format!("table 50100 Demo {{\nCaption = 'Demo'\nfields {{\nfield(1; {name}; Code[20]) {{}}\n{extra}\n}} }}");
+                open(&ws, "Table", &text)
+            };
+            let table = edit("");
+            let writers = |line| {
+                find_implementations(
+                    &ws,
+                    &table,
+                    Position {
+                        line,
+                        character: 10,
+                    },
+                )
+                .unwrap()
+            };
+            assert_eq!(writers(3).len(), 1, "{name}");
+            edit(&format!("field(2; \"{name}\"; Code[20]) {{}}"));
+            assert!(writers(4).is_empty(), "quoted {name}");
+            assert!(writers(3).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_extensions_of_the_selected_table_can_conflict_with_its_field() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Table",
+            "namespace Sales;\ntable 50100 Demo { fields {\nfield(1; \"Code\"; Code[20]) {}\n} }",
+        );
+        open(&ws, "Writer", "namespace Sales; codeunit 50101 Writer { procedure Write(var D: Record Demo) begin D.Code := 'A'; end; }");
+        let writers = || {
+            find_implementations(
+                &ws,
+                &table,
+                Position {
+                    line: 2,
+                    character: 10,
+                },
+            )
+            .unwrap()
+        };
+        open(
+            &ws,
+            "Extensions",
+            r#"tableextension 50102 Extra extends Sales.Demo { fields { field(50102; Other; Integer) {} } }
+tableextension 50103 Unrelated extends Elsewhere { fields { field(50103; Code; Code[20]) {} } }
+tableextension 50104 Foreign extends Purchasing.Demo { fields { field(50104; "Code"; Code[20]) {} } }"#,
+        );
+        assert_eq!(writers().len(), 1);
+        for base in ["Demo", "Sales.Demo"] {
+            open(&ws, "Conflict", &format!(
+                "namespace Sales; tableextension 50105 Conflict extends {base} {{ fields {{ field(50105; \"Code\"; Code[20]) {{}} }} }}"
+            ));
+            assert!(writers().is_empty(), "{base}");
+        }
+        open(
+            &ws,
+            "Conflict",
+            "namespace Sales; tableextension 50105 Conflict extends Demo {}",
+        );
+        assert_eq!(writers().len(), 1);
+    }
+
+    #[test]
+    fn contextual_field_names_bind_quoted_and_unquoted_writers() {
+        for name in ["Code", "Value", "Type"] {
+            let ws = Workspace::new();
+            let writer = open(
+                &ws,
+                "Writer",
+                &format!(
+                    r#"codeunit 50101 Writer {{
+    procedure Write(var D: Record Demo)
+    begin
+        D.{name} := 'A';
+        D."{name}" := 'B';
+    end;
+}}"#
+                ),
+            );
+            for declaration in [name.to_owned(), format!("\"{name}\"")] {
+                let table = open(
+                    &ws,
+                    "Table",
+                    &format!(
+                    "table 50100 Demo {{ fields {{\nfield(1; {declaration}; Code[20]) {{}}\n}} }}"
+                ),
+                );
+                let pos = Position {
+                    line: 1,
+                    character: 10,
+                };
+                let hits = find_implementations(&ws, &table, pos).unwrap();
+                assert_eq!(hits.len(), 2, "{declaration}: {hits:?}");
+                for (hit, line) in hits.iter().zip([3, 4]) {
+                    assert_eq!(hit.uri, writer);
+                    assert_eq!(
+                        hit.range.start,
+                        Position {
+                            line,
+                            character: 10
+                        }
+                    );
+                }
+                let refs = super::super::references::references(&ws, &table, pos, true).unwrap();
+                assert_eq!(refs.len(), 3, "{declaration}: {refs:?}");
+                // The type token in the same header must never start a field search.
+                let ty = Position {
+                    line: 1,
+                    character: 12 + declaration.len() as u32,
+                };
+                assert!(find_implementations(&ws, &table, ty)
+                    .unwrap_or_default()
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn unsaved_quoted_duplicate_blocks_both_field_declarations() {
+        let ws = Workspace::new();
+        open(&ws, "Writer", "codeunit 50101 Writer { procedure Write(var D: Record Demo) begin D.Code := 'A'; end; }");
+        let table = open(&ws, "Table", "table 50100 Demo { fields {\nfield(1; Code; Code[20]) {}\nfield(2; \"Code\"; Code[20]) {}\n} }");
+        for line in [2, 1] {
+            let hits = find_implementations(
+                &ws,
+                &table,
+                Position {
+                    line,
+                    character: 10,
+                },
+            )
+            .unwrap();
+            assert!(hits.is_empty(), "line {line}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn field_writers_use_live_buffers_and_exact_utf16_ranges() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Table",
+            r#"table 50100 "Demo Dispatch" {
+    fields {
+        field(1; "Route Code"; Code[10]) {}
+    }
+}"#,
+        );
+        open(
+            &ws,
+            "Other",
+            r#"table 50101 Other {
+    fields { field(1; "Route Code"; Code[10]) {} }
+}"#,
+        );
+        let writer = open(
+            &ws,
+            "Writer",
+            r#"codeunit 50102 Writer {
+    procedure Book(var D: Record "Demo Dispatch"; O: Record Other; R: RecordRef)
+    begin
+        Message('🚚'); D."Route Code" := O."Route Code";
+        O."Route Code" := D."Route Code";
+        D.ModifyAll("Route Code", 'ROAD');
+        D.Validate("Route Code");
+        R.Field(1).Value := 'AIR';
+        Missing."Route Code" := 'AIR';
+    end;
+}"#,
+        );
+        let subscriber = open(
+            &ws,
+            "Subscriber",
+            r#"codeunit 50103 Subscriber {
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::Writer, 'OnBooked', '', false, false)]
+    local procedure ApplyOverride(var D: Record "Demo Dispatch")
+    begin
+        D.Validate("Route Code", 'RAIL');
+    end;
+}"#,
+        );
+        let query = || {
+            find_implementations(
+                &ws,
+                &table,
+                Position {
+                    line: 2,
+                    character: 20,
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.uri, l.range))
+            .collect::<Vec<_>>()
+        };
+        let range = |line, character| Range {
+            start: Position { line, character },
+            end: Position {
+                line,
+                character: character + 12,
+            },
+        };
+        assert_eq!(
+            query(),
+            [
+                (subscriber.clone(), range(4, 19)),
+                (writer.clone(), range(3, 25)),
+                (writer, range(5, 20)),
+            ]
+        );
+        // Re-index an unsaved edit. None of these files exists on disk.
+        open(&ws, "Writer", "codeunit 50102 Writer {}");
+        assert_eq!(query(), [(subscriber, range(4, 19))]);
+    }
+
+    #[test]
+    fn unbound_or_unwritten_fields_never_fall_back_to_an_interface() {
+        let ws = Workspace::new();
+        let interface = open(&ws, "Hook", "interface Hook {}");
+        open(&ws, "Impl", "codeunit 50103 Impl implements Hook {}");
+        let query = |uri: &Url, line, character| {
+            find_implementations(&ws, uri, Position { line, character }).unwrap()
+        };
+        assert_eq!(query(&interface, 0, 11).len(), 1);
+        let table = open(
+            &ws,
+            "Table",
+            "table 50100 Demo { fields {\nfield(1; Hook; Integer) {}\n} }",
+        );
+        assert!(query(&table, 1, 9).is_empty());
+        open(
+            &ws,
+            "Writer",
+            "codeunit 50102 Writer { procedure Write(var D: Record Demo) begin D.Hook := 1; end; }",
+        );
+        assert_eq!(query(&table, 1, 9).len(), 1);
+        open(&ws, "Table", "table 50100 Demo { fields {\nfield(1; Hook; Integer) {}\nfield(2; Hook; Integer) {}\n} }");
+        assert!(query(&table, 1, 9).is_empty());
+        open(
+            &ws,
+            "Table",
+            "table 50100 Demo { fields {\nfield(1; Hook; Integer) {}\n} }",
+        );
+        open(
+            &ws,
+            "Duplicate",
+            "table 50101 Demo { fields { field(1; Hook; Integer) {} } }",
+        );
+        assert!(query(&table, 1, 9).is_empty());
     }
 }

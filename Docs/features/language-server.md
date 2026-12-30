@@ -268,6 +268,18 @@ check runs at most once a day.
 
 ## How to use
 
+Place the caret on a field name in a table declaration and choose **Go to
+Implementation**. For example, select `"Route Code"` on line 8 of the
+[dispatch fixture](../../crates/al-explorer/tests/fixtures/Dispatch.al). The two
+destinations are the assignment on line 17 and the subscriber's `Validate` on
+line 29.
+
+The search uses indexed workspace source, including unsaved edits. It returns
+direct assignments and recognised `Validate` and `ModifyAll` writes. Reads,
+unresolved references and dynamic `RecordRef` lookups are excluded. An ambiguous
+field or one without a known writer gives no destinations. On an interface
+name the command still finds implementing codeunits.
+
 In Zed, these features work automatically once `al-lsp` is resolved. The terminal exposes the listed
 CLI query subset through `al-explorer hover|definition|references|signature|completions|symbols|
 folding|tokens|rename|hints <file> [pos...]`. `textDocument/implementation` is served by the LSP as

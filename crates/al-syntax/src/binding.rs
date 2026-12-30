@@ -151,6 +151,50 @@ pub fn is_identifier_occurrence(node: Node) -> bool {
     }
 }
 
+/// A missing property terminator can leave a field in a recovery block
+/// without an object_section. Its field keyword still precedes the header.
+pub fn is_field_header(node: tree_sitter::Node, source: &[u8]) -> bool {
+    if node.kind() != "parenthesized_block" {
+        return false;
+    }
+    let mut before = node.prev_named_sibling();
+    while let Some(previous) = before {
+        if !previous.is_extra() {
+            return previous
+                .utf8_text(source)
+                .is_ok_and(|word| word.eq_ignore_ascii_case("field"));
+        }
+        before = previous.prev_named_sibling();
+    }
+    false
+}
+
+/// A field header is a flat token list. Contextual names such as Code
+/// and Value have no name wrapper there, unlike the member in D.Code.
+pub fn is_reference_name(node: Node, source: &[u8]) -> bool {
+    if is_identifier_occurrence(node) {
+        return true;
+    }
+    if !is_name_node(node) && node.kind() != "control_keyword" {
+        return false;
+    }
+    let Some(head) = node.parent().filter(|&n| is_field_header(n, source)) else {
+        return false;
+    };
+    if !ancestors(head)
+        .find(|n| n.kind() == "object_declaration")
+        .is_some_and(is_table)
+    {
+        return false;
+    }
+    let mut cursor = head.walk();
+    let mut parts = head.named_children(&mut cursor).filter(|n| !n.is_extra());
+    parts.next().is_some_and(|n| n.kind() == "integer")
+        && parts.next().is_some_and(|n| n.kind() == "semicolon")
+        && parts.next() == Some(node)
+        && parts.next().is_some_and(|n| n.kind() == "semicolon")
+}
+
 /// The widest name node with the span of `node`.
 pub fn outermost_name(mut node: Node) -> Node {
     while let Some(parent) = node.parent() {

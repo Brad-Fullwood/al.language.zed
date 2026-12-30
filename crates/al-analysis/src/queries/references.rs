@@ -130,7 +130,7 @@ fn visit_occurrences(
         return Ok(());
     };
     let node = cursor.node;
-    if !al_syntax::binding::is_identifier_occurrence(node) && node.kind() != "string" {
+    if !al_syntax::binding::is_reference_name(node, text.as_bytes()) && node.kind() != "string" {
         return Ok(());
     }
     let Some(clean_name) = super::node_clean_name(node, text.as_bytes()) else {

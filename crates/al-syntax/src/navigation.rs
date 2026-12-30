@@ -296,7 +296,7 @@ pub fn count_identifier_occurrences(
     let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     walk_tree(tree.root_node(), &mut |node| {
-        if !crate::binding::is_identifier_occurrence(node) {
+        if !crate::binding::is_reference_name(node, source) {
             return;
         }
         let Ok(node_text) = node.utf8_text(source) else {
@@ -534,7 +534,7 @@ fn find_refs_iterative(
     refs: &mut Vec<tree_sitter::Range>,
 ) {
     walk_tree(root, &mut |node| {
-        if crate::binding::is_identifier_occurrence(node) {
+        if crate::binding::is_reference_name(node, source) {
             if let Ok(text) = node.utf8_text(source) {
                 let text_clean = crate::clean_identifier(text);
                 if text_clean.is_identifier(target_name) {
@@ -1106,6 +1106,16 @@ mod tests {
         let page = parser.parse(page_src);
         let page_members = collect_member_access_names(&page.tree, page_src);
         assert!(page_members.contains("no."), "{page_members:?}");
+    }
+
+    #[test]
+    fn only_the_table_field_name_is_a_contextual_declaration() {
+        let text = "table 50100 Demo { fields { field(1; /* name */ Code; Code[20]) {} } }
+            page 50101 Card { layout { area(Content) { field(Code; Code) {} } } }";
+        let tree = AlParser::parse_quick(text).tree;
+        let spans = find_variable_references(&tree, text, "Code");
+        assert_eq!(spans.len(), 1, "{}", tree.root_node().to_sexp());
+        assert_eq!(spans[0].start_byte, text.find("Code").unwrap());
     }
 
     #[test]
