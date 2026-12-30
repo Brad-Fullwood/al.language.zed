@@ -24,18 +24,25 @@ enum Target {
 
 struct CallLine<'a> {
     client: &'a mut LspClient,
+    source: &'a str,
+    initial: &'a str,
     row: u32,
     col: u32,
     len: u32,
 }
 
 impl<'a> CallLine<'a> {
-    async fn open(client: &'a mut LspClient, source: &str) -> Self {
-        let initial = "Rec.Validate(Blocked, Ready)";
+    async fn open(client: &'a mut LspClient, source: &'a str) -> Self {
         client.change_file_no_wait(FILE, source).await;
+        Self::at(client, source, "Rec.Validate(Blocked, Ready)")
+    }
+
+    fn at(client: &'a mut LspClient, source: &'a str, initial: &'a str) -> Self {
         let (row, col) = find_position(source, initial).unwrap();
         Self {
             client,
+            source,
+            initial,
             row,
             col,
             len: initial.encode_utf16().count() as u32,
@@ -48,6 +55,51 @@ impl<'a> CallLine<'a> {
             .change_range_no_wait(FILE, (row, col)..(row, col + self.len), next)
             .await;
         self.len = next.encode_utf16().count() as u32;
+    }
+
+    /// Apply the same UTF-16 edit to a copy of the complete file and to
+    /// the live server. The next keystroke starts at the accepted version.
+    async fn accept_value(
+        &mut self,
+        before: &str,
+        prefix: &str,
+        label: &str,
+        expected: &str,
+    ) -> (Vec<Value>, Option<Value>) {
+        let after = if before.contains(":=") { "" } else { ")" };
+        let typed = format!("{before}{prefix}{after}");
+        self.replace(&typed).await;
+        let start = self.col + before.encode_utf16().count() as u32;
+        let end = start + prefix.encode_utf16().count() as u32;
+        let cursor = end - u32::from(prefix.ends_with('"'));
+        let items = self.client.completion(FILE, self.row, cursor).await;
+        let help = if after.is_empty() {
+            None
+        } else {
+            self.client.signature_help(FILE, self.row, cursor).await
+        };
+        let item = items
+            .iter()
+            .find(|i| i["label"] == label)
+            .unwrap_or_else(|| {
+                panic!("{typed} missing {label} in {:?}", completion_labels(&items))
+            });
+        let (edit, range) = accepted_edit(item, self.row, start, before, prefix);
+        let accepted = format!("{before}{expected}{after}");
+        let applied = al_test_harness::apply_edits(
+            &self.source.replace(self.initial, &typed),
+            std::slice::from_ref(&edit),
+        );
+        assert_eq!(
+            applied,
+            self.source.replace(self.initial, &accepted),
+            "{typed} {item}"
+        );
+        self.client
+            .change_range_no_wait(FILE, range, edit["newText"].as_str().unwrap())
+            .await;
+        self.len = accepted.encode_utf16().count() as u32;
+        (items, help)
     }
 
     async fn type_call(&mut self, call: &str) -> (Vec<Value>, Value) {
@@ -127,15 +179,12 @@ fn accepted_edit(
 
 #[tokio::test]
 async fn accepting_option_values_replaces_the_typed_prefix_and_keeps_the_right_field() {
-    use al_test_harness::apply_edits;
-
     for packaged in [false, true] {
         let (_project, mut client) = start(packaged).await;
         let source = super::EDIT.replace("Sales: Record", r#""Sales Entry", Sales: Record"#);
         let initial = "Sales.Validate(Name, Name)";
-        let (row, col) = find_position(&source, initial).unwrap();
         client.change_file_no_wait(FILE, &source).await;
-        let mut end = col + initial.encode_utf16().count() as u32;
+        let mut line = CallLine::at(&mut client, &source, initial);
         for (before, prefix, label, expected) in [
             (
                 r#"Sales.Validate("Rate Format", "#,
@@ -162,47 +211,122 @@ async fn accepting_option_values_replaces_the_typed_prefix_and_keeps_the_right_f
                 r#"Sales."Rate Format"::"%""#,
             ),
         ] {
-            let typed = format!("{before}{prefix})");
-            client
-                .change_range_no_wait(FILE, (row, col)..(row, end), &typed)
-                .await;
-            let start = col + before.encode_utf16().count() as u32;
-            let stop = start + prefix.encode_utf16().count() as u32;
-            let quoted = prefix.starts_with('"');
-            let cursor = stop - u32::from(quoted);
-            let items = client.completion(FILE, row, cursor).await;
-            let help = client.signature_help(FILE, row, cursor).await.unwrap();
+            let (items, help) = line.accept_value(before, prefix, label, expected).await;
+            let help = help.unwrap();
             let selected = &help["signatures"][help["activeSignature"].as_u64().unwrap() as usize];
-            assert_eq!(help["activeParameter"], 1, "{typed} {help}");
+            assert_eq!(help["activeParameter"], 1, "{before}{prefix} {help}");
             assert_eq!(selected["parameters"][1]["label"], "NewValue: Option");
             let mut names = completion_labels(&items);
             names.sort_unstable();
             assert_eq!(
                 names,
                 ["%", "A::B", "Amount", "begin"],
-                "{typed} package={packaged}"
+                "{before}{prefix} package={packaged}"
             );
-            let item = items.iter().find(|i| i["label"] == label).unwrap();
-            let (edit, range) = accepted_edit(item, row, start, before, prefix);
-            let applied = apply_edits(
-                &source.replace(initial, &typed),
-                std::slice::from_ref(&edit),
-            );
-            let accepted = format!("{before}{expected})");
-            assert_eq!(applied, source.replace(initial, &accepted));
-            client
-                .change_range_no_wait(FILE, range, edit["newText"].as_str().unwrap())
-                .await;
-            end = col + accepted.encode_utf16().count() as u32;
         }
         client.shutdown().await;
     }
 }
 
 #[tokio::test]
-async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_typed() {
-    use al_test_harness::apply_edits;
+async fn a_dot_in_an_enum_name_is_distinct_from_a_namespace_while_typing() {
+    use std::fs;
 
+    let project = tempfile::tempdir().unwrap();
+    let initial = "Rows[1].Stage := Rows[1].Previous";
+    let source = r#"namespace Shipping;
+codeunit 50118 ShippingDesk
+{
+    procedure Edit()
+    var
+        Rows: array[2] of Record "Shipping Header";
+    begin
+        /* 📦 */ Rows[1].Stage := Rows[1].Previous;
+    end;
+}"#;
+    let root = project.path();
+    fs::write(root.join("app.json"), super::manifest().to_string()).unwrap();
+    for (file, contents) in [
+        (FILE, source),
+        (
+            "Stage.Enum.al",
+            r#"namespace Warehouse;
+enum 50116 StageKind { value(0; Draft) { } value(1; "In Transit") { } }"#,
+        ),
+        (
+            "Local.Enum.al",
+            r#"namespace Shipping;
+enum 50117 "Warehouse.StageKind" { value(0; Requested) { } value(1; "To Collect") { } }"#,
+        ),
+        (
+            "Header.Table.al",
+            r#"namespace Shipping;
+table 50119 "Shipping Header"
+{
+    fields
+    {
+        field(1; "No."; Code[10]) { }
+        field(2; Stage; Enum Warehouse.StageKind) { }
+        field(3; Previous; Enum Warehouse.StageKind) { }
+        field(4; LocalStage; Enum "Warehouse.StageKind") { }
+    }
+}"#,
+        ),
+    ] {
+        fs::write(root.join(file), contents).unwrap();
+    }
+    let mut client = LspClient::spawn_zed(root, serde_json::json!({"enableCodeAnalysis":false}))
+        .await
+        .unwrap();
+    client.open_file_no_wait(FILE, source).await;
+    let mut line = CallLine::at(&mut client, source, initial);
+    for (before, prefix, label, expected) in [
+        (
+            "Rows[1].Stage := ",
+            "In",
+            "In Transit",
+            r#"Enum::Warehouse."StageKind"::"In Transit""#,
+        ),
+        (
+            "Rows[1].Validate(LocalStage, ",
+            r#""To""#,
+            "To Collect",
+            r#"Enum::"Warehouse.StageKind"::"To Collect""#,
+        ),
+        (
+            "Rows[1].Stage := Rows[1].Stage::",
+            r#""In""#,
+            "In Transit",
+            r#""In Transit""#,
+        ),
+        (
+            "Rows[1].LocalStage := Enum::\"Warehouse.StageKind\"::",
+            "Re",
+            "Requested",
+            "Requested",
+        ),
+        (
+            "Rows[1].Stage := Enum::Warehouse.StageKind::",
+            "Dr",
+            "Draft",
+            "Draft",
+        ),
+    ] {
+        let (items, _) = line.accept_value(before, prefix, label, expected).await;
+        let mut labels = completion_labels(&items);
+        labels.sort_unstable();
+        let want = if matches!(label, "Requested" | "To Collect") {
+            ["Requested", "To Collect"]
+        } else {
+            ["Draft", "In Transit"]
+        };
+        assert_eq!(labels, want, "{before}{prefix}");
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_typed() {
     let (_project, mut client) = start(false).await;
     let table = SALES
         .replace("50111 \"First Ledger\"", "50118 \"Other Ledger\"")
@@ -257,34 +381,7 @@ async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_ty
             r#""A::B""#,
         ),
     ] {
-        let after = if before.contains(":=") { "" } else { ")" };
-        let typed = format!("{before}{prefix}{after}");
-        line.replace(&typed).await;
-        let start = line.col + before.encode_utf16().count() as u32;
-        let end = start + prefix.encode_utf16().count() as u32;
-        let cursor = end - u32::from(prefix.ends_with('"'));
-        let items = line.client.completion(FILE, line.row, cursor).await;
-        let item = items
-            .iter()
-            .find(|i| i["label"] == label)
-            .unwrap_or_else(|| {
-                panic!("{typed} missing {label} in {:?}", completion_labels(&items))
-            });
-        let (edit, range) = accepted_edit(item, line.row, start, before, prefix);
-        let initial = "Rec.Validate(Blocked, Ready)";
-        let accepted = format!("{before}{expected}{after}");
-        assert_eq!(
-            apply_edits(
-                &source.replace(initial, &typed),
-                std::slice::from_ref(&edit)
-            ),
-            source.replace(initial, &accepted),
-            "{typed} {item}"
-        );
-        line.client
-            .change_range_no_wait(FILE, range, edit["newText"].as_str().unwrap())
-            .await;
-        line.len = accepted.encode_utf16().count() as u32;
+        line.accept_value(before, prefix, label, expected).await;
     }
     for call in [
         "Other.SetRange(Rec.St|)",

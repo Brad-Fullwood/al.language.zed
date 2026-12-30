@@ -211,6 +211,14 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEn
                 if !expected.option_members.is_empty() {
                     return same_option(&expected, &actual);
                 }
+                // An arbitrary integer such as SystemRowVersion can convert
+                // to an enum with AL0603. Prefer the declared enum members.
+                if expected.keyword().eq_ignore_ascii_case("Enum")
+                    && expected.subject.is_some()
+                    && !actual.keyword().eq_ignore_ascii_case("Enum")
+                {
+                    return false;
+                }
                 site.accepts_scalar(&expected, &actual, context)
             };
             Ok(Some(members.iter().filter(accepts).cloned().collect()))
@@ -318,7 +326,7 @@ fn value_items(
     member: Option<(&str, &[CompletionEntry])>,
     values: impl Fn(&str, ConversionContext, Option<&str>) -> Items,
 ) -> Items {
-    let (workspace, uri, position) = (site.workspace, site.uri, site.position);
+    let position = site.position;
     if let Some(path) = assignment {
         let (target, start) = (path.text, path.start);
         // Keep a bare variable's declared qualification. Formatting its
@@ -381,28 +389,6 @@ fn value_items(
         let Some(expected) = expected else {
             return Ok(None);
         };
-        // ResolvedType decodes both Namespace.Name and "Namespace.Name"
-        // to the same string. Only the field declaration distinguishes them.
-        if expected.type_name.eq_ignore_ascii_case("Enum")
-            && expected
-                .type_subtype
-                .as_deref()
-                .is_some_and(|s| s.contains('.'))
-        {
-            if let Some((lhs, rhs)) = resolution::type_text::split_last(target, ".") {
-                if let Some(receiver) = site.resolve_text(lhs)? {
-                    let name = rhs.trim().unquote_identifier();
-                    if let Some(ty) =
-                        resolution::completion::field_items(workspace, &receiver, (uri, position))?
-                            .into_iter()
-                            .find(|field| field.label.is_identifier(&name))
-                            .and_then(|field| field.detail)
-                    {
-                        return values(&ty, ConversionContext::Assignment, Some(target));
-                    }
-                }
-            }
-        }
         let ty = resolution::type_text::format_type_detail(
             &expected.type_name,
             expected.type_subtype.as_deref(),
@@ -464,7 +450,7 @@ fn value_items(
         }
     }
     let builtins = match scope {
-        Scope::Workspace => Some(signature::builtin_types(workspace)?),
+        Scope::Workspace => Some(signature::builtin_types(site.workspace)?),
         Scope::Document => None,
     };
     let Some(help) = signature::help_at(site, &call, builtins.as_ref().map(|b| b.as_slice()))
@@ -673,7 +659,12 @@ impl CallContext<'_> {
                         .map(|var| quoted_name(&var.name))
                 }
             } else if let Some(name) = resolved.type_subtype.as_deref() {
-                Some(format!("Enum::{}", quoted_name(name)))
+                let path = if name.contains('.') {
+                    name.to_owned()
+                } else {
+                    quoted_name(name)
+                };
+                Some(format!("Enum::{path}"))
             } else {
                 Some(ty.to_owned())
             };
@@ -1934,28 +1925,96 @@ codeunit 50111 Queue
 
     #[test]
     fn record_member_assignment_preserves_qualified_enum_field_types() {
-        use crate::resolution::test_support::{field, table_entry, workspace_with};
-        let ws = workspace_with(vec![table_entry(
-            18,
-            "Customer",
-            vec![
-                field(1, "Stage", "Enum Warehouse.StageKind"),
-                field(2, "PreviousStage", "Enum Warehouse.StageKind"),
-                field(3, "Other", "Enum Warehouse.OtherKind"),
-                field(4, "LocalStage", r#"Enum "Warehouse.StageKind""#),
-            ],
-        )]);
-        for (call, qualified) in [
-            ("Cust.Stage := Cust.|", true),
-            ("Cust.LocalStage := Cust.|", false),
+        use crate::resolution::test_support::{
+            enum_entry, enum_value, field, table_entry, workspace_with,
+        };
+        let mut namespaced = enum_entry(50145, "StageKind", vec![enum_value("Draft", 0)]);
+        namespaced.namespace = "Warehouse".into();
+        let literal = enum_entry(
+            50146,
+            "Warehouse.StageKind",
+            vec![enum_value("Requested", 0)],
+        );
+        let ws = workspace_with(vec![
+            namespaced,
+            literal,
+            table_entry(
+                18,
+                "Customer",
+                vec![
+                    field(1, "Stage", "Enum Warehouse.StageKind"),
+                    field(2, "PreviousStage", "Enum Warehouse.StageKind"),
+                    field(3, "Other", "Enum Warehouse.OtherKind"),
+                    field(4, "LocalStage", r#"Enum "Warehouse.StageKind""#),
+                    field(5, "RowCount", "Integer"),
+                ],
+            ),
+        ]);
+        let menu = |call: &str| {
+            complete_with_variables(
+                &ws,
+                call,
+                "local procedure Take(Mode: Enum Warehouse.StageKind) begin end;",
+                r#"Rows: array[2] of Record Customer;
+               Current: Enum Warehouse.StageKind;
+               Literal: Enum "Warehouse.StageKind";"#,
+            )
+        };
+        for (target, qualified) in [
+            ("Cust.Stage", true),
+            ("Cust.LocalStage", false),
+            ("Rows[1]. /* trace */ Stage", true),
+            ("Rows[1].LocalStage", false),
+            ("Current", true),
+            ("Literal", false),
         ] {
-            let items = complete(&ws, call);
+            let call = format!("{target} := Cust.|");
+            let items = menu(&call);
             let names = labels(&items);
             assert_eq!(names.contains(&"Stage"), qualified, "{call}");
             assert_eq!(names.contains(&"PreviousStage"), qualified, "{call}");
             assert_eq!(names.contains(&"LocalStage"), !qualified, "{call}");
             assert!(!names.contains(&"Other"), "{call}");
+            assert!(!names.contains(&"RowCount"), "{call}");
+            assert!(!names.contains(&"SystemRowVersion"), "{call}");
+            let (name, insert) = if qualified {
+                ("Draft", r#"Enum::Warehouse."StageKind"::Draft"#)
+            } else {
+                ("Requested", r#"Enum::"Warehouse.StageKind"::Requested"#)
+            };
+            let items = menu(&format!("{target} := |"));
+            let values = items
+                .iter()
+                .filter(|i| i.kind == CompletionKind::EnumMember)
+                .map(|i| (i.label.as_str(), i.insert_text.as_deref()))
+                .collect::<Vec<_>>();
+            assert_eq!(values, [(name, Some(insert))], "{target}");
+            assert_eq!(labels(&items).contains(&"Current"), qualified, "{target}");
+            assert_eq!(labels(&items).contains(&"Literal"), !qualified, "{target}");
+            assert_eq!(
+                labels(&menu(&format!("Message('%1', {target}::|)"))),
+                [name],
+                "{target}"
+            );
         }
+        for expr in [
+            "Enum::Warehouse.StageKind",
+            "Warehouse.StageKind",
+            r#"Enum::Warehouse."StageKind""#,
+        ] {
+            assert_eq!(
+                labels(&menu(&format!("Take({expr}::|)"))),
+                ["Draft"],
+                "{expr}"
+            );
+        }
+        assert_eq!(
+            labels(&menu(r#"Take(Enum::"Warehouse.StageKind"::|)"#)),
+            ["Requested"]
+        );
+        let items = menu("Take(Cust.|)");
+        assert!(labels(&items).contains(&"Stage"));
+        assert!(!labels(&items).contains(&"SystemRowVersion"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::queries::{AlSymbolKind, Position};
 use super::fields::{field_decl_nodes, field_type, parse_field_node};
 use super::members::{builtin_for, builtin_methods, composed_members_for, RECORD_SYSTEM_FIELDS};
 use super::type_text::{
-    doc_comment_at, format_builtin_signature, format_method_signature, format_type_detail,
+    doc_comment_at, format_builtin_signature, format_method_signature, variable_type_detail,
 };
 use super::workspace_objects::visit_receiver_sources;
 use super::xml_doc::format_xml_doc;
@@ -196,7 +196,7 @@ fn proc_doc(docs: &[ProcDocs], name: &str) -> Option<String> {
 /// `resolve_expression_type`, returns the resolution-owned (already
 /// transport-agnostic) [`CompletionCandidate`], and depends on six private
 /// resolution helpers (`receiver_object`, `composed_members_for`,
-/// `format_type_detail`/`format_method_signature`/`format_builtin_signature`,
+/// `variable_type_detail`/`format_method_signature`/`format_builtin_signature`,
 /// `workspace_field_items`). Moving it would force those internals to `pub(crate)`
 /// and split two tightly-coupled resolution calls across the layer boundary —
 /// increasing coupling, not reducing it.
@@ -288,12 +288,9 @@ pub(crate) fn member_items(
                 {
                     workspace_vars += 1;
                     items.push(CompletionCandidate {
+                        detail: Some(variable_type_detail(&var)),
                         label: var.name,
                         kind: CompletionCandidateKind::Variable,
-                        detail: Some(format_type_detail(
-                            &var.type_name,
-                            var.type_subtype.as_deref(),
-                        )),
                         documentation: None,
                         insert_text: None,
                         sort_text: None,

@@ -138,10 +138,7 @@ pub(crate) fn resolve_receiver(
         // Enum::"Payment State" names the declared type, even when a
         // system option or a local variable has the same display name.
         if lhs.eq_ignore_ascii_case("enum") && !rhs.is_empty() {
-            return Ok(Some(ResolvedType {
-                type_name: "Enum".into(),
-                type_subtype: Some(rhs.unquote_identifier().into_owned()),
-            }));
+            return Ok(Some(parse_type_expr(&format!("Enum {rhs}"))));
         }
         tracing::debug!(expr = %expr, lhs = %lhs, "resolve_type: scope split, recursing on lhs");
         return resolve_receiver(workspace, uri, resolver, lhs, position);
@@ -182,7 +179,9 @@ pub(crate) fn resolve_receiver(
         // Keep the parser's qualification here, before that fallback can
         // confuse a namespace separator with a literal identifier dot.
         if let Some(raw) = subtype.as_deref().filter(|s| s.contains('.')).filter(|_| {
-            decl.type_name.is_identifier("Record") || decl.type_name.is_identifier("Codeunit")
+            decl.type_name.is_identifier("Record")
+                || decl.type_name.is_identifier("Codeunit")
+                || decl.type_name.is_identifier("Enum")
         }) {
             let page_source = decl.scope == VariableScope::TriggerImplicit
                 && resolver

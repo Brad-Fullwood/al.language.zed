@@ -139,7 +139,14 @@ impl TypeShape {
             return "array".to_string();
         }
         let subject = match &self.subject {
-            Some(TypeSubject::Name(parts)) => parts.join(".").to_lowercase(),
+            // AL permits both a qualified enum and an unrelated enum with
+            // the same dot inside a quoted identifier in one overload set.
+            Some(TypeSubject::Name(parts)) => parts
+                .iter()
+                .map(|part| quoted(part))
+                .collect::<Vec<_>>()
+                .join(".")
+                .to_lowercase(),
             Some(TypeSubject::Id(id)) => id.to_string(),
             None => String::new(),
         };
@@ -472,6 +479,7 @@ mod tests {
         let key = |text: &str| TypeShape::parse(text).overload_key();
         for (left, right) in [
             ("Record Customer", "Record Customer temporary"),
+            ("Enum Warehouse.StageKind", r#"Enum warehouse."StageKind""#),
             ("array[2] of Integer", "array[3] of Text"),
             ("Option A,B", "Option C"),
             ("Text[10]", "Text[20]"),
@@ -481,6 +489,7 @@ mod tests {
         for (left, right) in [
             ("List of [Text]", "List of [Integer]"),
             ("Record Customer", "Record Vendor"),
+            ("Enum Warehouse.StageKind", r#"Enum "Warehouse.StageKind""#),
             ("Text", "Code[20]"),
         ] {
             assert_ne!(key(left), key(right), "{left} / {right}");

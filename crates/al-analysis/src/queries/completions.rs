@@ -265,7 +265,9 @@ fn expression_items(
                     }
                     .unwrap_or_else(|| resolution::ResolvedType {
                         type_name: receiver_expr.to_owned(),
-                        type_subtype: Some(receiver_expr.to_owned()),
+                        type_subtype: Some(resolution::type_text::source_object_name(
+                            receiver_expr,
+                        )),
                     });
                     let mut lsp_items = resolution::enum_completion_items(
                         workspace,

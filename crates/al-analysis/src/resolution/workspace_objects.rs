@@ -802,10 +802,9 @@ pub(super) fn workspace_member(
             );
             return Ok(Some(ResolvedMember {
                 name: var.name.clone(),
-                type_info: Some(ResolvedType {
-                    type_name: var.type_name.clone(),
-                    type_subtype: var.type_subtype.clone(),
-                }),
+                type_info: Some(parse_type_expr(&super::type_text::variable_type_detail(
+                    &var,
+                ))),
                 uri: Url::from_file_path(path).ok(),
                 kind: ResolvedMemberKind::Variable {
                     range: Some(
