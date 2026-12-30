@@ -80,7 +80,7 @@ environment with the argument fixture.
 ```
 
 Zed selects an existing value or method, types a prefix, accepts the first
-suggestion and saves. Each of 26 edits must match the entire expected file.
+suggestion and saves. Each of 30 edits must match the entire expected file.
 The first two complete `this.Del` in assignments. The globals and locals
 have the same names but opposite types, so qualifying a name changes which
 suggestion Zed should insert.
@@ -91,6 +91,8 @@ Four edits replace the first argument of `Schedule`. The expression after
 the comma selects either `DeliveryDate` or `DeliveryAllowed` for the same
 `Del` prefix. These cover date arithmetic, a call on `this` and `StrLen`.
 The same `Del` prefix tests repeated Text, Boolean and Integer arguments.
+The option edits cover a field from the Item table, a value after `::`
+and a local variable. The enum value `"begin"` must keep both quotes.
 Typing `Hea` tests array and dictionary arguments, including replacements
 before a comma. The test also completes a method after `Split(Parts).Get(1)`.
 The last four edits accept calls on `this`, checking the return type, quotes

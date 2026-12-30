@@ -98,8 +98,8 @@ pub(super) fn argument_items(
         variables.retain(|var| seen.insert(var.name.identifier_key()));
         variables
     });
-    let mut items = value_items(&site, assignment, call, scope, |ty, context| {
-        site.values(ty, context, &variables)
+    let mut items = value_items(&site, assignment, call, scope, |ty, context, owner| {
+        site.values(ty, context, &variables, owner)
     })?;
     if edit.called {
         if let Some(items) = &mut items {
@@ -166,45 +166,80 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEn
     } else {
         None
     };
-    value_items(site, assignment, call, Scope::Workspace, |ty, context| {
-        // Open-rank intrinsic parameters (array[]) have no explicit dimensions.
-        let array = resolution::type_text::split_array_element(ty).is_some();
-        let mut expected = TypeShape::parse(ty);
-        site.qualify_subject(&mut expected);
-        let accepts = |member: &&CompletionEntry| {
-            let method = member.kind == CompletionKind::Method;
-            if edit.called && !method {
-                return false;
-            }
-            if method && context == ConversionContext::VarArgument {
-                return false;
-            }
-            let Some(detail) = member.detail.as_deref() else {
-                return true;
-            };
-            let ty = if method {
-                let Some(ret) = resolution::type_text::extract_return_type(detail) else {
-                    // The fallback catalogue has names only. Only a complete
-                    // signature without a result proves a method is void.
-                    return al_syntax::context::scan_signature(detail, |_, _, _| {}).is_none();
+    value_items(
+        site,
+        assignment,
+        call,
+        Scope::Workspace,
+        |ty, context, _| {
+            // Open-rank intrinsic parameters (array[]) have no explicit dimensions.
+            let array = resolution::type_text::split_array_element(ty).is_some();
+            let mut expected = TypeShape::parse(ty);
+            site.qualify_subject(&mut expected);
+            let accepts = |member: &&CompletionEntry| {
+                let method = member.kind == CompletionKind::Method;
+                if edit.called && !method {
+                    return false;
+                }
+                if method && context == ConversionContext::VarArgument {
+                    return false;
+                }
+                let Some(detail) = member.detail.as_deref() else {
+                    return true;
                 };
-                ret
-            } else {
-                detail
+                let ty = if method {
+                    let Some(ret) = resolution::type_text::extract_return_type(detail) else {
+                        // The fallback catalogue has names only. Only a complete
+                        // signature without a result proves a method is void.
+                        return al_syntax::context::scan_signature(detail, |_, _, _| {}).is_none();
+                    };
+                    ret
+                } else {
+                    detail
+                };
+                let mut actual = TypeShape::parse(ty);
+                if expected.subject.is_some()
+                    && expected.keyword().eq_ignore_ascii_case(actual.keyword())
+                {
+                    site.qualify_subject(&mut actual);
+                }
+                if array {
+                    return accepts_array(&expected, &actual);
+                }
+                if !expected.option_members.is_empty() {
+                    return same_option(&expected, &actual);
+                }
+                site.accepts_scalar(&expected, &actual, context)
             };
-            let mut actual = TypeShape::parse(ty);
-            if expected.subject.is_some()
-                && expected.keyword().eq_ignore_ascii_case(actual.keyword())
-            {
-                site.qualify_subject(&mut actual);
-            }
-            if array {
-                return accepts_array(&expected, &actual);
-            }
-            site.accepts_scalar(&expected, &actual, context)
-        };
-        Ok(Some(members.iter().filter(accepts).cloned().collect()))
-    })
+            Ok(Some(members.iter().filter(accepts).cloned().collect()))
+        },
+    )
+}
+
+// Options have no named type. An ordinal can compile against unrelated
+// lists, but it is only a useful suggestion when the names match in order.
+fn same_option(expected: &TypeShape, actual: &TypeShape) -> bool {
+    actual.dimensions.is_empty()
+        && expected.option_members.len() == actual.option_members.len()
+        && expected
+            .option_members
+            .iter()
+            .zip(&actual.option_members)
+            .all(|(a, b)| a.is_identifier(b))
+}
+
+fn field_owner(site: &CallContext<'_>, call: &al_syntax::context::CallSite<'_>) -> Option<String> {
+    let field = call.first_argument;
+    if !call.before_name.ends_with('.') {
+        return Some(field.to_owned());
+    }
+    let receiver =
+        resolution::access_path::Receiver::before_dot(site.tree, site.text, call.before_name.len())
+            .and_then(|receiver| receiver.text(site.text).map(str::to_owned))
+            .or_else(|| {
+                resolution::access_path::receiver_before_operator(call.before_name).map(|r| r.0)
+            })?;
+    Some(format!("{receiver}.{field}"))
 }
 
 fn value_items(
@@ -212,7 +247,7 @@ fn value_items(
     assignment: Option<&str>,
     call: Option<al_syntax::context::CallSite<'_>>,
     scope: Scope,
-    values: impl Fn(&str, ConversionContext) -> Items,
+    values: impl Fn(&str, ConversionContext, Option<&str>) -> Items,
 ) -> Items {
     let (workspace, uri, position) = (site.workspace, site.uri, site.position);
     if let Some(target) = assignment {
@@ -227,7 +262,7 @@ fn value_items(
                 if !scope.can_list_values(&ty) {
                     return Ok(None);
                 }
-                return values(&ty, ConversionContext::Assignment);
+                return values(&ty, ConversionContext::Assignment, Some(target));
             }
         }
         if scope == Scope::Document {
@@ -256,7 +291,7 @@ fn value_items(
                             .find(|field| field.label.is_identifier(&name))
                             .and_then(|field| field.detail)
                     {
-                        return values(&ty, ConversionContext::Assignment);
+                        return values(&ty, ConversionContext::Assignment, Some(target));
                     }
                 }
             }
@@ -265,7 +300,7 @@ fn value_items(
             &expected.type_name,
             expected.type_subtype.as_deref(),
         );
-        return values(&ty, ConversionContext::Assignment);
+        return values(&ty, ConversionContext::Assignment, Some(target));
     }
     let Some(call) = call else { return Ok(None) };
     let method = call.name.unquote_identifier();
@@ -294,12 +329,16 @@ fn value_items(
                 let Some(ty) = record.bind_field(site, &call)? else {
                     return site.signature_values(&call, &record.overloads, scope, &values);
                 };
-                let Some(mut field_values) = values(&ty, ConversionContext::Argument)? else {
+                let owner = al_syntax::type_resolver::option_keyword(&ty)
+                    .and_then(|_| field_owner(site, &call));
+                let Some(mut field_values) =
+                    values(&ty, ConversionContext::Argument, owner.as_deref())?
+                else {
                     return Ok(None);
                 };
                 if method.is_identifier("TestField") {
                     field_values.extend(
-                        values("ErrorInfo", ConversionContext::Argument)?.unwrap_or_default(),
+                        values("ErrorInfo", ConversionContext::Argument, None)?.unwrap_or_default(),
                     );
                 }
                 field_values
@@ -342,7 +381,7 @@ impl CallContext<'_> {
         call: &al_syntax::context::CallSite<'_>,
         signatures: &[signature::SignatureInfo],
         scope: Scope,
-        values: &impl Fn(&str, ConversionContext) -> Items,
+        values: &impl Fn(&str, ConversionContext, Option<&str>) -> Items,
     ) -> Items {
         let mut seen = std::collections::HashSet::new();
         let mut items = Vec::new();
@@ -378,7 +417,7 @@ impl CallContext<'_> {
                     &[]
                 };
             for expected in std::iter::once(ty).chain(extra.iter().copied()) {
-                let Some(entries) = values(expected, context)? else {
+                let Some(entries) = values(expected, context, None)? else {
                     return Ok(None);
                 };
                 items.extend(entries);
@@ -392,6 +431,7 @@ impl CallContext<'_> {
         ty: &str,
         context: ConversionContext,
         variables: &[al_syntax::VariableDecl],
+        owner: Option<&str>,
     ) -> Items {
         let mut expected = TypeShape::parse(ty);
         self.qualify_subject(&mut expected);
@@ -401,11 +441,13 @@ impl CallContext<'_> {
             return Ok(None);
         }
         let boolean = !array && expected.keyword().eq_ignore_ascii_case("Boolean");
+        let option = !array && !expected.option_members.is_empty();
         let is_enum =
             !array && expected.keyword().eq_ignore_ascii_case("Enum") && expected.subject.is_some();
         let system_option = !array
             && !boolean
             && !is_enum
+            && !option
             && self
                 .workspace
                 .semantic_cache
@@ -415,7 +457,7 @@ impl CallContext<'_> {
                 })?
                 .get_type(ty)
                 .is_some_and(|t| !t.enum_values.is_empty());
-        let finite = boolean || is_enum || system_option;
+        let finite = boolean || is_enum || system_option || option;
         if !array && !finite && expected.accepts_value(&expected, context) != Some(true) {
             // Variant, Joker and incomplete declarations have no closed set.
             return Ok(None);
@@ -433,6 +475,9 @@ impl CallContext<'_> {
             if array {
                 return accepts_array(&expected, &candidate);
             }
+            if option {
+                return same_option(&expected, &candidate);
+            }
             if finite {
                 // Only the named enum's own members are useful suggestions,
                 // even when the compiler can convert arbitrary integers.
@@ -445,9 +490,20 @@ impl CallContext<'_> {
         let mut items = Vec::new();
         if !by_ref && boolean {
             items = property_completions::booleans();
-        } else if !by_ref && (is_enum || system_option) {
+        } else if !by_ref && (is_enum || system_option || option) {
             let resolved = resolution::type_text::parse_type_expr(ty);
-            let scope = if let Some(name) = resolved.type_subtype.as_deref() {
+            let scope = if option {
+                // AL uses a variable or field as the qualifier, never
+                // Option::Value. Do not duplicate a call or an array index
+                // to manufacture a second evaluation of the receiver.
+                if let Some(owner) = owner.filter(|owner| self.can_repeat_option_owner(owner)) {
+                    owner.to_owned()
+                } else if let Some(var) = variables.iter().find(|var| compatible(&var.type_name)) {
+                    quoted_name(&var.name)
+                } else {
+                    return Ok(None);
+                }
+            } else if let Some(name) = resolved.type_subtype.as_deref() {
                 format!("Enum::{}", quoted_name(name))
             } else {
                 ty.to_owned()
@@ -458,7 +514,8 @@ impl CallContext<'_> {
                 Some((self.uri, self.position)),
             )? {
                 let mut item = from_lsp_completion(candidate);
-                item.insert_text = Some(format!("{scope}::{}", quoted_name(&item.label)));
+                let member = item.insert_text.as_deref().unwrap_or(&item.label);
+                item.insert_text = Some(format!("{scope}::{member}"));
                 items.push(item);
             }
         }
@@ -501,6 +558,31 @@ impl CallContext<'_> {
             }
         }
         Ok(Some(items))
+    }
+
+    fn can_repeat_option_owner(&self, owner: &str) -> bool {
+        let Some((lhs, _)) = resolution::type_text::split_last(owner, ".") else {
+            return true;
+        };
+        let lhs = lhs.trim();
+        let name = lhs.unquote_identifier();
+        if name.is_identifier("Rec") || name.is_identifier("xRec") || name.is_identifier("this") {
+            return true;
+        }
+        if let Some((prefix, field)) = resolution::type_text::split_last(lhs, ".") {
+            return prefix.trim().is_identifier("this")
+                && self
+                    .resolver
+                    .variables_at(self.position.into())
+                    .iter()
+                    .any(|var| {
+                        var.scope == al_syntax::VariableScope::Global
+                            && var.name.is_identifier(&field.trim().unquote_identifier())
+                    });
+        }
+        self.resolver
+            .resolve_type(&name, self.position.into())
+            .is_some()
     }
 }
 
@@ -1733,6 +1815,111 @@ codeunit 50111 Queue
     }
 
     #[test]
+    fn option_field_values_are_scoped_to_the_record_and_field() {
+        use crate::resolution::test_support::{field, table_entry};
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[
+            table_entry(
+                18,
+                "Customer",
+                vec![field(
+                    1,
+                    "Route Kind",
+                    r#"Option " ",Courier,"Post Box","A ""B""""#,
+                )],
+            ),
+            table_entry(
+                27,
+                "Item",
+                vec![field(2, "Route Kind", "Option Default,No,Yes")],
+            ),
+        ]);
+        for call in [
+            r#"Cust.Validate("Route Kind", |)"#,
+            r#"Cust.TestField(/* key */ "Route Kind" /* , */, |)"#,
+            r#"Cust.SetRange("Route Kind", Cust."Route Kind"::Courier, |)"#,
+            r#"Cust.ModifyAll("Route Kind", Po|, true)"#,
+            r#"Cust.SetFilter("Route Kind", '%1', |)"#,
+            r#"Cust."Route Kind" := |"#,
+        ] {
+            let items = complete(&ws, call);
+            assert_eq!(
+                labels(&items),
+                [" ", "A \"B\"", "Courier", "Post Box"],
+                "{call}"
+            );
+            for item in items {
+                assert_eq!(item.kind, CompletionKind::EnumMember);
+                assert_eq!(
+                    item.insert_text.unwrap(),
+                    format!(r#"Cust."Route Kind"::{}"#, quoted_name(&item.label)),
+                    "{call}"
+                );
+            }
+        }
+        let items = complete(&ws, r#"Inventory.Validate("Route Kind", |)"#);
+        assert_eq!(labels(&items), ["Default", "No", "Yes"]);
+        let items = complete(&ws, r#"Cust."Route Kind" := Cust."Route Kind"::|"#);
+        assert_eq!(labels(&items), [" ", "A \"B\"", "Courier", "Post Box"]);
+        let item = items.iter().find(|it| it.label == "Post Box").unwrap();
+        assert_eq!(item.insert_text.as_deref(), Some(r#""Post Box""#));
+    }
+
+    #[test]
+    fn option_field_values_follow_edited_workspace_properties() {
+        let ws = Workspace::new();
+        let path = std::path::PathBuf::from("/test/Customer.Table.al");
+        for (members, expected) in [
+            (
+                r#"Active, /* not a choice */ "In Transit""#,
+                ["Active", "In Transit"],
+            ),
+            ("Open,Released", ["Open", "Released"]),
+        ] {
+            ws.file_index.add_file(
+                path.clone(),
+                format!(
+                    r#"table 50100 Customer {{ fields {{
+                        field(1; State; Option) {{ OptionMembers = {members}; }}
+                        field(2; Other; Option) {{ OptionMembers = Unused,Hidden; }}
+                    }} }}"#
+                ),
+            );
+            for call in [
+                "Cust.Validate(State, |)",
+                "Cust.State := |",
+                "Cust.State := Cust.State::|",
+            ] {
+                assert_eq!(labels(&complete(&ws, call)), expected, "{call}");
+            }
+        }
+    }
+
+    #[test]
+    fn option_variables_use_the_destination_members_and_compatible_values() {
+        let ws = Workspace::new();
+        let complete = |call| {
+            complete_with_variables(
+                &ws,
+                call,
+                "",
+                r#"Target: Option Red,Blue,"Dark Green";
+                   Matching: Option Red,Blue,"Dark Green";
+                   Unrelated: Option Active,Inactive;"#,
+            )
+        };
+        let items = complete("Target := |");
+        assert_eq!(
+            labels(&items),
+            ["Blue", "Dark Green", "Matching", "Red", "Target"]
+        );
+        let item = items.iter().find(|it| it.label == "Dark Green").unwrap();
+        assert_eq!(item.insert_text.as_deref(), Some(r#"Target::"Dark Green""#));
+        let items = complete("Target := Target::|");
+        assert_eq!(labels(&items), ["Blue", "Dark Green", "Red"]);
+    }
+
+    #[test]
     fn record_value_parameters_follow_quoted_field_names() {
         use crate::resolution::test_support::{field, table_entry};
         let ws = Workspace::new();
@@ -1829,6 +2016,25 @@ codeunit 50111 Queue
         assert_eq!(labels(&complete(&ws, "Session.|")), ["CurrentClientType"]);
         assert_eq!(labels(&complete(&ws, "Action::|")), ["Cancel", "OK"]);
         assert_eq!(labels(&complete(&ws, "\"Action\"::|")), ["Post"]);
+    }
+
+    #[test]
+    fn reserved_values_keep_their_quotes_when_inserted_after_a_qualifier() {
+        let ws = Workspace::new();
+        ws.file_index.add_file(
+            "/test/status.al".into(),
+            r#"enum 50100 "Test Status" { value(0; "begin") { } }"#.into(),
+        );
+        for (input, expected) in [
+            ("Choose(|)", r#"Enum::"Test Status"::"begin""#),
+            ("Choose(State::|)", r#""begin""#),
+            ("Mode := |", r#"Mode::"begin""#),
+            ("Mode := Mode::|", r#""begin""#),
+        ] {
+            let items = complete_with_variables(&ws, input, "", r#"Mode: Option Auto,"begin";"#);
+            let item = items.iter().find(|i| i.label == "begin").unwrap();
+            assert_eq!(item.insert_text.as_deref(), Some(expected), "{input}");
+        }
     }
 
     #[test]

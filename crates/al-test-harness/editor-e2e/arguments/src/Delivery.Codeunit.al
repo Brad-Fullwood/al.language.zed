@@ -6,6 +6,8 @@ codeunit 50110 "Delivery Review"
         InvoiceReady: Boolean;
         DeliveryDate: Date;
         Cust: Record Customer;
+        Product: Record Item;
+        ShippingMode: Option Standard,"Next Day","begin";
         Flags: List of [Boolean];
         CaptionText: Text;
         Parts: List of [Text];
@@ -36,6 +38,12 @@ codeunit 50110 "Delivery Review"
         Schedule(false, StrLen(CaptionText));
         Cust.Validate("Prices Including VAT", /* enabled */ false);
         ChangeStage(Enum::"Delivery Stage"::Waiting);
+        Product.Validate("Stockout Warning", Product."Stockout Warning"::No);
+        Product.SetRange("Stockout Warning", Product."Stockout Warning"::Yes);
+        ShippingMode := ShippingMode::Standard;
+        if ShippingMode = ShippingMode::Standard then
+            Message('Standard delivery');
+        ChangeStage(Enum::"Delivery Stage"::"Shipped Today");
         Parts := CaptionText.Split('::', '📦', '#');
         Flags.AddRange(true, false, InvoiceReady, false);
         Ref.AddLoadFields(1, 2, 3, 4);

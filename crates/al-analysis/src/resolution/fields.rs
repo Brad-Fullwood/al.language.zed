@@ -85,6 +85,33 @@ pub(super) fn parse_field_node<'a>(
     ))
 }
 
+/// Table fields put the list in a property, while variable declarations and
+/// symbol packages carry it in the type. Give all three the same AL syntax.
+pub(super) fn field_type<'a>(
+    node: tree_sitter::Node<'_>,
+    content: &'a str,
+    ty: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if ty.eq_ignore_ascii_case("Option") {
+        if let Some(property) = node.parent().and_then(|field| {
+            al_syntax::binding::property_assignment(field, content.as_bytes(), "OptionMembers")
+        }) {
+            // Each name and comma has its own value node. Let TypeShape read
+            // the entire list, including empty ordinals and quoted names.
+            let mut cursor = property.walk();
+            let mut values = property.children_by_field_name("value", &mut cursor);
+            if let Some(first) = values.next() {
+                let last = values.last().unwrap_or(first);
+                let members = &content[first.start_byte()..last.end_byte()];
+                return al_emit::type_text::TypeShape::parse(&format!("Option {members}"))
+                    .to_text()
+                    .into();
+            }
+        }
+    }
+    ty.into()
+}
+
 /// The source header of the field whose **name** contains the cursor.
 pub(crate) struct FieldHeader<'a> {
     pub id: &'a str,
@@ -153,7 +180,7 @@ pub(crate) fn find_field_under(
             continue;
         }
         let range = al_syntax::ts_range_to_syntax(&span, src).into();
-        return Some((parse_type_expr(ty), range));
+        return Some((parse_type_expr(&field_type(node, content, ty)), range));
     }
     None
 }

@@ -58,7 +58,11 @@ pub(crate) fn parse_type_expr(value: &str) -> ResolvedType {
     if let Some((_, element)) = split_array_element(trimmed) {
         return parse_type_expr(element);
     }
-    if collection_arguments(trimmed).is_some() {
+    // An inline Option has a list of values, not an object name. In
+    // particular, stripping a single pair of quotes would merge members.
+    if al_syntax::type_resolver::option_keyword(trimmed).is_some()
+        || collection_arguments(trimmed).is_some()
+    {
         return ResolvedType {
             type_name: trimmed.to_string(),
             type_subtype: None,

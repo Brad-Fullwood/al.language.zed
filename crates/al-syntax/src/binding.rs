@@ -295,12 +295,15 @@ pub fn is_call(node: Node) -> bool {
         .is_some_and(|next| matches!(next.kind(), "call_suffix" | "parenthesized_block"))
 }
 
-/// The object name in a property of `object`, as `Customer` in
-/// `SourceTable = Customer;`.
-pub fn object_property(object: Node, source: &[u8], property: &str) -> Option<String> {
+/// A property immediately inside an object or section, excluding nested bodies.
+pub fn property_assignment<'a>(
+    object: Node<'a>,
+    source: &[u8],
+    property: &str,
+) -> Option<Node<'a>> {
     let body = object.child_by_field_name("body")?;
     let mut cursor = body.walk();
-    let value = body
+    let assignment = body
         .children(&mut cursor)
         .filter(|child| child.kind() == "property_assignment")
         .find(|child| {
@@ -308,7 +311,14 @@ pub fn object_property(object: Node, source: &[u8], property: &str) -> Option<St
                 .child_by_field_name("name")
                 .and_then(|name| name.utf8_text(source).ok())
                 .is_some_and(|name| name.is_identifier(property))
-        })?
+        });
+    assignment
+}
+
+/// The object name in a property of `object`, as `Customer` in
+/// `SourceTable = Customer;`.
+pub fn object_property(object: Node, source: &[u8], property: &str) -> Option<String> {
+    let value = property_assignment(object, source, property)?
         .child_by_field_name("value")?
         .utf8_text(source)
         .ok()?;

@@ -707,6 +707,10 @@ fn field_signature(
     field: &str,
     active: u32,
 ) -> Option<SignatureInfo> {
+    // An Option can have dozens of names. Repeating its list on the field
+    // and each value crowds the active parameter out of the signature tip.
+    // The value menu already presents the names for this particular field.
+    let field = al_syntax::type_resolver::option_keyword(field).unwrap_or(field);
     let mut method = method.clone();
     if method.name.is_identifier("SetFilter") && active >= 3 {
         let value = method.parameters.get(2)?.clone();

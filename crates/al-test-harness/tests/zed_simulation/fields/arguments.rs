@@ -102,6 +102,94 @@ async fn type_calls(client: &mut LspClient, source: &str, cases: &[(&str, Target
 }
 
 #[tokio::test]
+async fn accepting_option_values_replaces_the_typed_prefix_and_keeps_the_right_field() {
+    use super::super::arguments::completion_edit;
+    use al_test_harness::apply_edits;
+    use serde_json::json;
+
+    for packaged in [false, true] {
+        let (_project, mut client) = start(packaged).await;
+        let source = super::EDIT.replace("Sales: Record", r#""Sales Entry", Sales: Record"#);
+        let initial = "Sales.Validate(Name, Name)";
+        let (row, col) = find_position(&source, initial).unwrap();
+        client.change_file_no_wait(FILE, &source).await;
+        let mut end = col + initial.encode_utf16().count() as u32;
+        for (before, prefix, label, expected) in [
+            (
+                r#"Sales.Validate("Rate Format", "#,
+                "be",
+                "begin",
+                r#"Sales."Rate Format"::"begin""#,
+            ),
+            (
+                r#""Sales Entry".Validate("Rate Format", "#,
+                r#""be""#,
+                "begin",
+                r#""Sales Entry"."Rate Format"::"begin""#,
+            ),
+            (
+                r#"Sales.Validate("Rate Format", Sales."Rate Format"::"#,
+                r#""A""#,
+                "A::B",
+                r#""A::B""#,
+            ),
+            (
+                r#"Sales.Validate("Rate Format", "#,
+                "%",
+                "%",
+                r#"Sales."Rate Format"::"%""#,
+            ),
+        ] {
+            let typed = format!("{before}{prefix})");
+            client
+                .change_range_no_wait(FILE, (row, col)..(row, end), &typed)
+                .await;
+            let start = col + before.encode_utf16().count() as u32;
+            let stop = start + prefix.encode_utf16().count() as u32;
+            let quoted = prefix.starts_with('"');
+            let cursor = stop - u32::from(quoted);
+            let items = client.completion(FILE, row, cursor).await;
+            let help = client.signature_help(FILE, row, cursor).await.unwrap();
+            let selected = &help["signatures"][help["activeSignature"].as_u64().unwrap() as usize];
+            assert_eq!(help["activeParameter"], 1, "{typed} {help}");
+            assert_eq!(selected["parameters"][1]["label"], "NewValue: Option");
+            let mut names = completion_labels(&items);
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                ["%", "A::B", "Amount", "begin"],
+                "{typed} package={packaged}"
+            );
+            let item = items.iter().find(|i| i["label"] == label).unwrap();
+            let pos = |column| json!({"line":row, "character":column});
+            // After :: the user's existing quotes enclose a single name.
+            // A qualified replacement must instead own both delimiters.
+            let inset = u32::from(quoted && before.ends_with("::"));
+            let range = json!({"start":pos(start + inset), "end":pos(stop - inset)});
+            if quoted || prefix == "%" {
+                assert!(item.get("textEdit").is_some(), "{typed} {item}");
+            }
+            let edit = completion_edit(item, range);
+            let applied = apply_edits(
+                &source.replace(initial, &typed),
+                std::slice::from_ref(&edit),
+            );
+            let accepted = format!("{before}{expected})");
+            assert_eq!(applied, source.replace(initial, &accepted));
+            client
+                .change_range_no_wait(
+                    FILE,
+                    (row, start + inset)..(row, stop - inset),
+                    edit["newText"].as_str().unwrap(),
+                )
+                .await;
+            end = col + accepted.encode_utf16().count() as u32;
+        }
+        client.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn switch_a_packaged_page_extension_between_record_and_local_parameters() {
     use Target::*;
     let (_project, mut client) = start(true).await;

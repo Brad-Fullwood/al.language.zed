@@ -134,7 +134,10 @@ pub fn completion_identifier(line: &str, cursor: usize) -> Option<CompletionIden
             cursor..cursor + identifier_closing_quote(after)? + 1
         }
         OpenLexeme::Code => {
-            let name_char = |c: char| c.is_alphanumeric() || c == '_';
+            // A user can type the display name before it is quoted. The
+            // Base Application has options such as "%" and "$123". Neither
+            // symbol is an AL operator. Keep strings and comments separate.
+            let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '%' | '$');
             before.trim_end_matches(name_char).len()
                 ..line.len() - after.trim_start_matches(name_char).len()
         }

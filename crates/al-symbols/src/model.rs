@@ -794,6 +794,7 @@ impl TypeDefJson {
         if self.subtype.is_none()
             && self.array_dimensions.is_empty()
             && self.type_arguments.is_empty()
+            && self.option_members.is_empty()
         {
             return self.name;
         }
@@ -811,6 +812,17 @@ impl fmt::Display for TypeDefJson {
             f.write_str("] of ")?;
         }
         f.write_str(&self.name)?;
+        // An Option belongs to the declaration, not to a shared type named
+        // after the field. Keep its ordinals and the spelling of each member
+        // in the AL type text consumed by the resolver.
+        if self.name.eq_ignore_ascii_case("Option") {
+            for (index, member) in self.option_members.iter().enumerate() {
+                f.write_str(if index == 0 { " " } else { "," })?;
+                if !member.is_empty() {
+                    write!(f, "\"{}\"", member.replace('"', "\"\""))?;
+                }
+            }
+        }
         if let Some(sub) = self.subtype.as_ref().filter(|s| !s.name.is_empty()) {
             if sub.name.contains('"') {
                 write!(f, " \"{}\"", sub.name.replace('"', "\"\""))?;
@@ -1878,6 +1890,18 @@ mod tests {
         let sr: SymbolReferenceJson = serde_json::from_str(json).unwrap();
         let entries = sr.into_entries("Pkg");
 
+        // A field's members also have to survive on its own declaration.
+        // A synthetic name alone cannot distinguish these two Status fields.
+        let status_types: Vec<_> = entries
+            .iter()
+            .flat_map(|e| &e.fields)
+            .filter(|field| field.name == "Status")
+            .map(|field| field.type_name.as_str())
+            .collect();
+        assert_eq!(
+            status_types,
+            [r#"Option "Open","Released""#, r#"Option "Open","Closed""#]
+        );
         let status: Vec<_> = entries
             .iter()
             .filter(|e| e.synthetic && e.name == "Status")

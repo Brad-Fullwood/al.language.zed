@@ -45,8 +45,11 @@ impl CompletionSite {
         let close_quote = name.needs_closing_quote;
         let start = name.range.start + usize::from(quoted);
         let end = name.range.end - usize::from(quoted && !close_quote);
+        // The editor's default word range would leave part of a label
+        // such as % or $123 in front of the inserted expression.
+        let explicit = quoted || cursor < end || line[start..end].contains(['%', '$']);
         Some(Self {
-            edit: (quoted || cursor < end).then(|| IdentifierEdit {
+            edit: explicit.then(|| IdentifierEdit {
                 range: Range::new(to_pos(start), to_pos(end)),
                 quoted,
                 close_quote,
@@ -67,7 +70,10 @@ impl IdentifierEdit {
     ) -> CompletionTextEdit {
         // The text of a value completion can be a whole expression. Keeping
         // the user's quotes would turn it into a reference to a single name.
-        let qualified = insert_text.is_some_and(|s| !s.starts_with('"') && s.contains("::"));
+        let qualified = insert_text.is_some_and(|s| {
+            // "A::B" is one name, but "Sales Entry".Mode::"A::B" is not.
+            s.contains("::") && al_syntax::context::identifier_closing_quote(s) != Some(s.len() - 1)
+        });
         let mut new_text = if self.quoted && (qualified || literal) {
             self.range.start.character -= 1;
             if !self.close_quote {
@@ -297,6 +303,32 @@ mod tests {
             apply_identifier("CheckFlag(|Invalid);", "Enabled", None),
             "CheckFlag(Enabled);"
         );
+    }
+
+    #[test]
+    fn value_edits_include_quoted_owners_and_symbol_prefixes() {
+        for (input, label, insert, expected) in [
+            (
+                r#"Validate(Mode, "be|");"#,
+                "begin",
+                r#""My ""Sales"" Entry".Mode::"begin""#,
+                r#"Validate(Mode, "My ""Sales"" Entry".Mode::"begin");"#,
+            ),
+            (
+                "/* 📦 */ Sales.Validate(Discount, %|);",
+                "%",
+                r#"Sales.Discount::"%""#,
+                r#"/* 📦 */ Sales.Validate(Discount, Sales.Discount::"%");"#,
+            ),
+            (
+                "Symbol := Symbol::$12|;",
+                "$123",
+                r#""$123""#,
+                r#"Symbol := Symbol::"$123";"#,
+            ),
+        ] {
+            assert_eq!(apply_identifier(input, label, Some(insert)), expected);
+        }
     }
 
     #[test]

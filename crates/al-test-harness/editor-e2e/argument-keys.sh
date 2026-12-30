@@ -73,7 +73,12 @@ replace_value elapsed 'Schedule(' 'false' 'Del' 'DeliveryAllowed' ', DeliveryDat
 replace_value nested 'Schedule(' '0D' 'Del' 'DeliveryDate' ', this.IssueDate() + /* working days */ 2);'
 replace_value length 'Schedule(' 'false' 'Del' 'DeliveryAllowed' ', StrLen(CaptionText));'
 replace_value field 'Cust.Validate("Prices Including VAT", /* enabled */ ' 'false' 'Inv' 'InvoiceReady'
+replace_value reserved 'ChangeStage(' 'Enum::"Delivery Stage"::"Shipped Today"' 'beg' 'Enum::"Delivery Stage"::"begin"'
 replace_value stage 'ChangeStage(' 'Enum::"Delivery Stage"::Waiting' '"Shi' 'Enum::"Delivery Stage"::"Shipped Today"'
+# Insert a full field value, then complete only the member after ::.
+replace_value option 'Product.Validate("Stockout Warning", ' 'Product."Stockout Warning"::No' 'Ye' 'Product."Stockout Warning"::Yes'
+replace_value member 'Product.SetRange("Stockout Warning", Product."Stockout Warning"::' 'Yes' 'No' 'No'
+replace_value localmode 'ShippingMode := ' 'ShippingMode::Standard' '"Nex' 'ShippingMode::"Next Day"' ';'
 # The same prefix must now select Text, Boolean and Integer respectively.
 replace_value separators "Parts := CaptionText.Split('::', '📦', " "'#'" 'Del' 'DeliverySeparator'
 replace_value flags 'Flags.AddRange(true, false, InvoiceReady, ' 'false' 'Del' 'DeliveryAllowed'

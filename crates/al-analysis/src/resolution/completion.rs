@@ -13,7 +13,7 @@ use al_workspace::{Workspace, WorkspaceStateError};
 
 use crate::queries::{AlSymbolKind, Position};
 
-use super::fields::{field_decl_nodes, parse_field_node};
+use super::fields::{field_decl_nodes, field_type, parse_field_node};
 use super::members::{builtin_for, builtin_methods, composed_members_for, RECORD_SYSTEM_FIELDS};
 use super::type_text::{
     doc_comment_at, format_builtin_signature, format_method_signature, format_type_detail,
@@ -452,10 +452,37 @@ fn member_items(
 /// not compile. Object-name completions already quote the same way.
 fn quote_member_names(items: &mut [CompletionCandidate]) {
     for item in items {
-        if item.insert_text.is_none() && crate::queries::completions::needs_quoting(&item.label) {
+        if item.insert_text.is_some() {
+            continue;
+        }
+        let quote = if item.kind == CompletionCandidateKind::EnumMember {
+            // A value such as "begin" still needs quotes after :: (AL0107).
+            crate::queries::rename::needs_quoting(&item.label)
+        } else {
+            crate::queries::completions::needs_quoting(&item.label)
+        };
+        if quote {
             item.insert_text = Some(format!("\"{}\"", item.label.replace('"', "\"\"")));
         }
     }
+}
+
+fn option_items(name: &str, values: impl IntoIterator<Item = String>) -> Vec<CompletionCandidate> {
+    let mut items: Vec<_> = values
+        .into_iter()
+        // An omitted ordinal has no spelling. A single space is a real name.
+        .filter(|value| !value.is_empty())
+        .map(|value| CompletionCandidate {
+            detail: Some(format!("{name}::{value}")),
+            label: value,
+            kind: CompletionCandidateKind::EnumMember,
+            documentation: None,
+            insert_text: None,
+            sort_text: None,
+        })
+        .collect();
+    quote_member_names(&mut items);
+    items
 }
 
 pub(crate) fn enum_completion_items(
@@ -475,6 +502,10 @@ pub(crate) fn enum_completion_items(
     // different types. Do not let composed package values hide the system
     // option, or leak system values into a declared application enum.
     if enum_type.type_subtype.is_none() {
+        if al_syntax::type_resolver::option_keyword(enum_name).is_some() {
+            let ty = al_emit::type_text::TypeShape::parse(enum_name);
+            return Ok(option_items("Option", ty.option_members));
+        }
         let cache = workspace
             .semantic_cache
             .read()
@@ -485,20 +516,7 @@ pub(crate) fn enum_completion_items(
             .get_type(enum_name)
             .filter(|bt| !bt.enum_values.is_empty())
         {
-            let mut values: Vec<_> = bt
-                .enum_values
-                .iter()
-                .map(|value| CompletionCandidate {
-                    label: value.clone(),
-                    kind: CompletionCandidateKind::EnumMember,
-                    detail: Some(format!("{}::{}", bt.name, value)),
-                    documentation: None,
-                    insert_text: None,
-                    sort_text: None,
-                })
-                .collect();
-            quote_member_names(&mut values);
-            return Ok(values);
+            return Ok(option_items(&bt.name, bt.enum_values.iter().cloned()));
         }
     }
 
@@ -577,7 +595,7 @@ fn workspace_field_items_where(
             Some(CompletionCandidate {
                 label: al_syntax::clean_identifier(name_part),
                 kind: CompletionCandidateKind::Field,
-                detail: Some(ty.to_string()),
+                detail: Some(field_type(node, content, ty).into_owned()),
                 documentation: None,
                 insert_text: None,
                 sort_text: None,
