@@ -245,18 +245,29 @@ fn native_rules_covered_by(configured_analyzers: &[String]) -> Vec<&'static str>
 /// explicitly in `al.nativeLintRules` stays on.
 pub(crate) async fn native_lint_config(
     workspace: &al_workspace::Workspace,
+    config: al_project::config::AlConfig,
+) -> al_project::config::AlConfig {
+    native_lint_config_at(workspace, config, None).await
+}
+
+async fn native_lint_config_at(
+    workspace: &al_workspace::Workspace,
     mut config: al_project::config::AlConfig,
+    staged_root: Option<&Path>,
 ) -> al_project::config::AlConfig {
     let compiler_pass_runs = config.enable_code_analysis
         && config.background_code_analysis
         && workspace.toolchain.read().await.is_some();
     if compiler_pass_runs {
-        let project_root = workspace
-            .project
-            .read()
-            .await
-            .as_ref()
-            .map(|p| p.root.clone());
+        let project_root = match staged_root {
+            Some(root) => Some(root.to_path_buf()),
+            None => workspace
+                .project
+                .read()
+                .await
+                .as_ref()
+                .map(|p| p.root.clone()),
+        };
         let analyzers = match project_root {
             Some(root) => config.effective_code_analyzers(&root),
             None => config.code_analyzers.clone(),
@@ -571,6 +582,29 @@ async fn take_project_snapshot(
 /// diagnostics from `snapshot`. The caller merges compiler findings as it sends.
 type NativeDiagnostic = al_analysis::queries::diagnostics::SyntaxDiagnostic;
 type NativeReports = std::collections::BTreeMap<PathBuf, Vec<NativeDiagnostic>>;
+
+/// Both startup paths walk the same parse entries. The full project pass
+/// reuses these rows for files whose contents the editor did not replace.
+async fn local_reports(
+    workspace: &Arc<al_workspace::Workspace>,
+    files: Vec<al_workspace::IndexedFile>,
+    config: &al_project::config::AlConfig,
+    staged_root: Option<&Path>,
+) -> Option<NativeReports> {
+    let config = native_lint_config_at(workspace, config.clone(), staged_root).await;
+    let worker = Arc::clone(workspace);
+    let rows = crate::server::cancel::spawn_blocking(move || {
+        al_analysis::queries::diagnostics::file_diagnostics_of(&worker, files, &config)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let local: NativeReports = rows
+        .into_iter()
+        .filter(|(_, findings)| !findings.is_empty())
+        .collect();
+    (!local.is_empty()).then_some(local)
+}
 
 async fn compute_workspace_push_diagnostics(
     workspace: std::sync::Arc<al_workspace::Workspace>,
@@ -1971,17 +2005,74 @@ impl StartupPass {
         }
     }
 
+    fn has_preview(&self) -> bool {
+        !self
+            .previewed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Cold startup has no verified compiler results to display. While
+    /// packages load, use only the local syntax and lint of closed files.
+    /// The staged index stays private and a failed scan can withdraw these
+    /// reports through the same path as a verified preview.
+    pub(super) async fn show_scanned_files(
+        &self,
+        root: &Path,
+        disk_revision: u64,
+        scanned: oneshot::Receiver<Vec<al_workspace::IndexedFile>>,
+    ) {
+        if self.has_preview() {
+            return;
+        }
+        let Ok(files) = scanned.await else { return };
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let workspace = &server.workspace;
+        let config = workspace.config.read().await.clone();
+        if config.diagnostics_scope != al_project::config::DiagnosticsScope::Project
+            || server.session.is_cancelled()
+        {
+            return;
+        }
+        let Some(mut native) = local_reports(workspace, files, &config, Some(root)).await else {
+            return;
+        };
+        // A clean tab restore can change the workspace revision while the
+        // scan runs. Disk changes invalidate it, open tabs own their text.
+        let snapshot = {
+            let _generation = workspace.generation_lock.read().await;
+            if !server.init_controls.scan_is_current(disk_revision) {
+                return;
+            }
+            CompilationSnapshot {
+                revision: workspace.generation_revision(),
+                packages: workspace.package_revision(),
+                config,
+                inputs: Default::default(),
+            }
+        };
+        native.retain(|path, _| {
+            Url::from_file_path(path)
+                .is_ok_and(|uri| !is_cache_path(&uri) && !workspace.documents.contains(&uri))
+        });
+        if !native.is_empty() {
+            let findings = al_workspace::ProjectFindings {
+                compiler: Vec::new(),
+                native,
+            };
+            snapshot.send_preview(&server, findings, self).await;
+        }
+    }
+
     /// A native publish replaces the entire diagnostic list. If the editor
     /// has already seen a verified preview, let the indexed pass restore or
     /// reject it before publishing again. Otherwise show file-local errors
     /// immediately, without waiting for the compiler or for cross-file checks.
     pub(crate) async fn prepare_initial_publish(&self, restored: &mut oneshot::Receiver<()>) {
-        if !self
-            .previewed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        if self.has_preview() {
             // A skipped or cancelled compiler pass drops the sender. Either
             // outcome lets the native pass proceed with the current inputs.
             let _ = restored.await;
@@ -2014,22 +2105,10 @@ impl StartupPass {
             };
             (files, snapshot)
         };
-        let config = native_lint_config(workspace, snapshot.config.clone()).await;
-        let worker = Arc::clone(workspace);
-        let Ok(Ok(rows)) = crate::server::cancel::spawn_blocking(move || {
-            al_analysis::queries::diagnostics::file_diagnostics_of(&worker, files, &config)
-        })
-        .await
-        else {
+        let Some(local) = local_reports(workspace, files, &snapshot.config, None).await else {
             return;
         };
-        let local: NativeReports = rows
-            .into_iter()
-            .filter(|(_, findings)| !findings.is_empty())
-            .collect();
-        if local.is_empty()
-            || !super::lsp::same_settings(&*workspace.config.read().await, &snapshot.config)
-        {
+        if !super::lsp::same_settings(&*workspace.config.read().await, &snapshot.config) {
             return;
         }
         // An open tab has its own publisher and can differ from the disk.
@@ -3709,6 +3788,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn early_scan_rejects_old_disk_and_respects_open_files_and_lint_settings() {
+        use al_project::config::DiagnosticsScope;
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let workspace = &server.workspace;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let broken = root.join("Broken.al");
+        let uri = Url::from_file_path(&broken).unwrap();
+        workspace.file_index.add_file(
+            broken,
+            "codeunit 50100 Broken { procedure F() begin exit(; end; }".to_owned(),
+        );
+        workspace.file_index.add_file(
+            root.join("Other.al"),
+            "table 50101 Other { fields { field(1; Number; Integer) { } } }".to_owned(),
+        );
+        let scan = || {
+            let (tx, rx) = oneshot::channel();
+            let files = al_analysis::queries::diagnostics::project_snapshot(workspace).unwrap();
+            assert!(tx.send(files).is_ok());
+            rx
+        };
+        let startup = server.startup_pass(Arc::new(tokio::sync::watch::channel(None).0));
+        let old = scan();
+        {
+            let _guard = workspace.generation_lock.write().await;
+            server.init_controls.note_disk_publication();
+            workspace.mark_generation_changed();
+        }
+        startup.show_scanned_files(root, 0, old).await;
+        assert!(sent.sent().await.is_empty());
+        workspace.config.write().await.diagnostics_scope = DiagnosticsScope::OpenFiles;
+        startup.show_scanned_files(root, 1, scan()).await;
+        assert!(sent.sent().await.is_empty());
+        {
+            let mut config = workspace.config.write().await;
+            config.diagnostics_scope = DiagnosticsScope::Project;
+            config.enable_native_lint = false;
+        }
+        startup.show_scanned_files(root, 1, scan()).await;
+        assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+        assert!(server.semantic_diagnostic_cache.lock().await.is_empty());
+        startup.discard_preview().await;
+        assert_eq!(sent.sent().await, [(uri, 0)]);
+        assert!(server.workspace_diagnostic_uris.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn cold_start_publishes_closed_file_lints_before_binding_and_reuses_the_walk() {
         use al_analysis::queries::pass_rows::pass_work;
 
@@ -3830,6 +3958,12 @@ mod tests {
             };
             snapshot.send_preview(server, previous, &startup).await;
             assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+            // When the full verified report won the race, neither wait
+            // for the local scan nor replace the compiler's warning.
+            let (scan, files) = oneshot::channel();
+            let local = startup.show_scanned_files(root.path(), 0, files);
+            assert!(futures::FutureExt::now_or_never(local).is_some());
+            assert!(scan.is_closed());
             let (check, mut restored) = oneshot::channel();
             let publish = startup.prepare_initial_publish(&mut restored);
             tokio::pin!(publish);

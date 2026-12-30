@@ -79,6 +79,12 @@ impl InitControls {
     pub(crate) fn note_disk_publication(&self) {
         self.disk_revision.fetch_add(1, Ordering::Release);
     }
+
+    /// A staged scan covers the disk at this revision. Check under the
+    /// generation guard before previewing it or installing its indexes.
+    pub(super) fn scan_is_current(&self, revision: u64) -> bool {
+        self.disk_revision.load(Ordering::Acquire) == revision
+    }
 }
 
 /// Clears the prompt flag when dropped, so an aborted or panicking prompt task frees the flag.
@@ -171,6 +177,7 @@ async fn stage_project_indexes(
     controls: &InitControls,
     client: &Client,
     session: &Option<LspSessionState>,
+    preview: Option<tokio::sync::oneshot::Sender<Vec<al_workspace::IndexedFile>>>,
 ) -> Result<Option<StagedIndexes>, WorkspaceInitError> {
     // Stage source and package indexes independently from the active
     // workspace. A failed reindex must not publish new source files
@@ -210,7 +217,27 @@ async fn stage_project_indexes(
         } else {
             staged.scan_reporting_in(&source_root, pool.as_deref())
         };
-        scan.map(|(count, _)| (staged, count))
+        scan.map(|(count, _)| {
+            // project_snapshot reads the live index, which must not change
+            // until packages are ready. Share just the scan's parse Arcs
+            // with the file-local pass, without copying any source or tree.
+            if let Some(preview) = preview.filter(|tx| !tx.is_closed()) {
+                let files = staged
+                    .files
+                    .iter()
+                    .filter_map(|file| {
+                        let path = file.key();
+                        Some(al_workspace::IndexedFile {
+                            entry: staged.cached_parse_entry(path)?,
+                            path: path.clone(),
+                            objects: Vec::new(),
+                        })
+                    })
+                    .collect();
+                let _ = preview.send(files);
+            }
+            (staged, count)
+        })
     });
     let (staged_files, count) = match scan.await {
         Ok(Ok(staged)) => staged,
@@ -390,7 +417,7 @@ pub(crate) async fn initialize_workspace(
         let startup = diagnostic_state
             .as_ref()
             .and_then(|state| state.startup.as_ref())
-            .map(|(pass, _)| pass.as_ref());
+            .map(|(pass, _)| (pass.as_ref(), revision));
         let Some((project, indexes)) = stage_workspace_indexes(
             &workspace,
             workspace_root.as_deref(),
@@ -531,7 +558,7 @@ async fn stage_workspace_indexes(
     controls: &InitControls,
     client: &Client,
     session: &Option<LspSessionState>,
-    startup: Option<&diagnostics::StartupPass>,
+    startup: Option<(&diagnostics::StartupPass, u64)>,
 ) -> Result<Option<(Option<al_project::project::AlProject>, StagedIndexes)>, WorkspaceInitError> {
     let project = match workspace_root
         .map(al_project::project::find_project)
@@ -576,18 +603,27 @@ async fn stage_workspace_indexes(
             crate::server::daemon::persist_dependency_source_summaries(workspace, &project.root);
 
             // A small workspace can finish parsing long before its dependency
-            // symbols load. Let a verified preview run through both stages.
-            // select! drops it (and any publication guard) before the index
-            // swap. A slow cache or client never delays readiness.
-            let staging = stage_project_indexes(root, &project, controls, client, session);
-            let indexes = if let Some(startup) = startup {
+            // symbols load. Prefer the verified preview, then use the new
+            // scan on a cache miss. Give the preview its own cancellation
+            // flag so its worker stops between files once indexing wins.
+            let indexes = if let Some((startup, revision)) = startup {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let preview = (!project.packages.is_empty()
+                    && symbol_config.diagnostics_scope
+                        == al_project::config::DiagnosticsScope::Project)
+                    .then_some(tx);
+                let staging =
+                    stage_project_indexes(root, &project, controls, client, session, preview);
                 tokio::pin!(staging);
                 tokio::select! {
                     result = &mut staging => result,
-                    () = startup.show_while_indexing(&project) => staging.await,
+                    () = crate::server::cancel::cancellable(async {
+                        startup.show_while_indexing(&project).await;
+                        startup.show_scanned_files(&project.root, revision, rx).await;
+                    }) => staging.await,
                 }
             } else {
-                staging.await
+                stage_project_indexes(root, &project, controls, client, session, None).await
             };
             Ok(indexes?.map(|indexes| (Some(project), indexes)))
         }
@@ -852,7 +888,7 @@ async fn publish_complete_generation(
     project: Option<al_project::project::AlProject>,
 ) -> Option<Vec<al_symbols::model::SymbolPackage>> {
     let _publication = workspace.generation_lock.write().await;
-    if controls.disk_revision.load(Ordering::Acquire) != revision {
+    if !controls.scan_is_current(revision) {
         return None;
     }
     let StagedIndexes {

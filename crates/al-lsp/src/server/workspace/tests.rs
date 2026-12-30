@@ -1493,6 +1493,134 @@ async fn a_watched_batch_publishes_only_current_reads() {
     );
 }
 
+/// Hold only the package stage. Whether the editor gets diagnostics must
+/// not depend on the speed of the disk or of the test machine.
+#[tokio::test]
+async fn closed_file_reports_arrive_while_packages_are_still_loading() {
+    use al_analysis::queries::pass_rows::pass_work;
+    use futures::StreamExt;
+    use tower_service::Service;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Cold","publisher":"Test","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(root.join(".alpackages")).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/fixtures/representative.app"),
+        root.join(".alpackages/Representative.app"),
+    )
+    .unwrap();
+    let active = root.join("Active.al");
+    let closed = root.join("Closed.al");
+    std::fs::write(
+        &active,
+        "codeunit 50100 Active { procedure F() begin exit(; end; }",
+    )
+    .unwrap();
+    std::fs::write(
+        &closed,
+        "table 50101 Closed { fields { field(1; Number; Integer) { } } }",
+    )
+    .unwrap();
+
+    let (mut service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    futures::future::poll_fn(|cx| service.poll_ready(cx))
+        .await
+        .unwrap();
+    let request = tower_lsp::jsonrpc::Request::build("initialize")
+        .params(json!({ "capabilities": {} }))
+        .id(1)
+        .finish();
+    assert!(service.call(request).await.unwrap().unwrap().is_ok());
+    let server = service.inner();
+    let workspace = &server.workspace;
+    {
+        let mut config = workspace.config.write().await;
+        config.diagnostics_scope = al_project::config::DiagnosticsScope::Project;
+        config.enable_code_analysis = false;
+    }
+    workspace
+        .documents
+        .open_with_client_version(
+            Url::from_file_path(active).unwrap(),
+            "codeunit 50100 Active { }".to_string(),
+            0,
+        )
+        .unwrap();
+    let startup = server.startup_pass(Arc::new(tokio::sync::watch::channel(None).0));
+    let before = pass_work(workspace);
+    let controls = &server.init_controls;
+    // Tokio's mutex queues in FIFO order. Queue the source scan, then our
+    // guard. The symbol worker can acquire the lock only after we release it.
+    let first = controls.index_build.lock().await;
+    let staging = stage_workspace_indexes(
+        workspace,
+        Some(&root),
+        controls,
+        &server.client,
+        &None,
+        Some((&startup, 0)),
+    );
+    tokio::pin!(staging);
+    assert!(futures::poll!(&mut staging).is_pending());
+    let hold = controls.index_build.lock();
+    tokio::pin!(hold);
+    assert!(futures::poll!(&mut hold).is_pending());
+    drop(first);
+    let packages = tokio::select! {
+        guard = &mut hold => guard,
+        _ = &mut staging => panic!("symbol load bypassed the guard"),
+    };
+    let report = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = &mut staging => panic!("symbol load bypassed the guard"),
+                Some(message) = socket.next() => {
+                    if message.method() == "textDocument/publishDiagnostics" {
+                        return message;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the first closed-file report waited for dependencies");
+    let params = report.params().unwrap();
+    assert_eq!(
+        params["uri"],
+        Url::from_file_path(&closed).unwrap().as_str()
+    );
+    assert!(params["version"].is_null());
+    assert_eq!(params["diagnostics"][0]["code"], "AL-NL002");
+    assert!(
+        workspace.file_index.files.is_empty(),
+        "a partial index leaked"
+    );
+    assert!(server.semantic_diagnostic_cache.lock().await.is_empty());
+    let early = pass_work(workspace) - before;
+    assert_eq!(early.bound, 0);
+    assert_eq!(early.effects, 0);
+
+    drop(packages);
+    let (project, indexes) = staging.await.unwrap().unwrap();
+    assert_eq!(indexes.loaded_packages.len(), 1);
+    assert!(
+        publish_complete_generation(workspace, controls, 0, indexes, project)
+            .await
+            .is_some()
+    );
+    let files = al_analysis::queries::diagnostics::project_snapshot(workspace).unwrap();
+    let config = workspace.config.read().await.clone();
+    let before = pass_work(workspace);
+    al_analysis::queries::diagnostics::file_diagnostics_of(workspace, files, &config).unwrap();
+    // Only the active file's overlay can require a second walk.
+    assert_eq!((pass_work(workspace) - before).syntax, 1);
+}
+
 /// One unreadable `.app` is skipped and the rest loads.
 #[tokio::test]
 async fn unreadable_package_is_skipped_and_initialization_succeeds() {
