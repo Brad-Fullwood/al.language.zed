@@ -559,7 +559,7 @@ fn strict_order_quantity_packages_only_the_generated_predicate() {
         end;
         procedure InStock(Qty: Integer; Available: Integer): Boolean
         begin
-            if (Qty <= 0) or (Qty > Available) then exit(false);
+            if (Qty <= 0) or (Qty > Available) or (Available = 0) then exit(false);
             exit(true);
         end;
         procedure CanOrder(Status: Integer; Qty: Integer): Boolean
@@ -588,14 +588,17 @@ fn strict_order_quantity_packages_only_the_generated_predicate() {
     }
     for invalid in [
         "Qty <= 0 or Qty > Available",
-        "(Qty <= 0) or (Qty > Available) or (Qty = 1)",
+        "(Qty <= 0) or (Qty > Available) and (Qty = 1)",
         "(Qty <= 0) or (Available div Qty > 1)",
         "(Qty <= 0) or (Eligible(Qty) = true)",
         "(Qty <= 0) or (Available > 0.1)",
     ] {
         fs::write(
             &file,
-            source.replace("(Qty <= 0) or (Qty > Available)", invalid),
+            source.replace(
+                "(Qty <= 0) or (Qty > Available) or (Available = 0)",
+                invalid,
+            ),
         )
         .unwrap();
         failure(root, &args, "compiledEmissionFailed");
