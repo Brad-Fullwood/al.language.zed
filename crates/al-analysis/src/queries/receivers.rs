@@ -76,6 +76,13 @@ impl CallContext<'_> {
                 return Ok(None);
             };
             if suffix.kind() == "member_call_suffix" {
+                if crate::resolution::workspace_objects::ambiguous_receiver_source(
+                    self.workspace,
+                    self.uri,
+                    &ty,
+                ) {
+                    return Ok(None);
+                }
                 let Some(help) = signature::receiver_signatures(self, &ty, &name, 0) else {
                     return Ok(None);
                 };

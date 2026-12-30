@@ -1695,3 +1695,117 @@ codeunit 50103 Driver {
         );
     }
 }
+
+fn integrated_graph(root: &Path, file: &str, line: usize) -> Value {
+    let text = std::fs::read_to_string(root.join(file)).unwrap();
+    let col = text.lines().nth(line - 1).unwrap().find("Qty").unwrap() + 1;
+    let out = journey_in(
+        root,
+        &[
+            file,
+            &line.to_string(),
+            &col.to_string(),
+            "--source-dir",
+            ".",
+        ],
+        &["--compact", "--callers"],
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn integrated_shadowed_method_does_not_poison_field_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let shadow = "G.Validate(Qty, 1);";
+    let real = "G.ModifyAll(Qty, 2);";
+    for (first, second, line) in [(shadow, real, 5), (real, shadow, 4)] {
+        let source = format!("table 50100 Goods {{ fields {{ field(1; Qty; Integer) {{}} }} procedure Validate(N: Integer; V: Integer) begin end; }}
+codeunit 50101 Writer {{
+procedure Save(G: Record Goods; Qty: Integer) begin
+{first}
+{second}
+end;
+procedure Go(G: Record Goods) begin Save(G, 5); end;
+}}");
+        std::fs::write(dir.path().join("Writer.al"), source).unwrap();
+        let g = integrated_graph(dir.path(), "Writer.al", line);
+        assert_eq!(g["sites"].as_array().unwrap().len(), 2, "{g}");
+        assert_eq!(g["sites"][1]["kind"], "modifyAll");
+        assert_eq!(g["callers"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn integrated_record_qualification_survives_field_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        (
+            "Qualified.al",
+            "namespace Beta; table 50100 Goods { fields { field(1; Qty; Integer) {} } }",
+        ),
+        (
+            "Quoted.al",
+            r#"namespace Alpha; table 50101 "Beta.Goods" { fields { field(1; Qty; Integer) {} } }"#,
+        ),
+        (
+            "Writer.al",
+            r#"namespace App; using Alpha;
+codeunit 50102 Writer {
+procedure SaveQualified(A: Record Beta.Goods) begin
+A.Qty := 1;
+A.Validate(Qty, 1);
+end;
+procedure SaveQuoted(B: Record "Beta.Goods") begin
+B.Qty := 2;
+B.Validate(Qty, 2);
+end;
+procedure Go(A: Record Beta.Goods; B: Record "Beta.Goods") begin SaveQualified(A); SaveQuoted(B); end;
+}"#,
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), source).unwrap();
+    }
+    for (line, table, writer) in [
+        (4, "Goods", "SaveQualified"),
+        (8, "Beta.Goods", "SaveQuoted"),
+    ] {
+        let g = integrated_graph(dir.path(), "Writer.al", line);
+        assert_eq!(g["table"], table, "{g}");
+        assert_eq!(g, integrated_graph(dir.path(), "Writer.al", line + 1));
+        assert_eq!(g["sites"].as_array().unwrap().len(), 3);
+        assert_eq!(g["callers"].as_array().unwrap().len(), 1);
+        assert_eq!(g["callers"][0]["writer"]["procedure"], writer);
+    }
+}
+
+#[test]
+fn integrated_ambiguous_factory_never_selects_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Writer.al"),
+        "table 50100 Goods { fields { field(1; Qty; Integer) {} } }
+table 50101 Other { fields { field(1; Qty; Integer) {} } }
+codeunit 50102 Writer { procedure Save(F: Codeunit Factory) begin
+F.Pick().Validate(Qty, 1);
+F.Pick().Qty := 2;
+end; }",
+    )
+    .unwrap();
+    for (a, b) in [("Goods", "Other"), ("Other", "Goods")] {
+        for (id, table) in [(50103, a), (50104, b)] {
+            std::fs::write(
+                dir.path().join(format!("{id}.al")),
+                format!("codeunit {id} Factory {{ procedure Pick(): Record {table} begin end; }}"),
+            )
+            .unwrap();
+        }
+        for line in [4, 5] {
+            let g = integrated_graph(dir.path(), "Writer.al", line);
+            assert!(g.get("error").is_some(), "{g}");
+        }
+        for line in [1, 2] {
+            let g = integrated_graph(dir.path(), "Writer.al", line);
+            assert_eq!(g["sites"].as_array().unwrap().len(), 1, "{g}");
+        }
+    }
+}

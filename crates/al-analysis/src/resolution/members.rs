@@ -176,9 +176,39 @@ pub(crate) fn resolve_receiver(
             type_subtype = ?decl.type_subtype,
             "resolve_type: found via TypeResolver"
         );
+        use al_syntax::type_resolver::VariableScope;
+        let mut subtype = decl.type_subtype;
+        // receiver_targets also accepts decoded names from older indexes.
+        // Keep the parser's qualification here, before that fallback can
+        // confuse a namespace separator with a literal identifier dot.
+        if let Some(raw) = subtype.as_deref().filter(|s| s.contains('.')).filter(|_| {
+            // Implicit Rec carries SourceTable text without a parsed type reference.
+            !matches!(
+                decl.scope,
+                VariableScope::TriggerImplicit | VariableScope::SelfImplicit
+            ) && (decl.type_name.is_identifier("Record")
+                || decl.type_name.is_identifier("Codeunit"))
+        }) {
+            if decl.subtype_is_qualified {
+                let Some((ns, short)) = split_last(raw, ".") else {
+                    return Ok(None);
+                };
+                let short = short.trim().unquote_identifier();
+                subtype = Some(format!(
+                    r#"{}."{}""#,
+                    ns.trim(),
+                    al_project::scaffold::al_escape_name(&short)
+                ));
+            } else {
+                subtype = Some(format!(
+                    r#""{}""#,
+                    al_project::scaffold::al_escape_name(raw)
+                ));
+            }
+        }
         return Ok(Some(ResolvedType {
             type_name: decl.type_name,
-            type_subtype: decl.type_subtype,
+            type_subtype: subtype,
         }));
     }
 

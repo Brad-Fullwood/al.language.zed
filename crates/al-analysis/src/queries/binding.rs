@@ -223,7 +223,21 @@ impl DeclLocCache {
                     // spelling on another record in this procedure.
                     let field = al_syntax::binding::field_argument(name?, text.as_bytes())?;
                     let receiver = field.receiver_text(text.as_bytes()).unwrap_or_default();
-                    Some(format!("field:{}", receiver.identifier_key()))
+                    // The same receiver can shadow just one method or arity.
+                    // CallSyntax on the argument itself is always Other.
+                    let call = al_syntax::binding::ancestors(name?)
+                        .find(|n| n.kind() == "argument_list")?
+                        .parent()?;
+                    let method = call
+                        .child_by_field_name("member")
+                        .or_else(|| call.prev_named_sibling()?.named_child(0))?;
+                    let method_name = al_syntax::node_text_clean(method, text.as_bytes())?;
+                    Some(format!(
+                        "field:{:?}:{:?}:{:?}",
+                        receiver.identifier_key(),
+                        method_name.identifier_key(),
+                        CallSyntax::at(method)
+                    ))
                 })
                 .or_else(|| {
                     super::definition::type_reference_at(node?, text.as_bytes())

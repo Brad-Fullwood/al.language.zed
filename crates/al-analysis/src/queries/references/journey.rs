@@ -356,41 +356,6 @@ fn checked_receiver(
     unique_receiver(ctx, member)?;
     let chain = Receiver::before_member(member)?;
     let bytes = ctx.text.as_bytes();
-    let root = chain.postfix.named_child(0)?;
-    let prefix_type = |prefix: Receiver<'_>| {
-        let mut ty = ctx.resolve_chain(prefix).ok()??;
-        if prefix.end != root.end_byte() {
-            return Some(ty);
-        }
-        let name = al_syntax::node_text_clean(root, bytes)?;
-        let Some(decl) = ctx.resolver.resolve_type(&name, ctx.position.into()) else {
-            return Some(ty);
-        };
-        let Some(subtype) = decl.type_subtype.as_deref().filter(|s| s.contains('.')) else {
-            return Some(ty);
-        };
-        // receiver_targets tries a literal dotted name first. Preserve the
-        // grammar's distinction between A.B and "A.B" in that lookup.
-        if decl.subtype_is_qualified {
-            let (ns, short) = crate::resolution::type_text::split_last(subtype, ".")?;
-            let short = short.trim().unquote_identifier();
-            declared_object(
-                ctx.workspace,
-                ctx.uri,
-                &short,
-                &ty.type_name,
-                Some(ns.trim()),
-            )?;
-            ty.type_subtype = Some(format!(
-                r#"{}."{}""#,
-                ns.trim(),
-                al_project::scaffold::al_escape_name(&short)
-            ));
-        } else {
-            declared_object(ctx.workspace, ctx.uri, subtype, &ty.type_name, None)?;
-        }
-        Some(ty)
-    };
     let mut cursor = chain.postfix.walk();
     for part in chain
         .postfix
@@ -399,7 +364,7 @@ fn checked_receiver(
     {
         if part.kind() == "member_call_suffix" {
             let method = part.child_by_field_name("member")?;
-            let receiver = prefix_type(Receiver::before_member(method)?)?;
+            let receiver = ctx.resolve_chain(Receiver::before_member(method)?).ok()??;
             member_call(
                 ctx,
                 &receiver,
@@ -409,7 +374,7 @@ fn checked_receiver(
             )?;
         }
     }
-    prefix_type(chain)
+    ctx.resolve_chain(chain).ok()?
 }
 
 // Navigation may take the first member it finds. A call needs one visible
