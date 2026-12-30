@@ -6,7 +6,7 @@ use super::signature;
 use crate::resolution::{
     access_path::{self, Receiver},
     calls::ProcedureLookup,
-    globals, members,
+    members,
     type_text::{parse_type_expr, split_array_element},
     ResolvedType,
 };
@@ -192,10 +192,10 @@ impl CallContext<'_> {
     }
 
     fn named_call_result(&self, name: &str, call: Option<Node<'_>>) -> Resolved {
-        let signatures = signature::local_signatures(self, name, 0);
+        let mut signatures = signature::local_signatures(self, name, 0);
         if signatures.is_empty() {
             let types = signature::builtin_types(self.workspace)?;
-            return Ok(globals::return_type(&types, self.target(), name).map(parse_type_expr));
+            signatures = signature::global_signatures(self, &types, name, 0);
         }
         Ok(self.call_result(call, &signatures))
     }

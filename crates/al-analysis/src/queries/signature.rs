@@ -287,8 +287,18 @@ pub(super) fn help_at(
     if call.before_name.ends_with('.') {
         return None;
     }
-    let signatures = resolution::globals::functions(builtins, site.target())
-        .filter(|function| function.name().is_identifier(&name))
+    help_for(global_signatures(site, builtins, &name, active), active)
+}
+
+/// Use the same optional and variadic parameters for a call used as a
+/// value as for signature help inside its parentheses.
+pub(super) fn global_signatures(
+    site: &CallContext<'_>,
+    builtins: &[al_semantic::BuiltinType],
+    name: &str,
+    active: u32,
+) -> Vec<SignatureInfo> {
+    resolution::globals::named(builtins, site.target(), name)
         .map(|function| match function {
             resolution::globals::Function::Compiler(method) => {
                 builtin_signature_info("", method, active)
@@ -297,8 +307,7 @@ pub(super) fn help_at(
                 documented_signature(function, active)
             }
         })
-        .collect();
-    help_for(signatures, active)
+        .collect()
 }
 
 fn documented_signature(

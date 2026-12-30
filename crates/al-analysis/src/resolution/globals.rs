@@ -70,19 +70,12 @@ pub(crate) fn functions(
         )
 }
 
-/// A return type is safe for a chain or an argument only if all the
-/// overloads agree. The call may still be incomplete.
-pub(crate) fn return_type<'a>(
+pub(crate) fn named<'a>(
     types: &'a [BuiltinType],
     target: Target,
-    name: &str,
-) -> Option<&'a str> {
-    let mut matching =
-        functions(types, target).filter(|function| function.name().is_identifier(name));
-    let ty = matching.next()?.return_type()?;
-    matching
-        .all(|f| f.return_type().is_some_and(|other| other.is_identifier(ty)))
-        .then_some(ty)
+    name: &'a str,
+) -> impl Iterator<Item = Function<'a>> {
+    functions(types, target).filter(move |function| function.name().is_identifier(name))
 }
 
 #[cfg(test)]
@@ -133,9 +126,14 @@ mod tests {
             owner("ReportClass", vec![other]),
         ];
         assert_eq!(functions(&types, Target::Cloud).count(), 1);
-        assert_eq!(return_type(&types, Target::Cloud, "format"), Some("Text"));
+        let results = |target| {
+            named(&types, target, "format")
+                .map(Function::return_type)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(results(Target::Cloud), [Some("Text")]);
         assert_eq!(functions(&types, Target::OnPrem).count(), 2);
-        assert_eq!(return_type(&types, Target::OnPrem, "Format"), None);
-        assert_eq!(return_type(&types, Target::Cloud, "Today"), None);
+        assert_eq!(results(Target::OnPrem), [Some("Text"), Some("Date")]);
+        assert!(named(&types, Target::Cloud, "Today").next().is_none());
     }
 }

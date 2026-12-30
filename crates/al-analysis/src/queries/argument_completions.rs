@@ -981,6 +981,85 @@ codeunit 50111 Queue
     }
 
     #[test]
+    fn a_missing_required_argument_does_not_select_an_outer_overload() {
+        let ws = Workspace::new();
+        let declarations = "local procedure Route(CountArg: Integer; Size: Integer) begin end;
+                            local procedure Route(Flag: Boolean; Planned: Date) begin end;";
+        // alc 18 reports AL0126 and AL0135 for these zero-argument
+        // calls, both with and without the optional parentheses.
+        for (expr, expected) in [
+            ("CalcDate", (true, true)),
+            ("CalcDate()", (true, true)),
+            ("StrLen", (true, true)),
+            ("StrLen(/* pending */)", (true, true)),
+            ("StrLen('AL')", (true, false)),
+            ("StrLen('AL', 'extra')", (true, true)),
+            ("Today", (false, true)),
+            ("WorkDate()", (false, true)),
+        ] {
+            let items = complete_with(&ws, &format!("Route(|, {expr})"), declarations);
+            let names = labels(&items);
+            assert_eq!(
+                (names.contains(&"Amount"), names.contains(&"Enabled")),
+                expected,
+                "{expr} {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_globals_check_optional_arguments_and_pick_a_unique_return_type() {
+        use crate::resolution::test_support::builtin_method;
+        let ws = Workspace::new();
+        let method = |name, parameter: &str, optional, result| {
+            let mut method = builtin_method(name, result);
+            method.is_static = true;
+            method.parameters.push(al_semantic::MethodParameter {
+                name: "Value".into(),
+                type_name: parameter.into(),
+                is_optional: optional,
+                ..Default::default()
+            });
+            method
+        };
+        al_workspace::set_builtins(
+            &ws,
+            vec![al_semantic::BuiltinType {
+                name: "SystemClass".into(),
+                methods: vec![
+                    method("ReadSlot", "Date", true, "Date"),
+                    method("ReadSlot", "Integer", false, "Integer"),
+                    method("NeedsInput", "Integer", false, "Integer"),
+                    method("Ambiguous", "Integer", true, "Integer"),
+                    method("Ambiguous", "Date", true, "Date"),
+                ],
+                enum_values: vec![],
+            }],
+            "18.0",
+        );
+        let declarations = "local procedure Route(CountArg: Integer; Size: Integer) begin end;
+                            local procedure Route(Flag: Boolean; Planned: Date) begin end;";
+        for (expr, expected) in [
+            ("ReadSlot", (false, true)),
+            ("ReadSlot()", (false, true)),
+            ("ReadSlot(Amount)", (true, false)),
+            ("ReadSlot(Due)", (false, true)),
+            ("ReadSlot(Missing)", (true, true)),
+            ("NeedsInput()", (true, true)),
+            ("NeedsInput(1)", (true, false)),
+            ("Ambiguous", (true, true)),
+        ] {
+            let items = complete_with(&ws, &format!("Route(|, {expr})"), declarations);
+            let names = labels(&items);
+            assert_eq!(
+                (names.contains(&"Amount"), names.contains(&"Enabled")),
+                expected,
+                "{expr} {names:?}"
+            );
+        }
+    }
+
+    #[test]
     fn array_arguments_check_rank_and_element_type_and_require_storage_for_var() {
         let ws = Workspace::new();
         let declarations = r#"
