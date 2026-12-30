@@ -43,15 +43,15 @@ fn content_modified_error() -> tower_lsp::jsonrpc::Error {
 const EDIT_NATIVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
 const EDIT_COMPILER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Group notifications from Save All, formatting, and disk watchers. A save
-/// has already signalled the end of typing, so it need not wait a full second.
+/// Group notifications from Save All, formatting, disk watchers and tab
+/// restores. These carry a complete snapshot without a typing delay.
 const PROJECT_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
 
-/// Changes to settings or to the open file set can arrive over a longer burst.
+/// Settings changes can arrive over a longer burst.
 const PROJECT_SEMANTIC_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Local checks keep the edited tab responsive. Give a burst of typing
-/// longer to settle before checking its callers in other files.
+/// Local checks keep the edited tab responsive. Give a burst of changes
+/// to declarations time to settle before checking callers in other files.
 const PROJECT_EDIT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Debounce delay for the whole-workspace republish used by
@@ -376,11 +376,12 @@ impl AlLsp {
             .map(|check| check.pass);
         // Saves, watchers and settings already take the latest buffers
         // when they claim the slot. A keystroke must not postpone them.
-        // Remember a public rename if a body edit follows in the same burst.
+        // A body edit cannot change what callers see. Keep the original
+        // deadline for a pending rename even if the user keeps typing.
         let pass = match change {
             ProjectChange::Edit { compiler } => match pending_pass {
                 Some(Disk | Refresh) => return,
-                Some(Idle) => Idle,
+                Some(Idle) if !compiler => return,
                 _ if compiler => Idle,
                 _ => Native,
             },
@@ -401,8 +402,7 @@ impl AlLsp {
             }
         }
         let delay = match pass {
-            Native => WORKSPACE_DIAGNOSTICS_DEBOUNCE,
-            Idle | Refresh => delay,
+            Native | Idle | Refresh => delay,
             Disk => delay.min(PROJECT_SAVE_DEBOUNCE),
         };
         let server = Arc::clone(&self.0);
@@ -2213,7 +2213,7 @@ impl LanguageServer for AlLsp {
             self.queue_diagnostics(uri, Some((text, version, diagnostics::FileTrigger::Open)))
                 .await;
             if let Some(change) = project {
-                self.queue_project_check(PROJECT_EDIT_DEBOUNCE, change)
+                self.queue_project_check(PROJECT_SAVE_DEBOUNCE, change)
                     .await;
             }
             drop(generation);
@@ -2326,8 +2326,11 @@ impl LanguageServer for AlLsp {
                 // A compiler applying results under a generation read lock
                 // must also see the replacement pass for this declaration.
                 if let Some(change) = project {
-                    self.queue_project_check(PROJECT_EDIT_DEBOUNCE, change)
-                        .await;
+                    let delay = match change {
+                        ProjectChange::Edit { compiler: false } => WORKSPACE_DIAGNOSTICS_DEBOUNCE,
+                        _ => PROJECT_EDIT_DEBOUNCE,
+                    };
+                    self.queue_project_check(delay, change).await;
                 }
                 drop(generation);
                 if trigger == al_project::config::DiagnosticsTrigger::Continuous {
@@ -2529,8 +2532,7 @@ impl LanguageServer for AlLsp {
                 && (!unchanged || opened_unlike_index)
             {
                 // Reverting to disk can also change another file's errors.
-                self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
-                    .await;
+                self.schedule_project_semantic(PROJECT_SAVE_DEBOUNCE).await;
             }
             drop(generation);
             if let Some(message) = error_message {

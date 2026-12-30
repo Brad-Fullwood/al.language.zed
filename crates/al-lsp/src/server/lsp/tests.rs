@@ -792,7 +792,7 @@ mod project_semantic_schedule_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_idle_project_pass_tracks_the_last_key_but_yields_to_a_refresh() {
+    async fn an_idle_project_pass_tracks_declarations_but_yields_to_a_refresh() {
         let (service, _socket) = LspService::new(AlLsp::new);
         let server = service.inner();
         let permit = server.project_semantic_running.lock().await;
@@ -809,14 +809,20 @@ mod project_semantic_schedule_tests {
         edit(true).await;
         let rename = current().await;
         assert_eq!(rename.0, ProjectPass::Idle);
+        // A second change to the declaration restarts the timer. Typing
+        // inside the new procedure must not delay feedback in callers.
+        edit(true).await;
+        let amended = current().await;
+        assert_eq!(amended.0, ProjectPass::Idle);
+        assert_ne!(amended.1, rename.1);
+        edit(false).await;
+        assert_eq!(current().await, amended);
         tokio::task::yield_now().await;
         tokio::time::advance(PROJECT_EDIT_DEBOUNCE).await;
-        // The compiler is occupied. Until the task can claim its inputs
-        // another key supersedes it, even if only the body changed.
+        // The timer expired while the compiler was occupied. Keep the
+        // existing place in the queue once the declaration is stable.
         edit(false).await;
-        let body = current().await;
-        assert_eq!(body.0, ProjectPass::Idle);
-        assert_ne!(body.1, rename.1);
+        assert_eq!(current().await, amended);
         server
             .schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
             .await;

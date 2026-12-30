@@ -23,7 +23,7 @@ without trust. Written in the clone it is dropped, with one message naming it, u
 | --- | --- | --- | --- |
 | `al.enableCodeAnalysis` | boolean | `true` | ✅ gates the .NET CodeAnalysis bridge |
 | `al.backgroundCodeAnalysis` | boolean | `true` | ✅ |
-| `al.diagnosticsScope` | `project`\|`openFiles` | `project` | ✅ `project` includes unopened files and sends only changed reports. With continuous background analysis, editing a declaration or restoring an unsaved tab rechecks callers after 1.5 seconds of inactivity. |
+| `al.diagnosticsScope` | `project`\|`openFiles` | `project` | ✅ `project` includes unopened files and sends only changed reports. Continuous background analysis rechecks callers 1.5 seconds after the last declaration change. With built-in analyzers you can keep typing inside the procedure. Restoring or discarding unsaved tabs uses a shorter 120 ms delay. |
 | `al.diagnosticsTrigger` | `continuous`\|`onSave` | `continuous` | ✅ `continuous` checks local syntax after 120 ms and starts compiler checks after 400 ms of inactivity. `onSave` defers edit checks until you save. |
 | `al.codeAnalyzers` | string[] | unset: `["CodeCop","PerTenantExtensionCop","UICop"]`, or `["CodeCop","AppSourceCop","UICop"]` for an AppSource project (`AppSourceCop.json` in the project root, or every `app.json` ID range inside 1,000,000 to 74,999,999) | ✅ (incl. 3rd-party DLL paths), 🔒 entries that are not built-in tokens. A list you set always wins, `[]` runs none. Microsoft's VS Code extension has no default and runs no analyzer unless you list it |
 | `al.enableExternalRulesets` | boolean | `false` | ✅ official `alc` backend only |
