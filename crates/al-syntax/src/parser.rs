@@ -427,10 +427,10 @@ fn advance(start: Point, text: &str) -> Point {
     }
 }
 
-// LSP ranges address the rope in UTF-16 and a batch can span several
-// intermediate versions. Tree-sitter takes one byte range in the old and
-// final normalized sources. Cover the entire changed span with one edit.
-fn changed_span(old: &str, new: &str) -> InputEdit {
+/// Cover a batch of UTF-16 editor changes, or a restored unsaved tab, with
+/// one byte edit between the old and final normalized sources. This also
+/// moves compiler findings when there is no previous editor tree.
+pub fn changed_span(old: &str, new: &str) -> InputEdit {
     let prefix = old
         .bytes()
         .zip(new.bytes())

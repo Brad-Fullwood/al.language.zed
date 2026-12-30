@@ -1042,6 +1042,24 @@ fn payload_hash(diagnostics: &[Diagnostic], version: Option<i32>) -> Option<u64>
     Some(hasher.finish())
 }
 
+/// The cached disk ranges belong to the indexed text, which didOpen is
+/// about to replace. Use the same edit as didChange before publishing
+/// the first versioned report. The caller holds the generation write lock.
+pub(super) async fn remap_opening_tab(server: &AlServer, uri: &Url, path: &Path, text: &str) {
+    let mut cache = server.semantic_diagnostic_cache.lock().await;
+    let Some(cached) = cache.get_mut(uri) else {
+        return;
+    };
+    let Some(old) = server.workspace.file_index.files.get(path) else {
+        // Without the old text there is no reliable way to move a range.
+        cache.remove(uri);
+        return;
+    };
+    if !cached.diagnostics.is_empty() {
+        cached.remap(&old, text, al_syntax::parser::changed_span(&old, text));
+    }
+}
+
 pub(super) async fn compiled_buffer_is_current(
     server: &AlServer,
     uri: &Url,

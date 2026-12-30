@@ -647,6 +647,8 @@ mod document_close_generation_tests {
     #[tokio::test]
     async fn closing_an_unedited_buffer_with_the_saved_text_starts_no_project_analysis() {
         assert!(!close_schedules_project_analysis(SAVED_CODEUNIT, None).await);
+        let crlf = SAVED_CODEUNIT.replace('\n', "\r\n");
+        assert!(!close_schedules_project_analysis(&crlf, None).await);
     }
 
     /// Closing a buffer with unsaved text brings the project findings back to
@@ -706,7 +708,7 @@ mod project_semantic_schedule_tests {
             let server = service.inner();
             let _running = server.project_semantic_running.lock().await;
             let uri = Url::parse("file:///project/Api.Codeunit.al").unwrap();
-            let source = "codeunit 50100 Api { procedure Amount() begin end; }";
+            let source = "codeunit 50100 Api {\r\n    procedure Amount() begin end;\r\n}\r\n";
             server
                 .workspace
                 .file_index
@@ -723,11 +725,11 @@ mod project_semantic_schedule_tests {
                 config.enable_code_analysis = enabled;
                 config.background_code_analysis = enabled;
             }
-            let text = if dirty {
-                source.replace("Amount", "Price")
-            } else {
-                source.to_owned()
-            };
+            // Zed can send LF for a file saved with CRLF on disk.
+            let mut text = source.replace("\r\n", "\n");
+            if dirty {
+                text = text.replace("Amount", "Price");
+            }
             server
                 .did_open(DidOpenTextDocumentParams {
                     text_document: TextDocumentItem::new(uri, "al".into(), 0, text),

@@ -160,6 +160,9 @@ fn moved_lines(old: &str, new: &str, base: u32) -> HashMap<u32, (u32, u32, u32)>
             if !line.ends_with('\n') {
                 break;
             }
+            // split_inclusive keeps the terminator. LF and CRLF have the
+            // same LSP positions, including in a restored editor buffer.
+            let line = line.trim_end_matches(['\r', '\n']);
             let content = line.trim_start();
             if !content.is_empty() {
                 let indent = line[..line.len() - content.len()].encode_utf16().count();
@@ -239,6 +242,23 @@ mod tests {
                 finding("AA0005", 1, 0, 3)
             ]
         );
+    }
+
+    #[test]
+    fn restoring_an_overlay_moves_only_unique_intact_lines_across_line_endings() {
+        let old = "// 📦\n  Bad();\n  /* 🍒 */ Missing();\n  Bad();\n  Fixed();\n";
+        let new = "/* 🍒 */\r\nBad();\r\nBad();\r\n    /* 🍒 */ Missing();\r\nOk();\r\n";
+        let moved = remap(
+            old,
+            new,
+            vec![
+                finding("AL0118", 1, 2, 5),
+                finding("AL0118", 2, 11, 18),
+                finding("AL0118", 4, 2, 7),
+            ],
+        );
+        assert_eq!(moved, [finding("AL0118", 3, 13, 20)]);
+        assert_eq!(remap(new, old, moved), [finding("AL0118", 2, 11, 18)]);
     }
 
     #[test]

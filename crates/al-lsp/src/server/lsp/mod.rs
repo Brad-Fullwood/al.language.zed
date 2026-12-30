@@ -2144,16 +2144,24 @@ impl LanguageServer for AlLsp {
             // The disk can change before the watcher batch reaches us, and
             // a client may also restore an unsaved buffer on first open.
             let index = &self.workspace.file_index;
-            let indexed = uri.to_file_path().ok().filter(|path| {
-                !al_workspace::is_virtual_package_file(path) && index.holds_text(path, &text)
-            });
-            let reused = indexed.as_deref().is_some_and(|path| {
+            let path = uri
+                .to_file_path()
+                .ok()
+                .filter(|path| !al_workspace::is_virtual_package_file(path));
+            let exact = path.as_deref().filter(|path| index.holds_text(path, &text));
+            let reused = exact.is_some_and(|path| {
                 al_workspace::reuse_indexed_parse(&self.workspace, index, &uri, path)
             });
+            let changed = path
+                .as_deref()
+                .filter(|path| exact.is_none() && !index.holds_editor_lines(path, &text));
+            if let Some(path) = changed {
+                diagnostics::remap_opening_tab(self, &uri, path, &text).await;
+            }
             // Restoring a dirty tab can be the only notification for a
             // changed declaration. Before Ready the startup pass already
             // reads that buffer. A missing cached tree alone is not an edit.
-            let project = if indexed.is_none()
+            let project = if changed.is_some()
                 && matches!(
                     *self.workspace_init_state.borrow(),
                     WorkspaceInitState::Ready
@@ -2172,7 +2180,7 @@ impl LanguageServer for AlLsp {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // A superseded close can leave a matching unsaved overlay in
                 // the index. It is not evidence of the last saved content.
-                if indexed.is_some() && !superseded_close {
+                if changed.is_none() && !superseded_close {
                     opened.remove(&uri);
                 } else {
                     opened.insert(uri.clone());
@@ -2485,8 +2493,11 @@ impl LanguageServer for AlLsp {
             // A save followed by a close no longer has an open overlay to
             // protect the restored disk text at full-index publication.
             self.init_controls.note_disk_publication();
-            let unchanged =
-                closed_version == 0 && self.workspace.file_index.holds_text(&path, &closed_text);
+            let unchanged = closed_version == 0
+                && self
+                    .workspace
+                    .file_index
+                    .holds_editor_lines(&path, &closed_text);
             drop(restore);
             // An unchanged saved file still belongs in the project's Problems
             // list. Avoid clearing it between the open and closed reports.

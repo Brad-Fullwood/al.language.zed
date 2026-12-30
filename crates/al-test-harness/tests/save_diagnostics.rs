@@ -826,7 +826,13 @@ async fn first_report_after_repair_keeps_only_the_unrelated_compiler_error() {
     let clean = CLEAN
         .replace("exit(43);", "MissingMethod();\n        /* 🐦 */ exit(43);")
         .replace('\n', "\r\n");
-    replace(root.path(), SOURCE, &clean);
+    let disk = format!(
+        "// 📦\n{}",
+        clean
+            .replace("exit(43);", "exit('broken');")
+            .replace("\r\n", "\n")
+    );
+    replace(root.path(), SOURCE, &disk);
     let mut client = compiler_client(root.path(), "continuous").await;
     let uri = client.file_uri(SOURCE);
     let mut problems = Problems::default();
@@ -846,21 +852,21 @@ async fn first_report_after_repair_keeps_only_the_unrelated_compiler_error() {
             })
         );
     };
-    client.open_file_no_wait(SOURCE, &clean).await;
     problems
         .until(
             &mut client,
-            "initial compiler report",
+            "initial disk report",
             Duration::from_secs(90),
-            |p| {
-                p.0.get(&uri).is_some_and(|(v, ds)| {
-                    *v == Some(0)
-                        && ds
-                            .iter()
-                            .any(|d| d["source"] == "al-analyzer" && d["code"] == "AL0118")
-                })
-            },
+            |p| p.compiler_reports(&uri, 0) && p.has(&uri, None, "AL0122", 1),
         )
+        .await;
+    // Restoring the working copy removes the header, normalizes line endings
+    // and fixes the return value before the first versioned publication.
+    assert_eq!(client.open_file_no_wait(SOURCE, &clean).await, 0);
+    problems
+        .until(&mut client, "first restored report", limit, |p| {
+            p.0[&uri].0 == Some(0)
+        })
         .await;
     unchanged(&problems.0[&uri].1, 4, 8);
 
@@ -920,7 +926,7 @@ async fn first_report_after_repair_keeps_only_the_unrelated_compiler_error() {
         })
         .await;
     unchanged(&problems.0[&uri].1, 5, 17);
-    assert_eq!(fs::read_to_string(root.path().join(SOURCE)).unwrap(), clean);
+    assert_eq!(fs::read_to_string(root.path().join(SOURCE)).unwrap(), disk);
     client.shutdown().await;
 }
 
