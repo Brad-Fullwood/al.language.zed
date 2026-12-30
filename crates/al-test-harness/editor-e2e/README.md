@@ -80,7 +80,7 @@ environment with the argument fixture.
 ```
 
 Zed selects an existing value or method, types a prefix, accepts the first
-suggestion and saves. Each of 30 edits must match the entire expected file.
+suggestion and saves. Each of 34 edits must match the entire expected file.
 The first two complete `this.Del` in assignments. The globals and locals
 have the same names but opposite types, so qualifying a name changes which
 suggestion Zed should insert.
@@ -95,8 +95,11 @@ The option edits cover a field from the Item table, a value after `::`
 and a local variable. The enum value `"begin"` must keep both quotes.
 Typing `Hea` tests array and dictionary arguments, including replacements
 before a comma. The test also completes a method after `Split(Parts).Get(1)`.
-The last four edits accept calls on `this`, checking the return type, quotes
-and whether an argument list already follows the name, even across a comment.
+Eight edits accept calls with the same starting letters. Zed checks the
+return type, quoting and whether an argument list already follows the name.
+The last four replace a callee before an existing Text or Boolean argument,
+including a nested method call and a comment. Only methods that accept the
+remaining argument should appear.
 The original and final projects must both compile. When the toolchain includes
 CodeCop, the saved project must also be free of AA0008. The output contains the menu
 screenshots, saved source, compiler output and `artifact-accept.log`.

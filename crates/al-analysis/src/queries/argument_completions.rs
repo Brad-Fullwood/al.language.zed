@@ -98,6 +98,7 @@ pub(super) fn argument_items(
         })
         .or_else(|| call.as_ref().and_then(|call| site.call_node(call)));
     let variables = std::cell::LazyCell::new(|| site.visible_variables(anchor, scope));
+    let accepts = site.accepts_edit(Some(&edit));
     let mut items = value_items(
         &site,
         assignment,
@@ -105,11 +106,11 @@ pub(super) fn argument_items(
         scope,
         None,
         |ty, context, owner| match variables.as_ref().map_err(|err| *err)? {
-            Some(vars) => site.values(ty, context, vars, owner),
+            Some(vars) => site.values(ty, context, vars, owner, &accepts, edit.arguments.is_some()),
             None => Ok(None),
         },
     )?;
-    if edit.called {
+    if edit.arguments.is_some() {
         if let Some(items) = &mut items {
             items.retain(|item| {
                 matches!(item.kind, CompletionKind::Function | CompletionKind::Method)
@@ -121,13 +122,12 @@ pub(super) fn argument_items(
 
 /// Only constrain a whole value. A comparison, another suffix, or a later
 /// operand may change the type of the expression containing this member.
-pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionCandidate]) -> Items {
-    let Some(prefix) =
-        al_syntax::context::prefix_at(site.text, site.position.line, site.position.character)
-    else {
-        return Ok(None);
-    };
-    let Some(edit) = ValueEdit::at(site.text, prefix.len()) else {
+pub(super) fn member_value_items(
+    site: &CallContext<'_>,
+    edit: Option<&ValueEdit<'_>>,
+    members: &[CompletionCandidate],
+) -> Items {
+    let Some(edit) = edit else {
         return Ok(None);
     };
     let (before, receiver) = if let Some(receiver) = resolution::access_path::completion_receiver(
@@ -137,7 +137,7 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionCa
         &site.resolver,
     ) {
         (
-            &prefix[..receiver.postfix.start_byte()],
+            &site.text[..receiver.postfix.start_byte()],
             std::borrow::Cow::Borrowed(receiver.text(site.text).unwrap_or_default()),
         )
     } else {
@@ -181,16 +181,14 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionCa
             site.qualify_subject(&mut expected);
             let known = expected.accepts_value(&expected, context) == Some(true);
             let accepts = |member: &&CompletionCandidate| {
-                // ValueEdit covers a bare name or an existing empty call.
-                // Both must work without supplying another argument.
                 let method = match member.kind {
-                    CompletionCandidateKind::Method { requires_arguments } => {
-                        if requires_arguments || context == ConversionContext::VarArgument {
-                            return false;
-                        }
-                        true
+                    CompletionCandidateKind::Method { accepts_call }
+                        if !accepts_call || context == ConversionContext::VarArgument =>
+                    {
+                        return false
                     }
-                    _ if edit.called => return false,
+                    CompletionCandidateKind::Method { .. } => true,
+                    _ if edit.arguments.is_some() => return false,
                     _ => false,
                 };
                 let Some(detail) = member.detail.as_deref() else {
@@ -219,12 +217,7 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionCa
                 if !expected.option_members.is_empty() {
                     return same_option(&expected, &actual);
                 }
-                // An arbitrary integer such as SystemRowVersion can convert
-                // to an enum with AL0603. Prefer the declared enum members.
-                if expected.keyword().eq_ignore_ascii_case("Enum")
-                    && expected.subject.is_some()
-                    && !actual.keyword().eq_ignore_ascii_case("Enum")
-                {
+                if implicit_enum_conversion(&expected, &actual) {
                     return false;
                 }
                 // Unlike an unfinished operand used to select an overload,
@@ -242,6 +235,18 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionCa
             ))
         },
     )
+}
+
+// alc accepts integer/enum conversions but reports AL0603. Suppress
+// those choices in value menus only. An expression the user has already
+// written still participates in overload resolution.
+fn implicit_enum_conversion(expected: &TypeShape, actual: &TypeShape) -> bool {
+    if actual.keyword().eq_ignore_ascii_case("Enum") {
+        let target = expected.keyword();
+        target.eq_ignore_ascii_case("Integer") || target.eq_ignore_ascii_case("BigInteger")
+    } else {
+        expected.subject.is_some() && expected.keyword().eq_ignore_ascii_case("Enum")
+    }
 }
 
 // Options have no named type. An ordinal can compile against unrelated
@@ -613,6 +618,8 @@ impl CallContext<'_> {
         context: ConversionContext,
         variables: &[al_syntax::VariableDecl],
         owner: Option<&str>,
+        accepts: &impl Fn(resolution::completion::Callable<'_>) -> bool,
+        replacing_call: bool,
     ) -> Items {
         let mut expected = TypeShape::parse(ty);
         self.qualify_subject(&mut expected);
@@ -665,7 +672,8 @@ impl CallContext<'_> {
                 return candidate.dimensions.is_empty()
                     && expected.overload_key() == candidate.overload_key();
             }
-            expected.accepts_value(&candidate, context) == Some(true)
+            !implicit_enum_conversion(&expected, &candidate)
+                && expected.accepts_value(&candidate, context) == Some(true)
         };
         let by_ref = context == ConversionContext::VarArgument;
         let mut items = Vec::new();
@@ -747,22 +755,23 @@ impl CallContext<'_> {
                     .as_deref()
                     .and_then(resolution::type_text::extract_return_type)
                     .is_some_and(compatible)
-                    && self
-                        .procedure_node(procedure)
-                        .and_then(resolution::calls::parameter_counts)
-                        .is_none_or(|counts| counts.contains(&0))
+                    && accepts(resolution::completion::Callable::Source(
+                        procedure,
+                        self.procedure_node(procedure),
+                    ))
                 {
                     items.push(procedure_item(procedure));
                 }
             }
-            // Finite domains have their own literal choices. Keep those short
-            // lists free of general-purpose functions like Confirm.
-            if !finite {
+            // Explicit parentheses rule out every literal. Otherwise keep
+            // small finite domains free of unrelated functions like Confirm.
+            if !finite || replacing_call {
                 let types = signature::builtin_types(self.workspace)?;
                 items.extend(
                     resolution::globals::functions(&types, self.target())
                         .filter(|f| {
-                            !f.requires_arguments() && f.return_type().is_some_and(compatible)
+                            f.return_type().is_some_and(compatible)
+                                && accepts(resolution::completion::Callable::Builtin(*f))
                         })
                         .map(builtin_item),
                 );
@@ -1081,6 +1090,53 @@ codeunit 50111 Queue
             let items = complete_indexed(&ws, call, declarations);
             assert!(labels(&items).contains(&"Estimate"), "{call}");
         }
+    }
+
+    #[test]
+    fn replacing_a_callee_checks_the_surviving_arguments_and_the_return_type() {
+        let ws = Workspace::new();
+        let declarations = r#"local procedure Schedule(AtTime: Time): Date begin exit(Today()); end;
+            local procedure Schedule(Basis: Date): Date begin exit(Basis); end;
+            local procedure Estimate(Basis: Date): Date begin exit(Basis); end;
+            local procedure Edit(var Basis: Date): Date begin exit(Basis); end;
+            local procedure Book(First: Date; Last: Date): Date begin exit(First); end;
+            local procedure IsReady(Basis: Date): Boolean begin exit(true); end;
+            local procedure Apply(Flag: Boolean): Date begin exit(Today()); end;"#;
+        for (call, writable) in [
+            ("PickDate(|(Due))", true),
+            ("PickDate(this.|(Due))", true),
+            ("PickDate(this.Sch|edule(/*keep, )*/ Due + 1))", false),
+            ("Due := Es|timate(Due)", true),
+            ("Due := this.Es|timate(NextDue())", false),
+            ("Due := Sch|edule(NextDue() + 1)", false),
+        ] {
+            let items = complete_indexed(&ws, call, declarations);
+            let names = labels(&items);
+            for name in ["Estimate", "Schedule"] {
+                assert!(names.contains(&name), "{call} missing {name} in {names:?}");
+            }
+            for name in [
+                "NextDue", "Book", "IsReady", "Apply", "Due", "Today", "DMY2Date",
+            ] {
+                assert!(
+                    !names.contains(&name),
+                    "{call} included {name} in {names:?}"
+                );
+            }
+            assert_eq!(names.contains(&"Edit"), writable, "{call} {names:?}");
+            let chosen = items.iter().find(|item| item.label == "Schedule").unwrap();
+            assert_eq!(
+                chosen.detail.as_deref(),
+                Some("(Basis: Date): Date"),
+                "{call}"
+            );
+        }
+        let two = complete_with(&ws, "PickDate(Bo|ok(Due, NextDue()))", declarations);
+        assert!(labels(&two).contains(&"Book"));
+        assert!(!labels(&two).contains(&"Schedule"));
+        let three = complete_with(&ws, "Due := DM|Y2Date(1, 2, 2026)", declarations);
+        assert!(labels(&three).contains(&"DMY2Date"), "{:?}", labels(&three));
+        assert!(!labels(&three).contains(&"Book"));
     }
 
     #[test]
@@ -1815,14 +1871,22 @@ codeunit 50111 Queue
             (ObjectKind::Interface, "Interface"),
         ] {
             let methods = [
-                ("Ready", Some("Boolean")),
-                ("Due", Some("Date")),
-                ("SendNow", None),
+                ("Ready", None, Some("Boolean")),
+                ("Ready", Some("Integer"), Some("Boolean")),
+                ("Due", None, Some("Date")),
+                ("SendNow", None, None),
             ]
             .into_iter()
-            .map(|(name, result)| MethodSymbol {
+            .map(|(name, parameter, result)| MethodSymbol {
                 name: name.into(),
-                parameters: vec![],
+                parameters: parameter
+                    .into_iter()
+                    .map(|ty: &str| al_symbols::ParameterSymbol {
+                        name: "Quantity".into(),
+                        type_name: ty.into(),
+                        is_var: false,
+                    })
+                    .collect(),
                 return_type: result.map(str::to_owned),
                 attributes: vec![],
                 is_local: false,
@@ -1856,7 +1920,9 @@ codeunit 50111 Queue
                     "SetFlag(Provider.|() = Due)",
                     vec!["Due", "Ready", "SendNow"],
                 ),
-                ("SetFlag(Provider.|(1))", vec!["Due", "Ready", "SendNow"]),
+                ("SetFlag(Provider.|(1))", vec!["Ready"]),
+                ("SetFlag(Provider.R|eady(Due))", vec![]),
+                ("SetFlag(Provider.|(1, 2))", vec![]),
                 ("Unknown(Provider.|)", vec!["Due", "Ready", "SendNow"]),
             ] {
                 let items = complete_with_variables(&ws, call, "", &variables);
@@ -2108,6 +2174,41 @@ codeunit 50111 Queue
         let items = menu("Take(Cust.|)");
         assert!(labels(&items).contains(&"Stage"));
         assert!(!labels(&items).contains(&"SystemRowVersion"));
+    }
+
+    #[test]
+    fn numeric_menus_avoid_suggesting_implicit_enum_conversions() {
+        use crate::resolution::test_support::{field, table_entry, workspace_with};
+        let ws = workspace_with(vec![table_entry(
+            18,
+            "Customer",
+            vec![
+                field(1, "Stage", r#"Enum "Test Status""#),
+                field(2, "Quantity", "Integer"),
+            ],
+        )]);
+        let declarations = r#"local procedure TakeCount(Value: Integer) begin end;
+            local procedure ReadStage(): Enum "Test Status" begin end;"#;
+        for call in [
+            "TakeCount(Cust.|)",
+            "BigQty := Cust.|",
+            "TakeCount(|)",
+            "Amount := |",
+        ] {
+            let items = complete_with(&ws, call, declarations);
+            let names = labels(&items);
+            let expected = if call.contains("Cust.") {
+                "Quantity"
+            } else {
+                "Amount"
+            };
+            assert!(names.contains(&expected), "{call} {names:?}");
+            for invalid in ["Stage", "State", "ReadStage"] {
+                assert!(!names.contains(&invalid), "{call} {names:?}");
+            }
+        }
+        let ordinary = complete_with(&ws, "Cust.|", declarations);
+        assert!(labels(&ordinary).contains(&"Stage"));
     }
 
     #[test]

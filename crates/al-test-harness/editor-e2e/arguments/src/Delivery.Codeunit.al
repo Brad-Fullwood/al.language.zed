@@ -56,6 +56,10 @@ codeunit 50110 "Delivery Review"
         CheckFlag(this.IsDelayed());
         CheckFlag(this.IsDelayed /* existing list */ ());
         CheckFlag(DeliveryAllowed);
+        CheckFlag(Confirm(CaptionText));
+        CheckFlag(not(this.IsDelayed()));
+        CheckFlag(Confirm(/* destination */ CaptionText));
+        CheckFlag(not(InvoiceReady));
     end;
 
     local procedure IsDelayed(): Boolean
@@ -66,6 +70,16 @@ codeunit 50110 "Delivery Review"
     local procedure IssueDate(): Date
     begin
         exit(Today());
+    end;
+
+    local procedure IsShipmentAddress(Address: Text): Boolean
+    begin
+        exit(Address <> '');
+    end;
+
+    local procedure IsShipmentLate(Delayed: Boolean): Boolean
+    begin
+        exit(Delayed);
     end;
 
     local procedure IsShipmentReady(): Boolean

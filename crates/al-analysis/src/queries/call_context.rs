@@ -45,7 +45,7 @@ pub(super) fn argument_expressions<'tree: 'cursor, 'cursor>(
 /// boundaries so both menus and signatures see the same untouched suffix.
 pub(super) struct ValueEdit<'a> {
     pub before: &'a str,
-    pub called: bool,
+    pub arguments: Option<Vec<Range<usize>>>,
     after: &'a str,
 }
 
@@ -59,13 +59,14 @@ impl<'a> ValueEdit<'a> {
         let name = completion_identifier(rest.split(['\r', '\n']).next()?, column)?;
         let mut suffix = &rest[name.range.end..];
         let mut after = after_trivia(suffix);
-        let called = if let Some(args) = after.strip_prefix('(') {
-            // A nonempty argument list needs its own overload resolution.
-            suffix = after_trivia(args).strip_prefix(')')?;
+        let arguments = if after.starts_with('(') {
+            let (ranges, end) =
+                al_syntax::context::closed_arguments(text, text.len() - after.len())?;
+            suffix = &text[end..];
             after = after_trivia(suffix);
-            true
+            Some(ranges)
         } else {
-            false
+            None
         };
         if !after.is_empty() && !after.starts_with([')', ',', ';']) {
             // An unfinished call can meet the following statement or 'end'.
@@ -86,7 +87,7 @@ impl<'a> ValueEdit<'a> {
         }
         Some(Self {
             before: &text[..start + name.range.start],
-            called,
+            arguments,
             after,
         })
     }
@@ -413,6 +414,33 @@ impl<'a> CallContext<'a> {
         matches
     }
 
+    /// Infer surviving operands once, even for a Record with hundreds
+    /// of methods. For a bare name or () check just the required count.
+    pub(super) fn accepts_edit(
+        &self,
+        edit: Option<&ValueEdit<'_>>,
+    ) -> impl Fn(resolution::completion::Callable<'_>) -> bool + use<'_, 'a> {
+        use resolution::completion::Callable;
+        let arguments = edit
+            .and_then(|edit| edit.arguments.as_deref())
+            .map(|ranges| self.infer_arguments(ranges))
+            .unwrap_or_default();
+        move |method| {
+            if arguments.is_empty() {
+                return match method {
+                    Callable::Source(_, declaration) => declaration
+                        .and_then(resolution::calls::parameter_counts)
+                        .is_none_or(|counts| counts.contains(&0)),
+                    Callable::Package(method) => method.parameters.is_empty(),
+                    Callable::Builtin(method) => !method.requires_arguments(),
+                };
+            }
+            let signature = super::signature::for_candidate(method);
+            signature.accepts_arity(arguments.len())
+                && self.score_signature(&arguments, &signature).is_some()
+        }
+    }
+
     fn infer_arguments(&self, ranges: &[Range<usize>]) -> Vec<Option<Argument>> {
         ranges
             .iter()
@@ -426,26 +454,34 @@ impl<'a> CallContext<'a> {
         signatures: &[SignatureInfo],
         candidates: &[usize],
     ) -> Vec<(usize, usize)> {
-        let mut matches = Vec::new();
-        for &index in candidates {
-            let mut exact = 0;
-            let fits = arguments.iter().enumerate().all(|(position, argument)| {
-                let Some(parameter) = signatures[index].parameter_at(position) else {
-                    return false;
-                };
-                let Some(argument) = argument else {
-                    return true;
-                };
-                let mut expected = TypeShape::parse(&parameter.type_name);
-                self.qualify_subject(&mut expected);
-                exact += usize::from(expected.overload_key() == argument.ty.overload_key());
-                argument.fits(self, parameter, &expected)
-            });
-            if fits {
-                matches.push((index, exact));
-            }
-        }
-        matches
+        candidates
+            .iter()
+            .filter_map(|&index| {
+                self.score_signature(arguments, &signatures[index])
+                    .map(|score| (index, score))
+            })
+            .collect()
+    }
+
+    fn score_signature(
+        &self,
+        arguments: &[Option<Argument>],
+        signature: &SignatureInfo,
+    ) -> Option<usize> {
+        let mut exact = 0;
+        let fits = arguments.iter().enumerate().all(|(position, argument)| {
+            let Some(parameter) = signature.parameter_at(position) else {
+                return false;
+            };
+            let Some(argument) = argument else {
+                return true;
+            };
+            let mut expected = TypeShape::parse(&parameter.type_name);
+            self.qualify_subject(&mut expected);
+            exact += usize::from(expected.overload_key() == argument.ty.overload_key());
+            argument.fits(self, parameter, &expected)
+        });
+        fits.then_some(exact)
     }
 
     /// AssignmentCompatibility belongs to the destination enum. alc permits

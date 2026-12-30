@@ -185,7 +185,10 @@ async fn run_follows_the_instances_table_no_in_an_unsaved_tab() {
         Allowed := this.Run();
         Allowed := EmptyTask.Run();
         Allowed := Reader.Run();
-        Reader.Run(Ledger);
+        Allowed := Reader.Run(Ledger);
+        Allowed := EmptyTask.Run(Ledger);
+        Allowed := this.Run(Ledger);
+        Allowed := Reader.Run(Allowed);
     end;
 }"#;
     let (_project, mut client) = start(true).await;
@@ -208,6 +211,13 @@ async fn run_follows_the_instances_table_no_in_an_unsaved_tab() {
                 labels.contains(&"Run"),
                 !requires_record,
                 "{receiver} {table} {labels:?}"
+            );
+            let (line, col) = at(&source, &format!("Allowed := {receiver}.R|un(Ledger)"));
+            let retained = client.completion(FILE, line, col).await;
+            assert_eq!(
+                completion_labels(&retained).contains(&"Run"),
+                requires_record,
+                "{receiver} {table} with existing record"
             );
             let (line, col) = at(&source, &format!("Allowed := {receiver}.Run(|)"));
             let arguments = client.completion(FILE, line, col).await;
@@ -237,6 +247,9 @@ async fn run_follows_the_instances_table_no_in_an_unsaved_tab() {
                 );
             }
         }
+        let (line, col) = at(&source, "Allowed := Reader.R|un(Allowed)");
+        let wrong = client.completion(FILE, line, col).await;
+        assert!(!completion_labels(&wrong).contains(&"Run"), "wrong record");
     }
     client.shutdown().await;
 }

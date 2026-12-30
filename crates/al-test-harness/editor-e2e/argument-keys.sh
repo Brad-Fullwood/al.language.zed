@@ -108,6 +108,12 @@ replace_value newcall 'CheckFlag(' 'InvoiceReady' 'this.IsS' 'this.IsShipmentRea
 replace_value retain 'CheckFlag(this.' 'IsDelayed' IsS IsShipmentReady '());'
 replace_value trivia 'CheckFlag(this.' 'IsDelayed' IsS IsShipmentReady ' /* existing list */ ());'
 replace_value quoted 'CheckFlag(' 'DeliveryAllowed' 'this."Mee' 'this."Meets ""Ready"" Criteria"()'
+# Only replace the name. Each accepted call must consume the argument
+# already in the file, including comments, without adding another ().
+replace_value textarg 'CheckFlag(' Confirm this.IsS this.IsShipmentAddress '(CaptionText));'
+replace_value boolarg 'CheckFlag(' not this.IsS this.IsShipmentLate '(this.IsDelayed()));'
+replace_value namedarg 'CheckFlag(' Confirm IsShip IsShipmentAddress '(/* destination */ CaptionText));'
+replace_value localarg 'CheckFlag(' not IsShip IsShipmentLate '(InvoiceReady));'
     ;;
 *) echo "Unsupported argument fixture $OPEN_FILE" >&2; exit 1 ;;
 esac

@@ -37,7 +37,7 @@ pub(crate) struct CompletionCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompletionCandidateKind {
     Variable,
-    Method { requires_arguments: bool },
+    Method { accepts_call: bool },
     Field,
     EnumMember,
 }
@@ -205,7 +205,7 @@ pub(crate) fn completion_items_for_receiver(
     workspace: &Workspace,
     receiver: &ResolvedType,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, None, MemberList::Instance)
+    member_items(workspace, receiver, None, MemberList::Instance, |_| true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,7 +231,25 @@ pub(crate) fn field_items(
     receiver: &ResolvedType,
     caller: (&url::Url, Position),
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, Some(caller), MemberList::Fields)
+    member_items(
+        workspace,
+        receiver,
+        Some(caller),
+        MemberList::Fields,
+        |_| true,
+    )
+}
+
+/// Match against declarations while they are available. Re-resolving by
+/// label here loses overloads and repeats the whole receiver lookup.
+#[derive(Clone, Copy)]
+pub(crate) enum Callable<'a> {
+    Source(
+        &'a al_syntax::SyntaxDocumentSymbol,
+        Option<tree_sitter::Node<'a>>,
+    ),
+    Package(&'a al_symbols::MethodSymbol),
+    Builtin(super::globals::Function<'a>),
 }
 
 pub(crate) fn member_items(
@@ -239,6 +257,7 @@ pub(crate) fn member_items(
     receiver: &ResolvedType,
     caller: Option<(&url::Url, Position)>,
     list: MemberList,
+    accepts: impl Fn(Callable<'_>) -> bool,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
     let fields_only = list == MemberList::Fields;
     tracing::debug!(
@@ -305,9 +324,7 @@ pub(crate) fn member_items(
                 items.push(CompletionCandidate {
                     label: child.name.clone(),
                     kind: CompletionCandidateKind::Method {
-                        requires_arguments: declaration
-                            .and_then(super::calls::parameter_counts)
-                            .is_some_and(|counts| *counts.start() != 0),
+                        accepts_call: accepts(Callable::Source(child, declaration)),
                     },
                     detail: child.detail.as_ref().map(|detail| {
                         // Workspace signatures reflect the written declaration.
@@ -348,7 +365,7 @@ pub(crate) fn member_items(
                 items.push(CompletionCandidate {
                     label: method.name.clone(),
                     kind: CompletionCandidateKind::Method {
-                        requires_arguments: !method.parameters.is_empty(),
+                        accepts_call: accepts(Callable::Package(method)),
                     },
                     detail: Some(format_method_signature(
                         method.name.as_str(),
@@ -428,7 +445,9 @@ pub(crate) fn member_items(
             items.push(CompletionCandidate {
                 label: method.name.clone(),
                 kind: CompletionCandidateKind::Method {
-                    requires_arguments: method.parameters.iter().any(|p| !p.is_optional),
+                    accepts_call: accepts(Callable::Builtin(super::globals::Function::Compiler(
+                        &method,
+                    ))),
                 },
                 detail: Some(format_builtin_signature(&method)),
                 documentation: if method.documentation.is_empty() {
@@ -456,9 +475,7 @@ pub(crate) fn member_items(
             builtin_count += 1;
             items.push(CompletionCandidate {
                 label: name.clone(),
-                kind: CompletionCandidateKind::Method {
-                    requires_arguments: false,
-                },
+                kind: CompletionCandidateKind::Method { accepts_call: true },
                 detail: Some("Record method".to_string()),
                 documentation: None,
                 insert_text: None,

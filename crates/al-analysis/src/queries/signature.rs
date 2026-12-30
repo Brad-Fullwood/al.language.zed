@@ -305,15 +305,28 @@ pub(super) fn global_signatures(
     active: u32,
 ) -> Vec<SignatureInfo> {
     resolution::globals::named(builtins, site.target(), name)
-        .map(|function| match function {
-            resolution::globals::Function::Compiler(method) => {
-                builtin_signature_info("", method, active)
-            }
-            resolution::globals::Function::Documented(function) => {
-                documented_signature(function, active)
-            }
-        })
+        .map(|function| builtin_signature(function, active))
         .collect()
+}
+
+fn builtin_signature(function: resolution::globals::Function<'_>, active: u32) -> SignatureInfo {
+    match function {
+        resolution::globals::Function::Compiler(method) => {
+            builtin_signature_info("", method, active)
+        }
+        resolution::globals::Function::Documented(function) => {
+            documented_signature(function, active)
+        }
+    }
+}
+
+pub(super) fn for_candidate(method: resolution::completion::Callable<'_>) -> SignatureInfo {
+    use resolution::completion::Callable;
+    match method {
+        Callable::Source(child, declaration) => source_signature(child, declaration, 0),
+        Callable::Package(method) => build_signature_info_from_method(method, 0),
+        Callable::Builtin(method) => builtin_signature(method, 0),
+    }
 }
 
 fn documented_signature(

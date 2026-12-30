@@ -187,11 +187,17 @@ fn expression_items(
                     workspace, uri, &file_text, &tree, position,
                 );
                 if let Some((receiver, list)) = site.completion_receiver()? {
+                    let edit =
+                        al_syntax::context::prefix_at(site.text, position.line, position.character)
+                            .and_then(|prefix| {
+                                super::call_context::ValueEdit::at(site.text, prefix.len())
+                            });
                     let mut lsp_items = resolution::completion::member_items(
                         workspace,
                         &receiver,
                         Some((uri, position)),
                         list,
+                        site.accepts_edit(edit.as_ref()),
                     )?;
                     // Code[20] has no instance members in the AL catalogue.
                     // A semantic lookup returns the same empty set, but
@@ -210,9 +216,11 @@ fn expression_items(
                         }
                     }
                     if !lsp_items.is_empty() {
-                        if let Some(mut filtered) =
-                            super::argument_completions::member_value_items(&site, &lsp_items)?
-                        {
+                        if let Some(mut filtered) = super::argument_completions::member_value_items(
+                            &site,
+                            edit.as_ref(),
+                            &lsp_items,
+                        )? {
                             finalize_completion_items(&mut filtered);
                             return Ok(Some(filtered));
                         }
@@ -1196,16 +1204,11 @@ mod tests {
             (K::Variable, CompletionKind::Variable),
             (
                 K::Method {
-                    requires_arguments: true,
+                    accepts_call: false,
                 },
                 CompletionKind::Method,
             ),
-            (
-                K::Method {
-                    requires_arguments: false,
-                },
-                CompletionKind::Method,
-            ),
+            (K::Method { accepts_call: true }, CompletionKind::Method),
             (K::Field, CompletionKind::Field),
             (K::EnumMember, CompletionKind::EnumMember),
         ];
@@ -1227,7 +1230,7 @@ mod tests {
         let cand = resolution::CompletionCandidate {
             label: "Foo".to_string(),
             kind: resolution::CompletionCandidateKind::Method {
-                requires_arguments: true,
+                accepts_call: false,
             },
             detail: Some("(A: Text)".to_string()),
             documentation: Some("docs".to_string()),
