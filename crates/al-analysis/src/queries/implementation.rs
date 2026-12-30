@@ -13,7 +13,7 @@ use url::Url;
 use super::{Location, Position, Range};
 use al_workspace::Workspace;
 
-/// On a declared table field, return direct writers from the indexed workspace.
+/// On a table field declaration or a bound record field use, return direct writers from the indexed workspace.
 /// Otherwise find all codeunits implementing the interface at `position`.
 ///
 /// `None` means the document is not loaded or `position` is not on a name;
@@ -32,9 +32,10 @@ pub fn find_implementations(
     let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
     let node = al_syntax::find_node_at_position(&tree, &text, position.into())?;
     if let Some(mut writers) =
-        super::references::journey::field_writers(workspace, uri, &text, node, position)
+        super::references::journey::field_writers(workspace, uri, &text, &tree, node, position)
     {
         sort_locations(&mut writers);
+        writers.dedup_by(|a, b| a.uri == b.uri && a.range == b.range);
         return Some(writers);
     }
     let interface_name = super::node_clean_name(node, text.as_bytes())?;
@@ -988,6 +989,144 @@ tableextension 50104 Foreign extends Purchasing.Demo { fields { field(50104; "Co
         // Re-index an unsaved edit. None of these files exists on disk.
         open(&ws, "Writer", "codeunit 50102 Writer {}");
         assert_eq!(query(), [(subscriber, range(4, 19))]);
+    }
+
+    #[test]
+    fn usage_selects_only_its_record_and_follows_unsaved_edits() {
+        let ws = Workspace::new();
+        let source = |table: &str| {
+            format!(
+                r#"codeunit 50102 Reader {{
+    procedure ReadIt()
+    var
+        D: Record {table};
+    begin
+        Message('🚚'); Message(D."Route Code");
+        D.SetRange("Route Code", 'AIR');
+    end;
+}}"#
+            )
+        };
+        let reader = open(&ws, "Reader", &source("Demo"));
+        let query = |line, character| {
+            find_implementations(&ws, &reader, Position { line, character })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|l| (l.uri, l.range))
+                .collect::<Vec<_>>()
+        };
+        for (id, name) in [(50100, "Demo"), (50101, "Other")] {
+            ws.file_index.add_file(
+                format!("/proj/{name}.al").into(),
+                format!(
+                    r#"table {id} {name} {{ fields {{ field(1; "Route Code"; Code[20]) {{}} }} }}"#
+                ),
+            );
+        }
+        let writer = open(
+            &ws,
+            "Writer",
+            r#"codeunit 50103 Writer {
+    procedure WriteIt(D: Record Demo; O: Record Other)
+    begin
+        Message('🚚'); D."Route Code" := 'A';
+        O."Route Code" := 'B';
+        D.Validate("Route Code", 'C');
+    end;
+}"#,
+        );
+        let hit = |line, character| {
+            (
+                writer.clone(),
+                Range {
+                    start: Position { line, character },
+                    end: Position {
+                        line,
+                        character: character + 12,
+                    },
+                },
+            )
+        };
+        let demo = [hit(3, 25), hit(5, 19)];
+        for col in [33, 39, 44] {
+            assert_eq!(query(5, col), demo);
+        }
+        assert_eq!(query(6, 23), demo);
+        for col in [31, 32, 45, 46] {
+            assert!(query(5, col).is_empty(), "column {col}");
+        }
+        open(&ws, "Reader", &source("Other"));
+        assert_eq!(query(5, 39), [hit(4, 10)]);
+        open(&ws, "Writer", "codeunit 50103 Writer {}");
+        assert!(query(5, 39).is_empty());
+    }
+
+    #[test]
+    fn record_usage_requires_a_unique_field_even_with_a_matching_interface() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Table",
+            r#"table 50100 Demo {
+    fields { field(1; Hook; Integer) {} }
+    procedure CheckIt()
+    begin
+        Message(Format(Rec.Hook));
+        Rec.Hook := 1;
+    end;
+}"#,
+        );
+        open(&ws, "Hook", "interface Hook {}");
+        open(&ws, "Impl", "codeunit 50103 Impl implements Hook {}");
+        let reader = open(
+            &ws,
+            "Reader",
+            r#"codeunit 50104 Reader {
+    procedure CheckIt(R: RecordRef; D: Record Demo)
+    begin
+        Missing.Hook := 1;
+        R.Field(1).Hook := 2;
+        D.Hook(); // D.Hook
+        D.Hook := 3;
+    end;
+}"#,
+        );
+        let hits = |uri: &Url, line, character| {
+            find_implementations(&ws, uri, Position { line, character }).unwrap_or_default()
+        };
+        for (line, col) in [(3, 17), (4, 20), (5, 11), (5, 24)] {
+            assert!(hits(&reader, line, col).is_empty(), "line {line}");
+        }
+        let rec = || hits(&table, 4, 29);
+        let direct = || hits(&reader, 6, 11);
+        let page = open(
+            &ws,
+            "Page",
+            r#"page 50106 DemoPage {
+    SourceTable = Demo;
+    trigger OnOpenPage()
+    begin
+        Missing.Validate(Hook, 1);
+        Message(Format(Rec.Hook));
+    end;
+}"#,
+        );
+        assert!(hits(&page, 4, 26).is_empty());
+        for result in [rec(), direct(), hits(&page, 5, 29)] {
+            assert_eq!(result.len(), 2);
+            assert_eq!(result[0].uri, reader);
+            assert_eq!(result[0].range.start.line, 6);
+            assert_eq!(result[1].uri, table);
+            assert_eq!(result[1].range.start.line, 5);
+        }
+        for conflict in [
+            "tableextension 50105 Extra extends Demo { fields { field(50105; Hook; Integer) {} } }",
+            "table 50105 Demo { fields { field(1; Hook; Integer) {} } }",
+        ] {
+            open(&ws, "Conflict", conflict);
+            assert!(rec().is_empty());
+            assert!(direct().is_empty());
+        }
     }
 
     #[test]

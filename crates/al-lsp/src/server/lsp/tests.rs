@@ -1675,6 +1675,45 @@ mod implementation_capability_tests {
     use super::*;
 
     #[tokio::test]
+    async fn native_lsp_finds_writers_from_a_record_read() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        server
+            .workspace_init_state
+            .send_replace(WorkspaceInitState::Ready);
+        server.workspace.file_index.add_file(
+            "/proj/Demo.al".into(),
+            "table 50100 Demo { fields { field(1; Code; Code[20]) {} } }".into(),
+        );
+        let uri = Url::parse("file:///proj/Read.al").unwrap();
+        let source = "codeunit 50101 Reader { procedure Run(D: Record Demo) begin\nD.Code := 'A';\nMessage(D.Code);\nend; }";
+        server
+            .workspace
+            .documents
+            .open(uri.clone(), source.into())
+            .unwrap();
+        al_workspace::on_document_change(&server.workspace, &uri, source);
+        let response = server
+            .goto_implementation(GotoImplementationParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(2, 11),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            Some(GotoImplementationResponse::Array(vec![Location::new(
+                uri,
+                Range::new(Position::new(1, 2), Position::new(1, 6))
+            ),]))
+        );
+    }
+
+    #[tokio::test]
     async fn native_lsp_advertises_and_serves_go_to_implementation() {
         let (service, _socket) = LspService::new(AlLsp::new);
         let server = service.inner();

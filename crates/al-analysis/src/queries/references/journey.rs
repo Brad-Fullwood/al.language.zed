@@ -9,7 +9,7 @@ use crate::resolution::{
     workspace_objects::{declared_object, unique_table_field},
 };
 use al_syntax::{
-    binding::{ancestors, section_source, table_name},
+    binding::{ancestors, field_argument, outermost_name, section_source, table_name},
     IdentifierText,
 };
 use serde::Serialize;
@@ -90,7 +90,7 @@ pub fn field_journey(
     let (object, field, start) = selected_field(&text, node, position).ok_or(SELECT)?;
     let table = unique_table(&ws, uri, &text, object, &field)?;
     let mut sites = Vec::new();
-    visit_field_sites(&ws, uri, start, |site| {
+    visit_field_sites(&ws, uri, start, None, |site| {
         if let Some(row) = describe(&ws, &site, &files[site.uri]) {
             sites.push(row);
         }
@@ -126,34 +126,129 @@ pub(crate) fn field_writers(
     ws: &Workspace,
     uri: &Url,
     text: &str,
+    tree: &tree_sitter::Tree,
     node: Node<'_>,
     position: Position,
 ) -> Option<Vec<Location>> {
-    let (object, field, start) = selected_field(text, node, position)?;
-    if unique_table(ws, uri, text, object, &field).is_err() {
-        return Some(Vec::new());
-    }
+    use al_syntax::binding::{is_member_access, is_reference_name};
+
+    let (start, declaration) =
+        if let Some((object, field, start)) = selected_field(text, node, position) {
+            if unique_table(ws, uri, text, object, &field).is_err() {
+                return Some(Vec::new());
+            }
+            (start, None)
+        } else {
+            let name = outermost_name(node);
+            let bytes = text.as_bytes();
+            if !is_reference_name(node, bytes)
+                || !(is_member_access(name)
+                    || field_argument(name, bytes).is_some()
+                    || member_receiver(name, text).is_some())
+            {
+                return None;
+            }
+            let range: crate::queries::Range =
+                al_syntax::ts_range_to_syntax(&name.range(), bytes).into();
+            if position.line != range.start.line
+                || position.character < range.start.character
+                || position.character >= range.end.character
+                || name.parent().is_some_and(|n| {
+                    matches!(
+                        n.kind(),
+                        "member_call_suffix" | "scope_suffix" | "scope_call_suffix"
+                    )
+                })
+            {
+                return Some(Vec::new());
+            }
+            let Some(target) = record_field(ws, uri, text, tree, node, range.start) else {
+                return Some(Vec::new());
+            };
+            (range.start, Some(target))
+        };
     let mut writers = Vec::new();
-    let result = visit_field_sites(ws, uri, start, |site| {
-        if matches!(
-            classified_site(ws, &site),
-            Some((_, _, "assignment" | "validate" | "modifyAll"))
-        ) {
+    let mut found_selection = declaration.is_none();
+    let result = visit_field_sites(ws, uri, start, declaration.as_ref(), |site| {
+        let Some((_, _, kind)) = classified_site(ws, &site) else {
+            return;
+        };
+        // Apply the same scope and dataitem checks to the selected use as
+        // to the writers, including when the cursor is on a read.
+        found_selection |= site.uri == uri && site.range.start == start;
+        if matches!(kind, "assignment" | "validate" | "modifyAll") {
             writers.push(Location {
                 uri: site.uri.clone(),
                 range: site.range,
             });
         }
     });
-    Some(if result.is_ok() { writers } else { Vec::new() })
+    Some(if result.is_ok() && found_selection {
+        writers
+    } else {
+        Vec::new()
+    })
+}
+
+/// Resolve the receiver before starting a workspace search. Definition's
+/// general name fallback can otherwise turn Missing.Code inside a table
+/// into a reference to that table's own Code field.
+fn record_field(
+    ws: &Workspace,
+    uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    node: Node<'_>,
+    start: Position,
+) -> Option<Location> {
+    use crate::resolution::{
+        access_target, members::MemberAccess, AccessTarget, ResolvedMemberKind,
+    };
+    let resolver = al_syntax::TypeResolver::new(tree, text);
+    let AccessTarget::Member {
+        receiver,
+        name,
+        via,
+    } = access_target(ws, uri, text, tree, &resolver, node, start).ok()??
+    else {
+        return None;
+    };
+    if !receiver.type_name.is_identifier("Record") || receiver.type_subtype.is_none() {
+        return None;
+    }
+    // An unresolved explicit call can fall through to a page's implicit
+    // record. Its argument does not prove a field on that record.
+    if matches!(via, MemberAccess::ScopedField(_))
+        && field_argument(outermost_name(node), text.as_bytes())
+            .and_then(|arg| arg.receiver_text(text.as_bytes()))
+            .is_some()
+    {
+        return None;
+    }
+    let member = via.resolve(ws, uri, &receiver, &name, None, start).ok()??;
+    let ResolvedMemberKind::Field { range: Some(range) } = member.kind else {
+        return None;
+    };
+    let uri = member.uri.unwrap_or_else(|| uri.clone());
+    let (source, parsed) = crate::queries::binding::binding_source(ws, &uri)?;
+    let declaration = al_syntax::find_node_at_position(&parsed, &source, range.start.into())?;
+    let (object, field, pos) = selected_field(&source, declaration, range.start)?;
+    if pos != range.start || !field.is_identifier(&name) {
+        return None;
+    }
+    unique_table(ws, &uri, &source, object, &field).ok()?;
+    Some(Location { uri, range })
 }
 
 fn visit_field_sites(
     ws: &Workspace,
     uri: &Url,
     start: Position,
+    declaration: Option<&Location>,
     mut emit: impl FnMut(BoundOccurrence<'_>),
 ) -> Result<(), String> {
+    // Search from the open usage even when its table is only in the file index.
+    let (target, pos) = declaration.map_or((uri, start), |loc| (&loc.uri, loc.range.start));
     let mut found_declaration = false;
     visit_occurrences(
         ws,
@@ -162,7 +257,7 @@ fn visit_field_sites(
         SearchScope::Workspace { scope_locals: true },
         || false,
         |site| {
-            found_declaration |= site.declaration && site.uri == uri && site.range.start == start;
+            found_declaration |= site.declaration && site.uri == target && site.range.start == pos;
             emit(site);
         },
     )
@@ -338,9 +433,9 @@ fn classify(
 // original qualified header before accepting that match in an offline set.
 fn known_dataitem(ws: &Workspace, site: &BoundOccurrence<'_>, node: Node<'_>) -> bool {
     let bytes = site.text.as_bytes();
-    let name = al_syntax::binding::outermost_name(node);
+    let name = outermost_name(node);
     let receiver = member_receiver(name, site.text).or_else(|| {
-        al_syntax::binding::field_argument(name, bytes)?;
+        field_argument(name, bytes)?;
         let args = ancestors(name).find(|n| n.kind() == "argument_list")?;
         member_receiver(args.parent()?.child_by_field_name("member")?, site.text)
     });
