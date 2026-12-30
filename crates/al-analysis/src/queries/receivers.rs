@@ -6,6 +6,7 @@ use super::signature;
 use crate::resolution::{
     access_path::{self, Receiver},
     calls::ProcedureLookup,
+    completion::MemberList,
     members,
     type_text::{parse_type_expr, split_array_element},
     ResolvedMemberKind, ResolvedType,
@@ -18,17 +19,22 @@ use tree_sitter::Node;
 type Resolved = Result<Option<ResolvedType>, WorkspaceStateError>;
 
 impl CallContext<'_> {
-    pub(super) fn completion_receiver(&self) -> Resolved {
+    pub(super) fn completion_receiver(
+        &self,
+    ) -> Result<Option<(ResolvedType, MemberList)>, WorkspaceStateError> {
         if let Some(receiver) =
             access_path::completion_receiver(self.tree, self.text, self.position, &self.resolver)
         {
-            return self.resolve_chain(receiver);
+            let list = MemberList::for_receiver(receiver.text(self.text).unwrap_or_default());
+            return Ok(self.resolve_chain(receiver)?.map(|ty| (ty, list)));
         }
         // The flat legacy grammar and some incomplete edits have no postfix.
         let Some((expr, _)) = access_path::receiver_chain_before(self.text, self.position) else {
             return Ok(None);
         };
-        self.resolve_text(&expr)
+        Ok(self
+            .resolve_text(&expr)?
+            .map(|ty| (ty, MemberList::for_receiver(&expr))))
     }
 
     pub(super) fn resolve_text(&self, expr: &str) -> Resolved {
@@ -97,7 +103,7 @@ impl CallContext<'_> {
             return Ok(None);
         };
         let mut writable = false;
-        for suffix in parts {
+        for (index, suffix) in parts.enumerate() {
             if suffix.kind() == "index_suffix" {
                 let Some((_, element)) = split_array_element(&ty.type_name) else {
                     return Ok(None);
@@ -113,7 +119,13 @@ impl CallContext<'_> {
                 return Ok(None);
             };
             if suffix.kind() == "member_call_suffix" {
-                let Some(help) = signature::receiver_signatures(self, &ty, &name, 0) else {
+                let on_this = index == 0
+                    && self
+                        .text
+                        .get(value.byte_range())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("this"));
+                let Some(help) = signature::receiver_signatures(self, &ty, &name, 0, !on_this)
+                else {
                     return Ok(None);
                 };
                 let Some(next) = self.call_result(Some(suffix), &help.signatures) else {

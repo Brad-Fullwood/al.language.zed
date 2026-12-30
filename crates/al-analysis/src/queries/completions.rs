@@ -186,11 +186,12 @@ fn expression_items(
                 let site = super::call_context::CallContext::new(
                     workspace, uri, &file_text, &tree, position,
                 );
-                if let Some(receiver) = site.completion_receiver()? {
-                    let mut lsp_items = resolution::completion::completion_items_at(
+                if let Some((receiver, list)) = site.completion_receiver()? {
+                    let mut lsp_items = resolution::completion::member_items(
                         workspace,
                         &receiver,
                         Some((uri, position)),
+                        list,
                     )?;
                     // Code[20] has no instance members in the AL catalogue.
                     // A semantic lookup returns the same empty set, but

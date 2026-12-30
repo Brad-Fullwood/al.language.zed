@@ -205,15 +205,24 @@ pub(crate) fn completion_items_for_receiver(
     workspace: &Workspace,
     receiver: &ResolvedType,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    completion_items_at(workspace, receiver, None)
+    member_items(workspace, receiver, None, MemberList::Instance)
 }
 
-pub(crate) fn completion_items_at(
-    workspace: &Workspace,
-    receiver: &ResolvedType,
-    caller: Option<(&url::Url, Position)>,
-) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, caller, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberList {
+    Fields,
+    Instance,
+    This,
+}
+
+impl MemberList {
+    pub(crate) fn for_receiver(expr: &str) -> Self {
+        if expr.trim().eq_ignore_ascii_case("this") {
+            Self::This
+        } else {
+            Self::Instance
+        }
+    }
 }
 
 /// Field designators never need method documentation or compiler metadata.
@@ -222,15 +231,16 @@ pub(crate) fn field_items(
     receiver: &ResolvedType,
     caller: (&url::Url, Position),
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, Some(caller), true)
+    member_items(workspace, receiver, Some(caller), MemberList::Fields)
 }
 
-fn member_items(
+pub(crate) fn member_items(
     workspace: &Workspace,
     receiver: &ResolvedType,
     caller: Option<(&url::Url, Position)>,
-    fields_only: bool,
+    list: MemberList,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
+    let fields_only = list == MemberList::Fields;
     tracing::debug!(
         receiver = %receiver.type_name,
         receiver_subtype = ?receiver.type_subtype,
@@ -245,7 +255,7 @@ fn member_items(
     let mut builtin_count = 0usize;
 
     if let Some(subtype) = receiver.type_subtype.as_deref() {
-        visit_receiver_sources(workspace, receiver, caller, |source| {
+        visit_receiver_sources(workspace, receiver, caller, |mut source| {
             if receiver.type_name.eq_ignore_ascii_case("Record") {
                 let within = source.range.start_byte..source.range.end_byte;
                 let fields = workspace_field_items_where(source.text, source.tree, |node| {
@@ -257,6 +267,9 @@ fn member_items(
             if fields_only {
                 return;
             }
+            // A variable of the current object's type, even Rec, is a
+            // separate receiver. Only this. can name private members.
+            source.external |= list != MemberList::This;
             let lines = al_syntax::SourceLines::new(source.text.as_bytes());
             if !source.external {
                 let resolver = al_syntax::TypeResolver::new(source.tree, source.text);
@@ -380,6 +393,30 @@ fn member_items(
     if fields_only {
         quote_member_names(&mut items);
         return Ok(items);
+    }
+
+    if workspace_vars != 0 && receiver.type_name.eq_ignore_ascii_case("Record") {
+        // A global and a field can share a name, but this.Name then
+        // gives AL0275. Rec.Name still binds the field unambiguously.
+        let globals: std::collections::HashSet<_> = items
+            .iter()
+            .filter(|item| item.kind == CompletionCandidateKind::Variable)
+            .map(|item| item.label.identifier_key())
+            .collect();
+        let ambiguous: std::collections::HashSet<_> = items
+            .iter()
+            .filter(|item| item.kind == CompletionCandidateKind::Field)
+            .map(|item| item.label.identifier_key())
+            .filter(|name| globals.contains(name))
+            .collect();
+        if !ambiguous.is_empty() {
+            items.retain(|item| {
+                !matches!(
+                    item.kind,
+                    CompletionCandidateKind::Variable | CompletionCandidateKind::Field
+                ) || !ambiguous.contains(&item.label.identifier_key())
+            });
+        }
     }
 
     let cache = workspace

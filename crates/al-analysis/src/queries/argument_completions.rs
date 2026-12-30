@@ -2234,6 +2234,79 @@ page 50100 "Customer Card" {{
     }
 
     #[test]
+    fn only_this_can_reach_globals_and_local_procedures_on_the_same_object() {
+        let ws = Workspace::new();
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
+        let menu = |call: &str| {
+            let text = format!(
+                r#"table 50102 "Route Plan" {{
+                    fields {{
+                        field(1; Code; Code[20]) {{ }}
+                        field(2; Status; Option) {{ OptionMembers = Auto,"In Transit"; }}
+                    }}
+                    local procedure IsPending(): Boolean begin exit(false); end;
+                    internal procedure IsInHouse(): Boolean begin exit(true); end;
+                    procedure IsAvailable(): Boolean begin exit(true); end;
+                    local procedure ReadRow(): Record "Route Plan" begin exit(Rec); end;
+                    local procedure Enabled(Ok: Boolean) begin end;
+                    procedure Check()
+                    var Other: Record "Route Plan"; Flag: Boolean;
+                    begin
+                        {call};
+                    end;
+                    var AllowEdit: Boolean; Code: Boolean; Status: Option Standard,Deferred;
+                }}"#
+            );
+            ws.file_index
+                .add_file("/test/calls.al".into(), text.replace('|', ""));
+            complete_source(&ws, &text)
+        };
+        // The platform also supplies valid Boolean methods such as IsEmpty.
+        let table_values = |expr: &str| {
+            let mut items = menu(expr);
+            items.retain(|item| {
+                item.kind != CompletionKind::Method
+                    || !al_syntax::language_data::is_record_method(&item.label)
+            });
+            items
+        };
+        for owner in ["Rec", "xRec", "Other", "ReadRow()", "this.ReadRow()"] {
+            let menu_items = menu(&format!("{owner}.|"));
+            let all = labels(&menu_items);
+            for name in ["IsAvailable", "IsInHouse", "Status", "Code"] {
+                assert!(all.contains(&name), "{owner} missing {name}");
+            }
+            for name in ["IsPending", "Enabled", "ReadRow", "AllowEdit"] {
+                assert!(!all.contains(&name), "{owner} leaked {name}");
+            }
+            for expr in [format!("Enabled({owner}.|)"), format!("Flag := {owner}.|")] {
+                let values = menu(&expr);
+                let names = labels(&values);
+                assert!(names.contains(&"IsEmpty"), "{expr}");
+                assert!(!names.contains(&"DeleteAll"), "{expr}");
+                assert_eq!(
+                    labels(&table_values(&expr)),
+                    ["IsAvailable", "IsInHouse"],
+                    "{expr}"
+                );
+            }
+        }
+        for call in ["Enabled(this.|)", "Flag := THIS.|"] {
+            assert_eq!(
+                labels(&table_values(call)),
+                ["AllowEdit", "IsAvailable", "IsInHouse", "IsPending"],
+                "{call}"
+            );
+        }
+        let items = menu("this.|");
+        // The compiler reports AL0275 when this. names both a global and a field.
+        assert!(!labels(&items).contains(&"Code"));
+        assert!(!labels(&items).contains(&"Status"));
+        assert!(labels(&items).contains(&"Enabled"));
+    }
+
+    #[test]
     fn page_field_values_respect_implicit_with_and_local_shadowing() {
         use crate::resolution::test_support::{enum_entry, enum_value, field, table_entry};
         let ws = Workspace::new();

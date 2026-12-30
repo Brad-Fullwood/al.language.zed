@@ -262,7 +262,7 @@ pub(super) fn help_at(
     }
     match target {
         CallTarget::Member(receiver, _) => {
-            return receiver_signatures(site, &receiver, &name, active)
+            return receiver_signatures(site, &receiver, &name, active, true)
         }
         CallTarget::Unknown => return None,
         CallTarget::Local => {}
@@ -413,6 +413,7 @@ pub(super) fn receiver_signatures(
     receiver: &resolution::ResolvedType,
     name: &str,
     active: u32,
+    public_only: bool,
 ) -> Option<SignatureHelpResult> {
     let workspace = site.workspace;
     let signatures = declared_signatures(
@@ -422,7 +423,7 @@ pub(super) fn receiver_signatures(
         receiver,
         name,
         active,
-        false,
+        public_only,
     );
     if let Some(result) = help_for(signatures, active) {
         return Some(result);
