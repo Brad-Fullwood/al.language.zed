@@ -1890,14 +1890,15 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     on_document_edit(workspace, uri, text, None);
 }
 
-/// Publish an edit with a parse captured before the document store changed.
+/// Publish an edit and report whether other files may need rebinding.
+/// Use the parse captured before the document store changed.
 /// Keep the generation write guard from capture through publication.
 pub fn on_document_edit(
     workspace: &Workspace,
     uri: &url::Url,
     text: &str,
     previous: Option<PreviousParse>,
-) {
+) -> al_syntax::parser::EditScope {
     let symbols = uri
         .to_file_path()
         .map(|path| {
@@ -1910,11 +1911,11 @@ pub fn on_document_edit(
         .set_preprocessor_symbols(uri, symbols.clone());
     // The external scanner does not store app.json symbols in the tree.
     let previous = previous.filter(|old| old.symbols == symbols);
-    let tree = match previous {
+    let (tree, scope) = match previous {
         Some(old) => {
-            al_syntax::AlParser::parse_editor_tree(text, &symbols, Some((&old.text, old.tree)))
+            al_syntax::AlParser::parse_editor_edit(text, &symbols, Some((&old.text, old.tree)))
         }
-        None => al_syntax::AlParser::parse_editor_tree(text, &symbols, None),
+        None => al_syntax::AlParser::parse_editor_edit(text, &symbols, None),
     };
 
     let version = workspace.documents.get_version(uri).unwrap_or(0);
@@ -1927,7 +1928,7 @@ pub fn on_document_edit(
             // A package source file stays out of the workspace file index, so
             // the workspace and its graphs are unchanged.
             workspace.mark_generation_changed();
-            return;
+            return scope;
         }
         let previous_identity = file_object_identities(workspace, &path);
         let prev_procs: std::collections::HashSet<String> = workspace
@@ -1986,6 +1987,11 @@ pub fn on_document_edit(
         }
     }
     workspace.mark_generation_changed();
+    if topology_change {
+        al_syntax::parser::EditScope::Declarations
+    } else {
+        scope
+    }
 }
 
 /// Scan the `.al` files under `root`. The walk and the reads are synchronous,

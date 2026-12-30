@@ -55,6 +55,51 @@ async fn unchanged_configuration_keeps_results_and_schedules_no_pass() {
     assert!(server.project_semantic_task.lock().await.is_none());
 }
 
+/// A trigger changes when we check a file, not the meaning of a finding.
+/// Dropping the published URIs would blank the Problems panel until the next pass.
+#[tokio::test]
+async fn changing_the_trigger_keeps_closed_file_reports_until_the_recheck() {
+    let (service, socket) = ready_server();
+    drain(socket);
+    let server = service.inner();
+    let uri = Url::parse("file:///project/Unopened.al").unwrap();
+    server
+        .workspace_diagnostic_uris
+        .lock()
+        .await
+        .insert(uri.clone());
+    server.semantic_diagnostic_cache.lock().await.insert(
+        uri.clone(),
+        diagnostics::CachedSemanticDiagnostics {
+            diagnostics: vec![Diagnostic::default()],
+            compiled_buffer: None,
+            deferred: None,
+        },
+    );
+    let permit = server.project_semantic_running.lock().await;
+    for trigger in ["onSave", "continuous"] {
+        server
+            .did_change_configuration(DidChangeConfigurationParams {
+                settings: serde_json::json!({"al": {"diagnosticsTrigger": trigger}}),
+            })
+            .await;
+        assert!(
+            server.workspace_diagnostic_uris.lock().await.contains(&uri),
+            "{trigger}"
+        );
+        assert_eq!(
+            server.semantic_diagnostic_cache.lock().await[&uri]
+                .diagnostics
+                .len(),
+            1
+        );
+        let scheduled = server.project_semantic_task.lock().await.take().unwrap();
+        assert_eq!(scheduled.pass, ProjectPass::Refresh);
+        scheduled.handle.abort();
+    }
+    drop(permit);
+}
+
 /// A changed setting still drops the compiler results and schedules a pass.
 #[tokio::test]
 async fn changed_configuration_drops_results_and_schedules_a_pass() {

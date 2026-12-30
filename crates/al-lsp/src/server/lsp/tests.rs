@@ -718,6 +718,51 @@ mod project_semantic_schedule_tests {
         server.shutdown().await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_project_pass_tracks_the_last_key_but_yields_to_a_refresh() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let permit = server.project_semantic_running.lock().await;
+        let edit = |compiler| {
+            server.queue_project_check(PROJECT_EDIT_DEBOUNCE, ProjectChange::Edit { compiler })
+        };
+        let current = || async {
+            let slot = server.project_semantic_task.lock().await;
+            let task = slot.as_ref().unwrap();
+            (task.pass, task.handle.id())
+        };
+        edit(false).await;
+        assert_eq!(current().await.0, ProjectPass::Native);
+        edit(true).await;
+        let rename = current().await;
+        assert_eq!(rename.0, ProjectPass::Idle);
+        tokio::task::yield_now().await;
+        tokio::time::advance(PROJECT_EDIT_DEBOUNCE).await;
+        // The compiler is occupied. Until the task can claim its inputs
+        // another key supersedes it, even if only the body changed.
+        edit(false).await;
+        let body = current().await;
+        assert_eq!(body.0, ProjectPass::Idle);
+        assert_ne!(body.1, rename.1);
+        server
+            .schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
+            .await;
+        let refresh = current().await;
+        assert_eq!(refresh.0, ProjectPass::Refresh);
+        edit(true).await;
+        server.cancel_pending_edits().await;
+        assert_eq!(current().await, refresh);
+        server
+            .project_semantic_task
+            .lock()
+            .await
+            .take()
+            .unwrap()
+            .handle
+            .abort();
+        drop(permit);
+    }
+
     /// The running slot can be held for seconds by startup. An intervening
     /// watcher or another save must carry every file into the next pass.
     #[tokio::test]
@@ -767,7 +812,7 @@ mod project_semantic_schedule_tests {
             let slot = server.project_semantic_task.lock().await;
             let check = slot.as_ref().unwrap();
             let saves = check.pending.as_ref().expect("running permit still held");
-            assert!(check.disk_changed);
+            assert_eq!(check.pass, ProjectPass::Disk);
             assert_eq!(saves.len(), 2);
             for (uri, text, version) in [&a, &b] {
                 let (buffer, saved_version) = &saves[uri];
@@ -777,6 +822,24 @@ mod project_semantic_schedule_tests {
             check.handle.abort_handle()
         };
         assert_ne!(first.id(), second.id());
+        server
+            .queue_project_check(
+                PROJECT_EDIT_DEBOUNCE,
+                ProjectChange::Edit { compiler: true },
+            )
+            .await;
+        assert_eq!(
+            server
+                .project_semantic_task
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .handle
+                .id(),
+            second.id(),
+            "typing must not postpone a pending Save All"
+        );
         // With code analysis disabled, the file-level fallback still runs
         // and the project task ends without a compiler or any test sleeps.
         server

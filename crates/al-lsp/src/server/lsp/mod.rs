@@ -50,6 +50,10 @@ const PROJECT_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_mil
 /// Changes to settings or to the open file set can arrive over a longer burst.
 const PROJECT_SEMANTIC_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Local checks keep the edited tab responsive. Give a burst of typing
+/// longer to settle before checking its callers in other files.
+const PROJECT_EDIT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Debounce delay for the whole-workspace republish used by
 /// `diagnosticsScope: "project"`.
 ///
@@ -287,10 +291,27 @@ impl AlLsp {
 // while another compilation is in progress. Versions can repeat on reopen.
 type SavedFiles = std::collections::HashMap<Url, (std::sync::Weak<String>, i32)>;
 
+fn is_project_source(uri: &Url) -> bool {
+    uri.to_file_path().is_ok_and(|path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("al"))
+            && !al_workspace::is_virtual_package_file(&path)
+    })
+}
+
 enum ProjectChange {
+    Edit { compiler: bool },
     Refresh,
     Disk,
     Save(Url, Arc<String>, i32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectPass {
+    Native,
+    Idle,
+    Refresh,
+    Disk,
 }
 
 pub(crate) struct ScheduledProjectAnalysis {
@@ -298,7 +319,7 @@ pub(crate) struct ScheduledProjectAnalysis {
     // Taken atomically under project_semantic_task when the pass starts.
     // Until then a newer notification inherits every outstanding save.
     pending: Option<SavedFiles>,
-    disk_changed: bool,
+    pass: ProjectPass,
 }
 
 impl AlLsp {
@@ -308,32 +329,70 @@ impl AlLsp {
     }
 
     async fn queue_project_check(&self, delay: std::time::Duration, change: ProjectChange) {
+        use ProjectPass::{Disk, Idle, Native, Refresh};
+
         let mut slot = self.project_semantic_task.lock().await;
-        let (mut pending, previous_disk_change) = slot
+        let pending_pass = slot
+            .as_ref()
+            .filter(|check| check.pending.is_some())
+            .map(|check| check.pass);
+        // Saves, watchers and settings already take the latest buffers
+        // when they claim the slot. A keystroke must not postpone them.
+        // Remember a public rename if a body edit follows in the same burst.
+        let pass = match change {
+            ProjectChange::Edit { compiler } => match pending_pass {
+                Some(Disk | Refresh) => return,
+                Some(Idle) => Idle,
+                _ if compiler => Idle,
+                _ => Native,
+            },
+            ProjectChange::Refresh if pending_pass != Some(Disk) => Refresh,
+            _ => Disk,
+        };
+        let mut pending = slot
             .take()
             .and_then(|previous| {
                 let saves = previous.pending?;
                 previous.handle.abort();
-                Some((saves, previous.disk_changed))
+                Some(saves)
             })
             .unwrap_or_default();
-        let disk_changed = previous_disk_change || !matches!(change, ProjectChange::Refresh);
         if let ProjectChange::Save(uri, text, version) = change {
             if diagnostics::snapshot_is_current(&self.workspace, &uri, &text, version) {
                 pending.insert(uri, (Arc::downgrade(&text), version));
             }
         }
-        let delay = if disk_changed {
-            delay.min(PROJECT_SAVE_DEBOUNCE)
-        } else {
-            delay
+        let delay = match pass {
+            Native => WORKSPACE_DIAGNOSTICS_DEBOUNCE,
+            Idle | Refresh => delay,
+            Disk => delay.min(PROJECT_SAVE_DEBOUNCE),
         };
         let server = Arc::clone(&self.0);
         let handle = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            if server.session.is_cancelled() {
+                return;
+            }
+            if pass == Native {
+                // Keep this task replaceable so the next edit also stops a
+                // running native walk between files.
+                crate::server::cancel::cancellable(diagnostics::publish_workspace_diagnostics(
+                    &server,
+                ))
+                .await;
+                return;
+            }
             let check = server.run_queued_project_check();
-            if !disk_changed {
-                check.await;
+            if pass != Disk {
+                // A refresh can absorb a pending edit, including in a
+                // workspace without the Microsoft compiler.
+                if !check.await
+                    && !server.session.is_cancelled()
+                    && server.workspace.config.read().await.diagnostics_scope
+                        == al_project::config::DiagnosticsScope::Project
+                {
+                    diagnostics::publish_workspace_diagnostics(&server).await;
+                }
                 return;
             }
 
@@ -358,7 +417,7 @@ impl AlLsp {
         *slot = Some(ScheduledProjectAnalysis {
             handle,
             pending: Some(pending),
-            disk_changed,
+            pass,
         });
     }
 }
@@ -377,7 +436,6 @@ impl AlServer {
     /// Use the same saved-buffer queue and native fallback as a disk change.
     /// A concurrent save keeps its pending files and a running pass can finish.
     pub(super) async fn recheck_after_reindex(self: Arc<Self>) {
-        self.cancel_workspace_diagnostics().await;
         AlLsp(self)
             .queue_project_check(std::time::Duration::ZERO, ProjectChange::Disk)
             .await;
@@ -389,18 +447,26 @@ impl AlServer {
         let _running = self.project_semantic_running.lock().await;
         // An abort can race with acquiring the running permit. Only the
         // task still in the slot can claim its saves and start a pass.
-        let Some(saves) = self
+        let Some((pass, saves)) = self
             .project_semantic_task
             .lock()
             .await
             .as_mut()
             .filter(|check| check.handle.id() == tokio::task::id())
-            .and_then(|check| check.pending.take())
+            .and_then(|check| Some((check.pass, check.pending.take()?)))
         else {
             return true;
         };
         if self.session.is_cancelled() {
             return true;
+        }
+        if pass == ProjectPass::Idle {
+            let config = self.workspace.config.read().await;
+            if config.diagnostics_trigger != al_project::config::DiagnosticsTrigger::Continuous
+                || !diagnostics::project_analysis_enabled(&config)
+            {
+                return true;
+            }
         }
         let published = diagnostics::run_project_semantic_analysis(self, None).await;
         // A missing toolchain or invalid analyzer setting can prevent the
@@ -491,13 +557,7 @@ pub struct AlServer {
     /// The bridge serializes compiler calls. Allow one call to prepare while
     /// another runs, without queuing a project snapshot per open document.
     pub(crate) semantic_slots: tokio::sync::Semaphore,
-    /// Pending workspace-wide (`diagnosticsScope: "project"`) republish.
-    ///
-    /// The whole-workspace pass is inherently global, so it keeps a single slot
-    /// — but on a much longer debounce than the per-file pass, so a typing
-    /// burst no longer recomputes every indexed file per keystroke.
-    pub(crate) workspace_diag_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The pending or running whole-project compiler and analyzer pass.
+    /// One whole-project queue. Compiler passes also publish native diagnostics.
     pub(crate) project_semantic_task: Mutex<Option<ScheduledProjectAnalysis>>,
     /// Held while a whole-project pass runs. A scheduled pass waits for it
     /// before it counts as started.
@@ -632,7 +692,6 @@ impl AlServer {
             root_uri: RwLock::new(None),
             diag_tasks: Mutex::new(std::collections::HashMap::new()),
             semantic_slots: tokio::sync::Semaphore::new(2),
-            workspace_diag_task: Mutex::new(None),
             project_semantic_task: Mutex::new(None),
             project_semantic_running: Arc::new(Mutex::new(())),
             init_task: Mutex::new(None),
@@ -983,48 +1042,14 @@ impl AlServer {
         }
     }
 
-    /// Schedule the debounced whole-workspace diagnostics republish used by
-    /// `diagnosticsScope: "project"`.
-    ///
-    /// Only one is ever pending: the pass is global, and re-arming it on each
-    /// keystroke is exactly what keeps a typing burst from paying O(workspace)
-    /// per pause.
-    async fn schedule_workspace_diagnostics(&self) {
-        // The awaits below run in the spawned task, not under this guard.
-        let mut guard = self.workspace_diag_task.lock().await;
-        if let Some(old) = guard.take() {
-            old.abort();
-        }
-        let workspace = Arc::clone(&self.workspace);
-        let client = self.client.clone();
-        let semantic_diagnostic_cache = Arc::clone(&self.semantic_diagnostic_cache);
-        let workspace_diagnostic_uris = Arc::clone(&self.workspace_diagnostic_uris);
-        let session = self.session.clone();
-        // Under `cancellable`, so the abort a newer keystroke sends stops the
-        // blocking walk of a running pass too.
-        *guard = Some(tokio::spawn(crate::server::cancel::cancellable(
-            async move {
-                tokio::time::sleep(WORKSPACE_DIAGNOSTICS_DEBOUNCE).await;
-                if session.is_cancelled() {
-                    return;
-                }
-                crate::server::diagnostics::publish_workspace_diagnostics_parts(
-                    workspace,
-                    client,
-                    semantic_diagnostic_cache,
-                    workspace_diagnostic_uris,
-                    None,
-                    &session,
-                )
-                .await;
-            },
-        )));
-    }
-
-    /// Cancel a pending project-scope republish (a save or close supersedes it).
-    async fn cancel_workspace_diagnostics(&self) {
-        if let Some(task) = self.workspace_diag_task.lock().await.take() {
-            task.abort();
+    /// Only the delayed edit pass follows the trigger. A save or settings
+    /// change must still reach the editor after switching to onSave.
+    async fn cancel_pending_edits(&self) {
+        let mut slot = self.project_semantic_task.lock().await;
+        if let Some(task) = slot.take_if(|task| {
+            task.pending.is_some() && matches!(task.pass, ProjectPass::Native | ProjectPass::Idle)
+        }) {
+            task.handle.abort();
         }
     }
 }
@@ -1989,7 +2014,6 @@ impl LanguageServer for AlLsp {
         let scope = self.workspace.config.read().await.diagnostics_scope;
         workspace::warn_incomplete_index(&self.workspace, &self.client, &self.init_controls).await;
         if scope == al_project::config::DiagnosticsScope::Project {
-            self.cancel_workspace_diagnostics().await;
             self.queue_project_check(PROJECT_SAVE_DEBOUNCE, ProjectChange::Disk)
                 .await;
         }
@@ -2016,7 +2040,6 @@ impl LanguageServer for AlLsp {
             let mut guard = self.transaction_tasks.lock().await;
             guard.drain().map(|(_, task)| task).collect()
         };
-        let workspace_diagnostics = self.workspace_diag_task.lock().await.take();
         let project_semantic = self
             .project_semantic_task
             .lock()
@@ -2026,7 +2049,6 @@ impl LanguageServer for AlLsp {
         for task in pending_diagnostics
             .into_iter()
             .chain(pending_transactions)
-            .chain(workspace_diagnostics)
             .chain(project_semantic)
         {
             task.abort();
@@ -2192,42 +2214,62 @@ impl LanguageServer for AlLsp {
                 let reindex_workspace = Arc::clone(&self.workspace);
                 let reindex_uri = uri.clone();
                 let reindex_text = Arc::clone(&text_arc);
-                if let Err(error) = tokio::task::spawn_blocking(move || {
+                let edit_scope = match tokio::task::spawn_blocking(move || {
                     al_workspace::on_document_edit(
                         &reindex_workspace,
                         &reindex_uri,
                         &reindex_text,
                         previous,
-                    );
+                    )
                 })
                 .await
                 {
-                    // The index is now behind the document store. Say so
-                    // rather than serving stale results silently.
-                    tracing::error!(uri = %uri, %error, "did_change: re-index worker failed");
-                    drop(generation);
-                    self.client
-                        .show_message(
-                            MessageType::ERROR,
-                            format!(
-                                "AL language server could not re-index {uri} after an edit. \
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        // The index is now behind the document store. Say so
+                        // rather than serving stale results silently.
+                        tracing::error!(uri = %uri, %error, "did_change: re-index worker failed");
+                        drop(generation);
+                        self.client
+                            .show_message(
+                                MessageType::ERROR,
+                                format!(
+                                    "AL language server could not re-index {uri} after an edit. \
                                  Run al.reindex to resynchronize."
-                            ),
-                        )
-                        .await;
-                    return;
-                }
+                                ),
+                            )
+                            .await;
+                        return;
+                    }
+                };
                 // Only schedule per-keystroke diagnostics when trigger is Continuous.
                 // In OnSave mode, diagnostics are deferred to did_save to avoid per-keystroke work.
-                let (trigger, scope) = {
+                let (trigger, scope, batch) = {
                     let config = self.workspace.config.read().await;
-                    (config.diagnostics_trigger, config.diagnostics_scope)
+                    (
+                        config.diagnostics_trigger,
+                        config.diagnostics_scope,
+                        // The Microsoft analyzers have a document pass.
+                        // Custom analyzers may also report a changed call
+                        // in another file when declarations are stable.
+                        diagnostics::project_analysis_enabled(&config)
+                            && (edit_scope == al_syntax::parser::EditScope::Declarations
+                                || config.code_analyzers.iter().any(|analyzer| {
+                                    !al_project::analyzers::is_builtin_analyzer(analyzer)
+                                })),
+                    )
                 };
                 drop(generation);
                 if trigger == al_project::config::DiagnosticsTrigger::Continuous {
                     self.schedule_diagnostics(uri.clone()).await;
                     if scope == al_project::config::DiagnosticsScope::Project {
-                        self.schedule_workspace_diagnostics().await;
+                        let compiler =
+                            cfg!(feature = "semantic") && batch && is_project_source(&uri);
+                        self.queue_project_check(
+                            PROJECT_EDIT_DEBOUNCE,
+                            ProjectChange::Edit { compiler },
+                        )
+                        .await;
                     }
                 } else {
                     // Cancel any lingering debounced task for THIS document from
@@ -2236,7 +2278,7 @@ impl LanguageServer for AlLsp {
                     if let Some(old) = self.diag_tasks.lock().await.remove(&uri) {
                         old.abort();
                     }
-                    self.cancel_workspace_diagnostics().await;
+                    self.cancel_pending_edits().await;
                 }
             }
             Err(error) => {
@@ -2460,16 +2502,8 @@ impl LanguageServer for AlLsp {
                 diagnostics::project_analysis_enabled(&config),
             )
         };
-        if project {
-            self.cancel_workspace_diagnostics().await;
-        }
         if let Some((text, version)) = document {
-            if batch
-                && uri.to_file_path().is_ok_and(|path| {
-                    path.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("al"))
-                })
-            {
+            if batch && is_project_source(&uri) {
                 // Record the save before starting local lint. A slow rule
                 // in just one file must not split Save All into two passes.
                 self.queue_project_check(
@@ -2581,20 +2615,38 @@ impl LanguageServer for AlLsp {
                 }
             };
             if let Some(publication) = publication {
-                let unchanged = {
+                let (same_inputs, trigger_changed) = {
                     let mut config = self.workspace.config.write().await;
                     gate.record(&self.trust_cache);
-                    // Clients send their settings once they start, mostly the
-                    // ones the server already has. The parsed settings are
-                    // compared, so a notification that changes nothing keeps
-                    // the published lists and starts no project pass.
-                    let unchanged = same_settings(&config, &staged_config);
-                    *config = staged_config.clone();
-                    unchanged
+                    // A trigger change affects scheduling only. Compare the
+                    // parsed inputs once, after installing the new trigger.
+                    let trigger_changed =
+                        config.diagnostics_trigger != staged_config.diagnostics_trigger;
+                    config.diagnostics_trigger = staged_config.diagnostics_trigger;
+                    let same_inputs = same_settings(&config, &staged_config);
+                    if !same_inputs {
+                        *config = staged_config.clone();
+                    }
+                    (same_inputs, trigger_changed)
                 };
-                if unchanged {
+                if same_inputs {
                     drop(publication);
-                    tracing::info!("Configuration unchanged");
+                    if !trigger_changed {
+                        tracing::info!("Configuration unchanged");
+                    } else if staged_config.diagnostics_scope
+                        == al_project::config::DiagnosticsScope::Project
+                    {
+                        // Include unsaved edits, leaving the old reports on
+                        // screen until each replacement is ready.
+                        self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
+                            .await;
+                    } else if staged_config.diagnostics_trigger
+                        == al_project::config::DiagnosticsTrigger::Continuous
+                    {
+                        for uri in self.workspace.documents.open_uris() {
+                            self.schedule_diagnostics(uri).await;
+                        }
+                    }
                     return;
                 }
                 self.workspace

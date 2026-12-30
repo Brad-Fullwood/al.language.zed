@@ -800,16 +800,29 @@ async fn save_and_watched_files_refresh_syntax_without_the_compiler() {
     client.shutdown().await;
 }
 
-#[tokio::test]
-#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
-async fn save_all_breaks_then_repairs_every_reference_in_an_unopened_file() {
-    let root = project();
+async fn compiler_client(root: &Path, trigger: &str) -> LspClient {
     let packages = std::env::var_os("AL_PACKAGE_CACHE_PATH").expect("AL_PACKAGE_CACHE_PATH");
     assert!(Path::new(&packages).is_dir());
     let dll = std::env::var_os("AL_TOOL_PATH").expect("AL_TOOL_PATH");
     assert!(Path::new(&dll)
         .join("Microsoft.Dynamics.Nav.CodeAnalysis.dll")
         .is_file());
+    LspClient::spawn_zed(
+        root,
+        json!({"al": {
+            "packageCachePath": Path::new(&packages), "diagnosticsScope": "project",
+            "diagnosticsTrigger": trigger, "enableCodeAnalysis": true,
+            "backgroundCodeAnalysis": true, "codeAnalyzers": []
+        }}),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
+async fn save_all_breaks_then_repairs_every_reference_in_an_unopened_file() {
+    let root = project();
     let providers: Vec<_> = (0..6)
         .map(|i| {
             let file = format!("src/#1 Été/Billing{i}.Codeunit.al");
@@ -842,16 +855,7 @@ async fn save_all_breaks_then_repairs_every_reference_in_an_unopened_file() {
         })
         .collect();
     assert_eq!(references.len(), providers.len());
-    let mut client = LspClient::spawn_zed(
-        root.path(),
-        json!({"al": {
-            "packageCachePath": Path::new(&packages), "diagnosticsScope": "project",
-            "diagnosticsTrigger":"onSave", "enableCodeAnalysis":true,
-            "backgroundCodeAnalysis":true,"codeAnalyzers":[]
-        }}),
-    )
-    .await
-    .unwrap();
+    let mut client = compiler_client(root.path(), "onSave").await;
     let closed = client.file_uri(OTHER);
     let mut active = Vec::new();
     for (file, text) in &providers {
@@ -915,7 +919,6 @@ async fn save_all_breaks_then_repairs_every_reference_in_an_unopened_file() {
 #[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
 async fn reindex_rechecks_closed_callers_against_disk_then_dirty_text() {
     let root = project();
-    let packages = std::env::var_os("AL_PACKAGE_CACHE_PATH").expect("AL_PACKAGE_CACHE_PATH");
     let source = CLEAN.replace('\n', "\r\n");
     let broken = source.replace("Amount", "Fee");
     replace(root.path(), SOURCE, &source);
@@ -931,16 +934,7 @@ async fn reindex_rechecks_closed_callers_against_disk_then_dirty_text() {
 }
 "#;
     replace(root.path(), OTHER, &caller.replace('\n', "\r\n"));
-    let mut client = LspClient::spawn_zed(
-        root.path(),
-        json!({"al": {
-            "packageCachePath": Path::new(&packages), "diagnosticsScope": "project",
-            "diagnosticsTrigger": "onSave", "enableCodeAnalysis": true,
-            "backgroundCodeAnalysis": true, "codeAnalyzers": []
-        }}),
-    )
-    .await
-    .unwrap();
+    let mut client = compiler_client(root.path(), "onSave").await;
     let closed = client.file_uri(OTHER);
     let mut problems = Problems::default();
     let limit = Duration::from_secs(60);
@@ -988,6 +982,97 @@ async fn reindex_rechecks_closed_callers_against_disk_then_dirty_text() {
         assert_eq!(
             fs::read_to_string(root.path().join(SOURCE)).unwrap(),
             broken
+        );
+    }
+    client.shutdown().await;
+}
+
+/// A renamed public procedure must invalidate its callers before the developer
+/// saves or opens those files. Keep an independent error visible throughout.
+#[tokio::test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
+async fn unsaved_public_method_rename_and_undo_update_unopened_callers() {
+    let root = project();
+    let source = CLEAN.replace('\n', "\r\n");
+    replace(root.path(), SOURCE, &source);
+    let callers = [
+        OTHER,
+        "src/#1 Été/Second.Codeunit.al",
+        "src/#1 Été/Third.Codeunit.al",
+    ];
+    let before = "        /* 📦 */ exit(Api.";
+    let start = before.encode_utf16().count();
+    let expected = json!({
+        "start": {"line": 7, "character": start},
+        "end": {"line": 7, "character": start + "Amount".len()}
+    });
+    for (index, path) in callers.iter().enumerate() {
+        let text = format!(
+            "codeunit {} Caller{index}\n{{\n    procedure Total(): Integer\n    var\n        Api: Codeunit Main;\n    begin\n        MissingMethod();\n{before}Amount());\n    end;\n}}\n",
+            50110 + index
+        );
+        replace(root.path(), path, &text.replace('\n', "\r\n"));
+    }
+    let mut client = compiler_client(root.path(), "continuous").await;
+    let closed = callers.map(|file| client.file_uri(file));
+    let active = client.file_uri(SOURCE);
+    assert_eq!(client.open_file_no_wait(SOURCE, &source).await, 0);
+    let mut problems = Problems::default();
+    problems
+        .until(
+            &mut client,
+            "first compiler pass",
+            Duration::from_secs(90),
+            |p| {
+                closed.iter().all(|uri| p.compiler_reports(uri, 0))
+                    && p.has(&active, Some(0), "syntax", 0)
+            },
+        )
+        .await;
+    // Type the replacement in a burst, edit the implementation as well,
+    // and finally undo only the public rename. No disk or save notifications.
+    for (old, new, version, count) in [("Amount", "Fee", 4, 1), ("Fee", "Amount", 11, 0)] {
+        for (i, letter) in new.char_indices() {
+            let column = 14 + i as u32;
+            let end = if i == 0 {
+                column + old.len() as u32
+            } else {
+                column
+            };
+            client
+                .change_range_no_wait(SOURCE, (2, column)..(2, end), &letter.to_string())
+                .await;
+        }
+        let value = if count == 1 { "44" } else { "45" };
+        assert_eq!(
+            client
+                .change_range_no_wait(SOURCE, (4, 13)..(4, 15), value)
+                .await,
+            version
+        );
+        problems
+            .until(&mut client, new, Duration::from_secs(30), |p| {
+                for uri in &closed {
+                    assert!(p.has(uri, None, "AL0118", 1), "lost unrelated error: {p:?}");
+                }
+                p.has(&active, Some(version), "syntax", 0)
+                    && closed.iter().all(|uri| p.compiler_reports(uri, count))
+            })
+            .await;
+        if count == 1 {
+            for uri in &closed {
+                let diagnostics = &problems.0[uri].1;
+                assert!(
+                    diagnostics.iter().any(|item| item["code"] == "AL0132"
+                        && item["range"] == expected
+                        && item["message"].as_str().unwrap().contains("Amount")),
+                    "{diagnostics:?}"
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(root.path().join(SOURCE)).unwrap(),
+            source
         );
     }
     client.shutdown().await;

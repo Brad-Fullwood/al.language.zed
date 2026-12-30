@@ -45,6 +45,14 @@ pub struct ParseResult {
     pub errors: Vec<SyntaxError>,
 }
 
+/// Only a change confined to a routine's executable block in both trees
+/// can safely leave the compiler's answers for other files alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditScope {
+    Body,
+    Declarations,
+}
+
 #[derive(Debug, Clone)]
 pub struct SyntaxError {
     pub message: String,
@@ -118,20 +126,42 @@ impl AlParser {
         symbols: &[S],
         previous: Option<(&str, Tree)>,
     ) -> Tree {
-        let edited = if let Some((old, mut tree)) = previous {
-            let edit = changed_span(old, text);
-            if let Some(token) = token_preserving_edit(&tree, old, text, &edit) {
-                tree.edit(&token);
-                return tree;
-            }
-            tree.edit(&edit);
-            Some(tree)
-        } else {
-            None
+        Self::parse_editor_edit(text, symbols, previous).0
+    }
+
+    /// Use the same byte span for incremental parsing and edit scope.
+    /// Tree::changed_ranges alone misses same-shape changes such as a
+    /// renamed public procedure with an equally long name.
+    pub fn parse_editor_edit<S: AsRef<str>>(
+        text: &str,
+        symbols: &[S],
+        previous: Option<(&str, Tree)>,
+    ) -> (Tree, EditScope) {
+        let parse = |edited: Option<&Tree>| {
+            tree_sitter_al::with_preprocessor_symbols(symbols, || {
+                PARSER.with_borrow_mut(|parser| parser.parse_tree(text, edited))
+            })
         };
-        tree_sitter_al::with_preprocessor_symbols(symbols, || {
-            PARSER.with_borrow_mut(|parser| parser.parse_tree(text, edited.as_ref()))
-        })
+        let Some((old, mut tree)) = previous else {
+            return (parse(None), EditScope::Declarations);
+        };
+        let edit = changed_span(old, text);
+        let body = enclosing_body(&tree, old, edit.start_byte, edit.old_end_byte);
+        let tree = if let Some(token) = token_preserving_edit(&tree, old, text, &edit) {
+            tree.edit(&token);
+            tree
+        } else {
+            tree.edit(&edit);
+            parse(Some(&tree))
+        };
+        let scope = if body.is_some()
+            && body == enclosing_body(&tree, text, edit.start_byte, edit.new_end_byte)
+        {
+            EditScope::Body
+        } else {
+            EditScope::Declarations
+        };
+        (tree, scope)
     }
 
     /// Parse with `symbols` defined, such as the `preprocessorSymbols` of the
@@ -276,6 +306,43 @@ fn token_preserving_edit(tree: &Tree, old: &str, new: &str, edit: &InputEdit) ->
         old_end_position: leaf.end_position(),
         new_end_position: Point::new(pos.row, pos.column + after.len()),
     })
+}
+
+/// Match the two unchanged boundaries, measured from opposite ends of
+/// the file. Inserting an end and a new procedure inside a body, or
+/// commenting out the original end, must recheck other files.
+fn enclosing_body(tree: &Tree, source: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let node = tree.root_node().descendant_for_byte_range(start, end)?;
+    let block = std::iter::once(node)
+        .chain(crate::binding::ancestors(node))
+        .find(|node| {
+            node.kind() == "begin_end_block"
+                && node.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "procedure_declaration"
+                            | "trigger_declaration"
+                            | "event_procedure_declaration"
+                    )
+                })
+        })?;
+    let begin = block.child(0)?;
+    let finish = block.child(block.child_count().checked_sub(1)?)?;
+    if begin.kind() != "kw_begin"
+        || finish.kind() != "kw_end"
+        || begin.is_missing()
+        || finish.is_missing()
+        || start < begin.end_byte()
+        || end > finish.start_byte()
+    {
+        return None;
+    }
+    // A directive in a body can change declarations further down the file.
+    let line = source[..start].rfind('\n').map_or(0, |offset| offset + 1);
+    if source[line..end].contains('#') {
+        return None;
+    }
+    Some((begin.end_byte(), source.len() - finish.start_byte()))
 }
 
 // LSP ranges address the rope in UTF-16 and a batch can span several
@@ -681,6 +748,46 @@ pub fn missing_semicolon_insert_byte_at(tree: &Tree, error_start_byte: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_edits_within_the_same_executable_block_are_body_only() {
+        use EditScope::{Body, Declarations};
+        let old = "codeunit 50100 Maths\r\n{\r\n    procedure Amount(): Integer\r\n    begin\r\n        /* 📦 */ exit(43);\r\n    end;\r\n    procedure Other() begin end;\r\n}";
+        let symbols: &[&str] = &[];
+        let first = AlParser::parse_editor_tree(old, symbols, None);
+        assert!(!first.root_node().has_error());
+        for (from, to, expected) in [
+            ("43", "44", Body),
+            ("43)", "", Body),
+            ("43", "SomeValue", Body),
+            ("📦", "配送", Body),
+            ("exit(43);", "begin Message('ok'); end; exit(4);", Body),
+            ("exit(43);", "", Body),
+            ("Amount", "Charge", Declarations),
+            ("Amount()", "Amount(Value: Integer)", Declarations),
+            ("Integer", "Decimal", Declarations),
+            ("procedure Amount", "local procedure Amount", Declarations),
+            ("exit(43);", "end; procedure Added() begin", Declarations),
+            (
+                "exit(43);",
+                "#define TEST\r\n        exit(43);",
+                Declarations,
+            ),
+            ("Other", "Third", Declarations),
+        ] {
+            let changed = old.replacen(from, to, 1);
+            let (next, scope) =
+                AlParser::parse_editor_edit(&changed, symbols, Some((old, first.clone())));
+            assert_eq!(
+                scope,
+                expected,
+                "{from:?} -> {to:?}: {}",
+                next.root_node().to_sexp()
+            );
+            let (_, undo) = AlParser::parse_editor_edit(old, symbols, Some((&changed, next)));
+            assert_eq!(undo, expected, "undo {from:?} -> {to:?}");
+        }
+    }
 
     #[test]
     fn editor_edits_match_a_fresh_tree_including_byte_positions_and_recovery() {
