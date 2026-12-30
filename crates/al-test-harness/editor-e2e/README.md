@@ -93,6 +93,23 @@ The original and final projects must both compile. When the toolchain includes
 CodeCop, the saved project must also be free of AA0008. The output contains the menu
 screenshots, saved source, compiler output and `artifact-accept.log`.
 
+To check project diagnostics during an unsaved edit, run the pricing fixture.
+
+```sh
+"$d/drive.sh" --prebuilt --toolchain --symbols "$AL_PACKAGE_CACHE_PATH" \
+  --proj-dir "$d/diagnostics" --file src/Pricing.Codeunit.al \
+  --zed-settings "$d/diagnostics/settings.json" --no-settings-prompt \
+  --keys-file "$d/diagnostic-keys.sh" --out target/diagnostics/zed.png
+```
+
+The project starts clean. Zed types `Draft` after `GetAmount` in the
+declaration. Both unopened callers must appear in the Problems panel with
+AL0132. Undo must clear both errors. The test compares the file on disk
+with the original at each step and saves the three panel screenshots,
+their OCR text and the analysis timings in `artifact-events.txt`.
+The fixture disables autosave and optional analyzers so the only expected
+findings are the two compiler errors.
+
 The toolchain fixture deliberately calls a missing method. Its check requires the
 compiler to report AL0132 at line 8, column 24, the semantic bridge to finish,
 and Zed to display both the analyzer error and the Base Application hover for

@@ -1,0 +1,14 @@
+{
+  "autosave": "off",
+  "lsp": {
+    "al-lsp": {
+      "settings": {
+        "al": {
+          "codeAnalyzers": [],
+          "diagnosticsTrigger": "continuous",
+          "diagnosticsScope": "project"
+        }
+      }
+    }
+  }
+}
