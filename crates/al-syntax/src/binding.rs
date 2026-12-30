@@ -178,6 +178,17 @@ pub fn is_reference_name(node: Node, source: &[u8]) -> bool {
     if !is_name_node(node) && node.kind() != "control_keyword" {
         return false;
     }
+    // A qualified section source (e.g. Rec.Code) also has flat tokens.
+    // Only its member is a reference, never the control name or a type.
+    if node
+        .parent()
+        .filter(|n| n.kind() == "parenthesized_block")
+        .and_then(|head| head.parent())
+        .and_then(|section| section_source(section, source))
+        .is_some_and(|s| s.receiver.is_some() && s.member == node)
+    {
+        return true;
+    }
     let Some(head) = node.parent().filter(|&n| is_field_header(n, source)) else {
         return false;
     };

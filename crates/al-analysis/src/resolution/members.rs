@@ -545,18 +545,25 @@ pub(crate) fn access_target(
     let mut field_receiver = None;
     let mut implicit_argument = false;
     if let Some(argument) = binding::field_argument(name, source) {
-        // The raw prefix includes comments between a receiver and the dot.
-        // Use the same parsed receiver as ordinary member calls.
-        let parsed = binding::ancestors(name)
+        // Resolving the raw prefix by name loses overload arguments. Use the
+        // same parsed chain as ordinary member access, including comments.
+        let chain = binding::ancestors(name)
             .find(|n| n.kind() == "argument_list")
             .and_then(|args| args.parent()?.child_by_field_name("member"))
-            .and_then(|method| super::access_path::member_receiver(method, text));
-        if let Some(expr) = parsed.or_else(|| argument.receiver_text(source)) {
-            field_receiver = resolve_receiver(workspace, uri, resolver, expr, position)?
-                .filter(|ty| ty.type_name.is_identifier("Record") && ty.type_subtype.is_some());
+            .and_then(super::access_path::Receiver::before_member);
+        let receiver = if let Some(chain) = chain {
+            let site = crate::queries::call_context::CallContext::new(
+                workspace, uri, text, tree, position,
+            );
+            site.resolve_chain(chain)?
+        } else if let Some(expr) = argument.receiver_text(source) {
+            resolve_receiver(workspace, uri, resolver, expr, position)?
         } else {
             implicit_argument = true;
-        }
+            None
+        };
+        field_receiver =
+            receiver.filter(|ty| ty.type_name.is_identifier("Record") && ty.type_subtype.is_some());
     } else if name.parent().is_some_and(|n| n.kind() == "key_field_list") {
         field_receiver = al_syntax::binding::ancestors(name)
             .find(|n| al_syntax::binding::is_table(*n))

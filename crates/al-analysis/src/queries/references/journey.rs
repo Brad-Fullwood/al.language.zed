@@ -268,8 +268,8 @@ fn collect_writers(
             ctx.position = range.start;
             let explicit_argument = field_argument(name, text.as_bytes())
                 .is_some_and(|a| a.receiver_text(text.as_bytes()).is_some());
-            // Explicit field calls are bound and classified together. The
-            // textual lookup used by the CLI cannot distinguish overloads.
+            // Bind and classify explicit field calls together so shadowed
+            // methods and invalid arities cannot count as writers.
             if !explicit_argument
                 && !matches!(
                     classify(ws, &site, node),
@@ -838,16 +838,8 @@ fn argument_kind(
         return None;
     }
     if let Some(member) = explicit {
-        let receiver = member_receiver(member, site.text)?;
-        let ty = crate::resolution::resolve_expression_type(
-            ws,
-            site.uri,
-            site.text,
-            site.tree,
-            receiver,
-            site.range.start,
-        )
-        .ok()??;
+        let ctx = CallContext::new(ws, site.uri, site.text, site.tree, site.range.start);
+        let ty = ctx.resolve_chain(Receiver::before_member(member)?).ok()??;
         if !ty.type_name.is_identifier("Record") {
             return None;
         }

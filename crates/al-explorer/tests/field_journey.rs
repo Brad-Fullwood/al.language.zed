@@ -101,6 +101,22 @@ fn cross_file_use_keeps_declaration_spelling_and_export_directory() {
     }
     let output = query(&[usage, "5", "16", table], &["--json"]);
     assert!(!output.status.success(), "{output:?}");
+
+    // Graph identity still uses short table names. A qualified receiver
+    // alone cannot disambiguate every other site in the export.
+    std::fs::write(
+        dir.path().join("Billing.al"),
+        "namespace Billing;\ntable 50302 Dispatch { fields { field(1; Qty; Integer) {} } }",
+    )
+    .unwrap();
+    for args in [
+        [usage, "4", &column, table, "Billing.al"],
+        [table, "2", "42", usage, "Billing.al"],
+    ] {
+        let output = query(&args, &["--json"]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].is_string());
+    }
 }
 
 #[test]
@@ -307,6 +323,63 @@ fn probe(body: &str, name: &str) -> Vec<String> {
         .map(|s| s["kind"].as_str().unwrap().to_owned())
         .filter(|k| k != "declaration")
         .collect()
+}
+
+#[test]
+fn overloaded_record_calls_follow_the_argument_type() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("Overloads.al");
+    let integer = "procedure Pick(I: Integer): Record Dispatch begin end;";
+    let text = "procedure Pick(T: Text): Record Other begin end;";
+    for (first, second) in [(integer, text), (text, integer)] {
+        let source = format!(
+            "table 50100 Dispatch {{ fields {{ field(1; Qty; Integer) {{}} }} }}
+table 50101 Other {{ fields {{ field(1; Qty; Integer) {{}} }} }}
+codeunit 50102 Factory {{ {first} {second} }}
+codeunit 50103 Writer {{
+    procedure RunIt(F: Codeunit Factory; T: Text; I: Integer)
+    begin
+        F.Pick(T).Validate(Qty, 1);
+        F.Pick(I).ModifyAll(Qty, 2);
+        F.Pick(Missing).Validate(Qty, 3);
+    end;
+}}"
+        );
+        std::fs::write(&file, &source).unwrap();
+        let query = |line: usize| {
+            let col = source.lines().nth(line - 1).unwrap().find("Qty").unwrap() + 1;
+            Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+                .arg("field-journey")
+                .arg(&file)
+                .args([line.to_string(), col.to_string()])
+                .arg("--json")
+                .output()
+                .unwrap()
+        };
+        for (decl, usage, kind) in [(1, 8, "modifyAll"), (2, 7, "validate")] {
+            let output = query(decl);
+            assert!(output.status.success(), "{output:?}");
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let sites = json["sites"].as_array().unwrap();
+            assert_eq!(sites.len(), 2, "{json}");
+            assert_eq!(sites[1]["line"], usage, "{json}");
+            assert_eq!(sites[1]["kind"], kind, "{json}");
+            assert_eq!(query(usage).stdout, output.stdout);
+        }
+        assert!(!query(9).status.success());
+    }
+}
+
+#[test]
+fn contextual_page_members_are_reads() {
+    for name in ["Code", "Type", "Value", "Date"] {
+        let page = format!(
+            "page 50301 Card {{ SourceTable = Shipping.Dispatch;
+            layout {{ area(Content) {{ field({name}; Rec.{name}) {{ }} }} }}
+        }}"
+        );
+        assert_eq!(probe(&page, name), ["read"], "{name}");
+    }
 }
 
 #[test]
