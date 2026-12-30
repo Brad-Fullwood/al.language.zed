@@ -240,7 +240,8 @@ pub fn is_member_access(node: Node) -> bool {
 
 /// The token before `node` in a flat list of tokens, when it is `.` or `::`.
 fn access_before<'a>(node: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
-    node.prev_sibling()
+    std::iter::successors(node.prev_sibling(), |n| n.prev_sibling())
+        .find(|n| n.kind() != "comment")
         .filter(|before| matches!(before.utf8_text(source), Ok("." | "::")))
 }
 

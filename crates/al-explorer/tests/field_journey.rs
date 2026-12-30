@@ -382,6 +382,62 @@ fn contextual_page_members_are_reads() {
     }
 }
 
+fn journey_at(source: &str, line: usize, name: &str) -> Result<Value, String> {
+    use al_analysis::queries::references::journey::field_journey;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("Probe.al");
+    std::fs::write(&file, source).unwrap();
+    let row = source.lines().nth(line - 1).unwrap();
+    let col = row[..row.rfind(name).unwrap()].encode_utf16().count() + 1;
+    field_journey(&file, line as u32, col as u32, &[])
+        .map(|journey| serde_json::to_value(journey).unwrap())
+}
+
+fn site_lines(graph: &Value) -> Vec<u64> {
+    graph["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|site| site["line"].as_u64().unwrap())
+        .collect()
+}
+
+#[test]
+fn comments_after_dot_preserve_section_receiver() {
+    for name in ["Code", "Type", "Date", "Value"] {
+        let source = include_str!("fixtures/Comment.al").replace("Code", name);
+        let query = |line| journey_at(&source, line, name);
+        let graph = query(11).unwrap();
+        assert_eq!(graph["table"], "Other", "{name}");
+        assert_eq!(site_lines(&graph), [2, 10, 11]);
+        assert_eq!(site_lines(&query(1).unwrap()), [1]);
+        assert!(query(12).is_err());
+    }
+}
+
+#[test]
+fn unresolved_field_argument_never_uses_ambient_table() {
+    let query = |line| journey_at(include_str!("fixtures/Ambient.al"), line, "Qty");
+    assert_eq!(site_lines(&query(6).unwrap()), [6]);
+    assert_eq!(site_lines(&query(1).unwrap()), [1, 9]);
+    assert_eq!(site_lines(&query(2).unwrap()), [2, 10]);
+    assert!(query(11).is_err());
+}
+
+#[test]
+fn shadowed_record_method_takes_a_local_value() {
+    let source = include_str!("fixtures/ShadowFalse.al");
+    let a = "procedure Pick(I: Integer): Record Dispatch begin end;";
+    let b = "procedure Pick(T: Text): Record Other begin end;";
+    let reversed = source.replace(&format!("{a} {b}"), &format!("{b} {a}"));
+    for text in [source, &reversed] {
+        let query = |line| journey_at(text, line, "Qty");
+        assert_eq!(site_lines(&query(4).unwrap()), [4]);
+        assert_eq!(site_lines(&query(1).unwrap()), [1, 13]);
+        assert!(query(12).is_err());
+    }
+}
+
 #[test]
 fn dataitem_namespace() {
     let report = r#"report 50301 R { dataset { dataitem(D; Other.Dispatch) {

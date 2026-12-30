@@ -537,6 +537,30 @@ mod tests {
     }
 
     #[test]
+    fn shadowed_validate_preserves_local_argument_references() {
+        let uri = Url::parse("file:///test/shadowed_validate.al").unwrap();
+        let src = r#"table 50100 Other {
+    fields { field(1; Qty; Integer) {} }
+    procedure Validate(N: Integer; V: Integer) begin end;
+}
+codeunit 50101 Writer {
+    procedure Probe(Qty: Integer; O: Record Other)
+    begin
+        O.Validate(Qty, 1);
+    end;
+}"#;
+        let ws = ws_with_doc(&uri, src);
+        al_workspace::on_document_change(&ws, &uri, src);
+        let pos = Position {
+            line: 5,
+            character: 20,
+        };
+        let uses = references(&ws, &uri, pos, false);
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert_eq!(uses[0].range.start.line, 7);
+    }
+
+    #[test]
     fn references_bind_record_parameter_member_accesses() {
         let uri = Url::parse("file:///test/record_param.al").expect("test URI");
         let src = r#"codeunit 50100 "Refs"
