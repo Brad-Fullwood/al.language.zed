@@ -228,6 +228,27 @@ fn options() -> impl Strategy<Value = FormatOptions> {
 mod fixtures {
     use super::*;
 
+    #[test]
+    fn conditional_relation_comment_stays_with_its_branch() {
+        use algen::Mutation::{JoinLines, Reindent, SwapLines};
+
+        // Replay #61. The swap leaves a stray `if` in the preceding field
+        // and the reindent moves the next `else if` to column zero.
+        let src = algen::mutate(
+            include_str!("../src/formatting/testdata/ms_conditional_relations.al"),
+            &[JoinLines(271), SwapLines(134, 496), Reindent(21, 0)],
+        );
+        let opts = FormatOptions {
+            tab_size: 1,
+            insert_spaces: false,
+            ..FormatOptions::default()
+        };
+        let once = format_al(&src, &opts);
+        assert_eq!(token_stream(&src), token_stream(&once));
+        assert_eq!(once, format_al(&once, &opts));
+        assert!(once.contains("\n\t\t\t// The rest are items.\n\t\t\telse Item;"));
+    }
+
     fn fixture_strategy() -> impl Strategy<Value = (String, Vec<algen::Mutation>)> {
         let files = algen::fixture_files();
         assert!(!files.is_empty(), "no .al fixtures found");
