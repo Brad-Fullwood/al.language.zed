@@ -887,37 +887,8 @@ impl<'a> TypeResolver<'a> {
                     _ => {}
                 }
             }
-        } else if let Some(body) = object.child_by_field_name("body") {
-            let mut body_cursor = body.walk();
-            for body_child in body.children(&mut body_cursor) {
-                if body_child.kind() != "property_assignment" {
-                    continue;
-                }
-                let Some(name_node) = body_child.child_by_field_name("name") else {
-                    continue;
-                };
-                let Ok(name_text) = name_node.utf8_text(self.source) else {
-                    continue;
-                };
-                if !name_text.eq_ignore_ascii_case("SourceTable") {
-                    continue;
-                }
-                let Some(value_node) = body_child.child_by_field_name("value") else {
-                    continue;
-                };
-                let Ok(value_text) = value_node.utf8_text(self.source) else {
-                    continue;
-                };
-                let clean = crate::clean_identifier(value_text.trim().trim_matches('\''));
-                if !clean.is_empty() {
-                    debug!(
-                        object_kind = kind,
-                        source_table = %clean,
-                        "source_table_of: found SourceTable property"
-                    );
-                    return Some(clean);
-                }
-            }
+        } else {
+            return crate::binding::object_property(object, self.source, "SourceTable");
         }
         None
     }

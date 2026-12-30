@@ -324,7 +324,13 @@ pub fn object_property(object: Node, source: &[u8], property: &str) -> Option<St
         .child_by_field_name("value")?
         .utf8_text(source)
         .ok()?;
-    let table = crate::clean_identifier(value.trim());
+    let value = value.trim().trim_matches('\'');
+    // Keep source spelling until the resolver distinguishes a quoted
+    // literal dot from a namespace separator.
+    if property.eq_ignore_ascii_case("SourceTable") && value.contains('.') {
+        return Some(value.to_owned());
+    }
+    let table = crate::clean_identifier(value);
     (!table.is_empty()).then_some(table)
 }
 

@@ -714,9 +714,10 @@ fn record_field(ctx: &CallContext<'_>, node: Node<'_>, writing: bool) -> Option<
         };
         if !compatible
             || args.has_error()
-            || crate::queries::definition::binding_definition(ws, uri, pos.into())
-                .ok()?
-                .is_some()
+            || (member.is_none()
+                && crate::queries::definition::binding_definition(ws, uri, pos.into())
+                    .ok()?
+                    .is_some())
         {
             return None;
         }
@@ -736,10 +737,18 @@ fn record_field(ctx: &CallContext<'_>, node: Node<'_>, writing: bool) -> Option<
     }
     let (receiver, via) = if let Some(method) = explicit {
         unique_receiver(ctx, method)?;
-        (
-            ctx.resolve_chain(Receiver::before_member(method)?).ok()??,
-            MemberAccess::RecordField,
-        )
+        let receiver = ctx.resolve_chain(Receiver::before_member(method)?).ok()??;
+        if crate::queries::signature::shadows_record_method(
+            ws,
+            uri,
+            start,
+            &receiver,
+            &al_syntax::node_text_clean(method, bytes)?,
+            CallSyntax::at(method).argument_count(),
+        ) {
+            return None;
+        }
+        (receiver, MemberAccess::RecordField)
     } else {
         unique_receiver(ctx, node)?;
         let AccessTarget::Member { receiver, via, .. } =
@@ -1109,9 +1118,10 @@ fn argument_kind(
     let name = al_syntax::node_text_clean(method, bytes)?;
     let pos = al_syntax::ts_range_to_syntax(&method.range(), bytes).start;
     // A source procedure may have var parameters or shadow the standard method.
-    if crate::queries::definition::definition(ws, site.uri, pos.into())
-        .ok()?
-        .is_some()
+    if explicit.is_none()
+        && crate::queries::definition::definition(ws, site.uri, pos.into())
+            .ok()?
+            .is_some()
     {
         return None;
     }
@@ -1135,7 +1145,16 @@ fn argument_kind(
     if let Some(member) = explicit {
         let ctx = CallContext::new(ws, site.uri, site.text, site.tree, site.range.start);
         let ty = ctx.resolve_chain(Receiver::before_member(member)?).ok()??;
-        if !ty.type_name.is_identifier("Record") {
+        if !ty.type_name.is_identifier("Record")
+            || crate::queries::signature::shadows_record_method(
+                ws,
+                site.uri,
+                site.range.start,
+                &ty,
+                &name,
+                CallSyntax::at(member).argument_count(),
+            )
+        {
             return None;
         }
     } else if !ancestors(node).any(al_syntax::binding::is_table) {

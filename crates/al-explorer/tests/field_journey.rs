@@ -1809,3 +1809,120 @@ end; }",
         }
     }
 }
+
+#[test]
+fn r2_factory_returns_and_page_tables_preserve_qualification() {
+    for (ty, expected) in [("Beta.Goods", "Goods"), (r#""Beta.Goods""#, "Beta.Goods")] {
+        for page in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            for (file, source) in [
+                (
+                    "Qualified.al",
+                    "namespace Beta; table 50100 Goods { fields { field(1; Qty; Integer) {} } }",
+                ),
+                (
+                    "Quoted.al",
+                    r#"namespace Alpha; table 50101 "Beta.Goods" { fields { field(1; Qty; Integer) {} } }"#,
+                ),
+            ] {
+                std::fs::write(dir.path().join(file), source).unwrap();
+            }
+            let (owner, receiver) = if page {
+                (
+                    format!("page 50102 Card {{ SourceTable = {ty}; procedure Save()"),
+                    "Rec",
+                )
+            } else {
+                (
+                    format!(
+                        "codeunit 50103 Factory {{ procedure Pick(): Record {ty} begin end; }} codeunit 50102 Writer {{ procedure Save(F: Codeunit Factory)"
+                    ),
+                    "F.Pick()",
+                )
+            };
+            std::fs::write(dir.path().join("Writer.al"), format!("namespace App; using Alpha; {owner} begin\n{receiver}.Qty := 1;\n{receiver}.Validate(Qty, 2);\nend; }}")).unwrap();
+            for line in [2, 3] {
+                let g = integrated_graph(dir.path(), "Writer.al", line);
+                assert_eq!(g["table"], expected, "{g}");
+            }
+        }
+    }
+}
+
+#[test]
+fn r2_implicit_factory_requires_a_unique_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Writer.al"),
+        "table 50100 Goods { fields { field(1; Qty; Integer) {} } }
+table 50101 Other { fields { field(1; Qty; Integer) {} } }
+codeunit 50102 Writer { procedure Save(F: Codeunit Factory) begin
+F.Pick.Validate(Qty, 1);
+F.Pick.Qty := 2;
+end; }",
+    )
+    .unwrap();
+    for (id, table) in [(50103, "Goods"), (50104, "Other")] {
+        std::fs::write(
+            dir.path().join(format!("{id}.al")),
+            format!("codeunit {id} Factory {{ procedure Pick(): Record {table} begin end; }}"),
+        )
+        .unwrap();
+        for line in [4, 5] {
+            let g = integrated_graph(dir.path(), "Writer.al", line);
+            if id == 50103 {
+                assert_eq!(g["table"], "Goods", "{g}");
+            } else {
+                assert!(g.get("error").is_some(), "{g}");
+            }
+        }
+    }
+}
+
+#[test]
+fn r2_only_accessible_matching_record_methods_shadow_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (methods, write) in [
+        (
+            "procedure Validate(N: Integer; V: Integer) begin end; procedure Validate(N: Text; V: Text) begin end;",
+            false,
+        ),
+        ("procedure Validate(N: Integer) begin end;", true),
+        (
+            "procedure Validate(N: Integer; V: Integer; Extra: Boolean := false) begin end;",
+            false,
+        ),
+        (
+            "local procedure Validate(N: Integer; V: Integer) begin end;",
+            true,
+        ),
+        (
+            "procedure Validate(N: Integer; V: Integer) begin end;",
+            false,
+        ),
+    ] {
+        std::fs::write(
+            dir.path().join("Writer.al"),
+            format!(
+                "table 50100 Goods {{ fields {{ field(1; Qty; Integer) {{}} }} {methods} }}
+codeunit 50101 Writer {{ procedure Save(G: Record Goods; Qty: Integer) begin
+G.Validate(Qty, 1);
+end; procedure Go(G: Record Goods) begin Save(G, 2); end; }}"
+            ),
+        )
+        .unwrap();
+        let g = integrated_graph(dir.path(), "Writer.al", 1);
+        assert_eq!(
+            g["sites"].as_array().unwrap().len(),
+            1 + usize::from(write),
+            "{methods}: {g}"
+        );
+        assert_eq!(g["callers"].as_array().unwrap().len(), usize::from(write));
+        assert_eq!(
+            integrated_graph(dir.path(), "Writer.al", 3)
+                .get("error")
+                .is_none(),
+            write
+        );
+    }
+}

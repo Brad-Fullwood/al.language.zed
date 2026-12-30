@@ -182,24 +182,22 @@ pub(crate) fn resolve_receiver(
         // Keep the parser's qualification here, before that fallback can
         // confuse a namespace separator with a literal identifier dot.
         if let Some(raw) = subtype.as_deref().filter(|s| s.contains('.')).filter(|_| {
-            // Implicit Rec carries SourceTable text without a parsed type reference.
-            !matches!(
+            decl.type_name.is_identifier("Record") || decl.type_name.is_identifier("Codeunit")
+        }) {
+            let page_source = decl.scope == VariableScope::TriggerImplicit
+                && resolver
+                    .node_at(position.into())
+                    .and_then(|node| {
+                        binding::ancestors(node).find(|n| n.kind() == "object_declaration")
+                    })
+                    .and_then(|obj| obj.child_by_field_name("kind"))
+                    .is_some_and(|kind| kind.kind() == "kw_page");
+            if decl.subtype_is_qualified || page_source {
+                subtype = Some(super::type_text::source_object_name(raw));
+            } else if !matches!(
                 decl.scope,
                 VariableScope::TriggerImplicit | VariableScope::SelfImplicit
-            ) && (decl.type_name.is_identifier("Record")
-                || decl.type_name.is_identifier("Codeunit"))
-        }) {
-            if decl.subtype_is_qualified {
-                let Some((ns, short)) = split_last(raw, ".") else {
-                    return Ok(None);
-                };
-                let short = short.trim().unquote_identifier();
-                subtype = Some(format!(
-                    r#"{}."{}""#,
-                    ns.trim(),
-                    al_project::scaffold::al_escape_name(&short)
-                ));
-            } else {
+            ) {
                 subtype = Some(format!(
                     r#""{}""#,
                     al_project::scaffold::al_escape_name(raw)
@@ -530,6 +528,9 @@ pub(crate) fn implicit_tables(
     scopes
         .into_iter()
         .filter_map(|record| match record {
+            RecordScope::Table(table) if kind == Some("kw_page") => {
+                Some(super::type_text::source_object_name(&table))
+            }
             RecordScope::Table(table) => Some(table),
             RecordScope::SourceTableOf(page) => page_source_table(workspace, uri, &page),
             RecordScope::With(_) | RecordScope::Base(_) => None,
@@ -601,10 +602,14 @@ pub(crate) fn access_target(
         // Let lexical lookup bind them, including same-named parameters.
         if let (Some(record), Some(method)) = (&field_receiver, method) {
             if let Some(method_name) = al_syntax::node_text_clean(method, source) {
-                let lookup = ProcedureLookup::Call(super::calls::argument_count(method));
-                if resolve_member_at(workspace, uri, record, &method_name, lookup, Some(position))?
-                    .is_some_and(|m| matches!(m.kind, ResolvedMemberKind::Procedure { .. }))
-                {
+                if crate::queries::signature::shadows_record_method(
+                    workspace,
+                    uri,
+                    position,
+                    record,
+                    &method_name,
+                    super::calls::argument_count(method),
+                ) {
                     field_receiver = None;
                 }
             }
