@@ -1085,3 +1085,202 @@ fn export_identifies_same_named_dynamic_sources() {
         }
     }
 }
+
+#[test]
+fn output_from_use_rebases_every_link_and_preserves_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for folder in ["Tables", "Uses", "First #1", "Second", "Reports #2/Detail"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::fs::write(root.join("app.json"), "{}").unwrap();
+    std::fs::write(
+        root.join("Tables/Dispatch.al"),
+        "table 50300 Dispatch { fields { field(1; Qty; Integer) {} } }",
+    )
+    .unwrap();
+    for (i, (path, action)) in [
+        ("Uses/Card.al", "Message('%1', D.Qty);"),
+        ("First #1/A & B.al", "D.Qty := 1;"),
+        ("Second/Book.al", "D.Validate(Qty, 2);"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        std::fs::write(root.join(path), format!(
+            "codeunit 5031{i} Handler{i} {{\nprocedure Run(D: Record Dispatch)\nbegin\n{action}\nend;\n}}"
+        )).unwrap();
+    }
+    let args = ["Card.al", "4", "17", "--source-dir", ".."];
+    for (flag, ext) in [("--markdown", "md"), ("--svg", "svg"), ("--html", "html")] {
+        let out = format!("../Reports #2/Detail/Qty #1.{ext}");
+        let run = |options: &[&str]| journey_in(&root.join("Uses"), &args, options);
+        let saved = run(&[flag, "--output", &out]);
+        assert!(
+            saved.status.success() && saved.stdout.is_empty(),
+            "{saved:?}"
+        );
+        let report = root.join("Uses").join(&out).canonicalize().unwrap();
+        let doc = std::fs::read_to_string(&report).unwrap();
+        let base = url::Url::from_file_path(&report).unwrap();
+        let links = source_links(&doc, flag);
+        assert_eq!(links.len(), 4, "{doc}");
+        assert!(
+            doc.contains("./../../First%20%231/A%20%26%20B.al#L4C3"),
+            "{doc}"
+        );
+        for (file, line, col) in [
+            ("Tables/Dispatch.al", 1, 42),
+            ("Uses/Card.al", 4, 17),
+            ("First #1/A & B.al", 4, 3),
+            ("Second/Book.al", 4, 12),
+        ] {
+            let target = root.join(file);
+            let fragment = format!("L{line}C{col}");
+            assert!(
+                links.iter().any(|link| {
+                    let url = base.join(link).unwrap();
+                    url.fragment() == Some(fragment.as_str())
+                        && url.to_file_path().unwrap() == target
+                }),
+                "{file} {fragment}: {links:?}"
+            );
+            assert!(
+                doc.replace("\\#", "#").contains(&format!(
+                    "../../{}:{line}:{col}",
+                    file.replace('&', "&amp;")
+                )),
+                "{doc}"
+            );
+        }
+        let stdout = run(&[flag]);
+        let beside = root.join(format!("Tables/report.{ext}"));
+        let saved = run(&[flag, "--output", beside.to_str().unwrap()]);
+        assert!(
+            stdout.status.success() && saved.status.success(),
+            "{stdout:?} {saved:?}"
+        );
+        assert_eq!(std::fs::read(beside).unwrap(), stdout.stdout);
+        assert!(stdout.stdout.ends_with(b"\n"));
+    }
+}
+
+#[test]
+fn output_requires_a_document_and_a_new_in_project_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("App/Other")).unwrap();
+    std::fs::write(root.join("App/app.json"), "{}").unwrap();
+    std::fs::write(root.join("App/Other/app.json"), "{}").unwrap();
+    std::fs::copy(DEMO, root.join("App/Table.al")).unwrap();
+    std::fs::write(root.join("App/keep.md"), "keep").unwrap();
+    let args = ["App/Table.al", "8", "18"];
+    let help = journey_in(root, &["--help"], &[]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("--output <PATH>")
+    );
+    for options in [
+        &["--output", "App/new.md"][..],
+        &["--json", "--output", "App/new.md"],
+        &["--compact", "--output", "App/new.md"],
+        &["--html", "--json", "--output", "App/new.md"],
+        &["--markdown", "--compact", "--output", "App/new.md"],
+        &["--markdown", "--svg", "--output", "App/new.md"],
+        &["--svg", "--output"],
+        &["--svg", "--output", "App/missing/new.svg"],
+        &["--svg", "--output", "App/../outside.svg"],
+        &["--svg", "--output", "App/Other/new.svg"],
+        &["--svg", "--output", "App/Table.al"],
+        &["--html", "--output", "App/new.AL"],
+        &["--markdown", "--output", "App/keep.md"],
+        &["--markdown", "--output", "App/new.md/"],
+    ] {
+        let result = journey_in(root, &args, options);
+        assert!(!result.status.success(), "{options:?} {result:?}");
+    }
+    write_extra_reference(&root.join("Outside.al"));
+    let result = journey_in(
+        root,
+        &args,
+        &["Outside.al", "--html", "--output", "App/report.html"],
+    );
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(root.join("App")).unwrap().count(), 4);
+    assert_eq!(
+        std::fs::read_dir(root.join("App/Other")).unwrap().count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(root.join("App/Table.al")).unwrap(),
+        std::fs::read(DEMO).unwrap()
+    );
+    assert_eq!(std::fs::read(root.join("App/keep.md")).unwrap(), b"keep");
+}
+
+#[test]
+fn output_cannot_expand_a_working_directory_scope_to_the_app_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cwd = root.join("Sources");
+    std::fs::create_dir_all(cwd.join("Tables")).unwrap();
+    std::fs::write(root.join("app.json"), "{}").unwrap();
+    std::fs::copy(DEMO, cwd.join("Tables/Table.al")).unwrap();
+    write_extra_reference(&root.join("Writer.al"));
+    for args in [
+        &["Tables/Table.al", "8", "18", "--output", "../report.md"][..],
+        &[
+            "Tables/Table.al",
+            "8",
+            "18",
+            "../Writer.al",
+            "--output",
+            "report.md",
+        ],
+        &["Tables/Table.al", "999", "18", "--output", "report.md"],
+    ] {
+        let failed = journey_in(&cwd, args, &["--markdown"]);
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{failed:?}"
+        );
+    }
+    assert!(!root.join("report.md").exists());
+    assert!(!cwd.join("report.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn output_refuses_symlink_destinations_and_resolves_source_aliases() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("Reports")).unwrap();
+    std::fs::copy(DEMO, root.join("Table.al")).unwrap();
+    symlink("Table.al", root.join("Alias.al")).unwrap();
+    symlink("Reports", root.join("Alias")).unwrap();
+    symlink("../Table.al", root.join("Reports/existing")).unwrap();
+    symlink("missing", root.join("Reports/dangling")).unwrap();
+    let run = |path: &str| journey_in(root, &["Alias.al", "8", "18"], &["--svg", "--output", path]);
+    for path in ["Reports/existing", "Reports/dangling", "Alias/new.svg"] {
+        let failed = run(path);
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{failed:?}"
+        );
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("--output"));
+    }
+    assert!(root.join("Reports/existing").is_symlink());
+    assert!(root.join("Reports/dangling").is_symlink());
+    assert_eq!(std::fs::read_dir(root.join("Reports")).unwrap().count(), 2);
+    let saved = run("Reports/new.svg");
+    assert!(saved.status.success(), "{saved:?}");
+    let svg = std::fs::read_to_string(root.join("Reports/new.svg")).unwrap();
+    assert_eq!(svg.matches("./../Table.al#L").count(), 7);
+}

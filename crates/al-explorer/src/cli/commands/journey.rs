@@ -2,6 +2,7 @@ use super::{collect_al_files, json_text, report_error, terminal_lines, terminal_
 use crate::cli::JourneyExport;
 use crate::journey_export::{self, Format};
 use al_analysis::queries::references::journey::field_journey;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -41,9 +42,20 @@ pub fn run(
         Err(error) => return report_error(&error, json),
     };
     if let Some(format) = format {
-        match journey_export::render(&result, format, &result.declaration_path) {
-            Ok(document) => println!("{}", terminal_lines(&document)),
+        let document = match journey_export::render(&result, format, export.output.as_deref()) {
+            Ok(document) => document,
             Err(error) => return report_error(error, false),
+        };
+        let text = terminal_lines(&document.text);
+        if let Some(path) = document.destination {
+            if let Err(error) = save_report(&path, &text) {
+                return report_error(
+                    &format!("Cannot save --output {}: {error}", path.display()),
+                    false,
+                );
+            }
+        } else {
+            println!("{text}");
         }
     } else if json {
         match json_text(&result) {
@@ -85,4 +97,13 @@ pub fn run(
         println!("{}", terminal_text(result.limits));
     }
     ExitCode::SUCCESS
+}
+
+// File::create_new would expose a partial report if writing failed.
+fn save_report(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    writeln!(file, "{text}")?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
+    Ok(())
 }

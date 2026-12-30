@@ -58,19 +58,23 @@ pub struct LiveArgs {
     pub live_timeout_ms: u64,
 }
 
-/// Standalone Field Journey formats, written to stdout.
+/// Standalone Field Journey formats.
 #[derive(clap::Args)]
-#[group(multiple = false)]
+#[group(skip)]
 pub struct JourneyExport {
     /// Markdown with source links
-    #[arg(long)]
+    #[arg(long, group = "journey_format")]
     pub markdown: bool,
     /// Linked SVG diagram
-    #[arg(long)]
+    #[arg(long, group = "journey_format")]
     pub svg: bool,
     /// Offline HTML with a diagram and expandable evidence
-    #[arg(long)]
+    #[arg(long, group = "journey_format")]
     pub html: bool,
+    /// Save a new report in an existing directory in the declaration project.
+    /// Requires --markdown, --html or --svg. Never overwrites a file.
+    #[arg(long, value_name = "PATH", requires = "journey_format")]
+    pub output: Option<std::path::PathBuf>,
 }
 
 #[derive(Parser)]

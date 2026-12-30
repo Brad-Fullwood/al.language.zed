@@ -3,7 +3,7 @@ use al_analysis::queries::references::journey::Journey;
 use al_project::trust::escape_controls;
 use ratatui::text::Span;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use url::Url;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,11 +137,67 @@ fn escape(text: &str, markdown: bool) -> String {
     out
 }
 
+// Derive the boundary only from the declaration. Starting a fresh project
+// search at the report could admit sources above the original boundary.
+fn report_path(output: &Path, boundary: &Url) -> Result<(PathBuf, Vec<Url>), &'static str> {
+    let invalid = "--output needs a new report filename";
+    let name = output.file_name().ok_or(invalid)?;
+    let parent = output.parent().ok_or(invalid)?;
+    if output.as_os_str() != parent.join(name).as_os_str()
+        || output
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("al"))
+    {
+        return Err("Choose a report filename for --output, not a directory or AL source");
+    }
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let directory = parent
+        .canonicalize()
+        .map_err(|_| "Choose an existing directory for --output")?;
+    if !directory.is_dir() {
+        return Err("Choose an existing directory for --output");
+    }
+    // A viewer normalises .. before following links. Require the entered
+    // directory URL and the physical one to agree for a saved report.
+    let entered = std::path::absolute(parent).map_err(|_| "Invalid --output directory")?;
+    let invalid = "Invalid --output directory";
+    let url = Url::from_directory_path(entered).map_err(|_| invalid)?;
+    let physical = Url::from_directory_path(&directory).map_err(|_| invalid)?;
+    if Url::parse(url.as_str()).map_err(|_| invalid)? != physical {
+        return Err("Use the real directory path for --output, without symlink aliases");
+    }
+    let outside = "Choose an --output directory inside the declaration project";
+    if !physical.as_str().starts_with(boundary.as_str()) {
+        return Err(outside);
+    }
+    let mut ancestors = Vec::new();
+    for dir in directory.ancestors() {
+        ancestors.push(Url::from_directory_path(dir).map_err(|_| invalid)?);
+        if ancestors.last() == Some(boundary) {
+            return Ok((directory.join(name), ancestors));
+        }
+        if dir.join("app.json").is_file() {
+            break;
+        }
+    }
+    Err(outside)
+}
+
+pub(crate) struct Document {
+    pub text: String,
+    pub destination: Option<PathBuf>,
+}
+
 pub(crate) fn render(
     journey: &Journey,
     format: Format,
-    input: &Path,
-) -> Result<String, &'static str> {
+    output: Option<&Path>,
+) -> Result<Document, &'static str> {
+    let input = &journey.declaration_path;
     // Viewers resolve ".." against the entered URL before following symlinks.
     // Canonicalising the parent here can send links to a different directory.
     let parent = input
@@ -153,6 +209,23 @@ pub(crate) fn render(
     // from_directory_path preserves ".." on Unix. Parse as a viewer would.
     let base = Url::parse(base.as_str()).map_err(|_| "Invalid declaration path")?;
     let ancestors = export_ancestors(&base)?;
+    let (base, ancestors, destination) = if let Some(output) = output {
+        let (path, dirs) =
+            report_path(output, ancestors.last().ok_or("Missing project directory")?)?;
+        (dirs[0].clone(), dirs, Some(path))
+    } else {
+        (base, ancestors, None)
+    };
+    let text = render_rows(journey, format, &base, &ancestors)?;
+    Ok(Document { text, destination })
+}
+
+fn render_rows(
+    journey: &Journey,
+    format: Format,
+    base: &Url,
+    ancestors: &[Url],
+) -> Result<String, &'static str> {
     let title = escape(
         &format!("{}.{}", journey.table, journey.field),
         format == Format::Markdown,
@@ -167,8 +240,8 @@ pub(crate) fn render(
             label.push_str(" [subscriber]");
         }
         rows.push(row(
-            &base,
-            &ancestors,
+            base,
+            ancestors,
             &site.file,
             site.line,
             site.column,
@@ -181,8 +254,8 @@ pub(crate) fn render(
     let bound = rows.len();
     for lookup in &journey.dynamic_lookups {
         rows.push(row(
-            &base,
-            &ancestors,
+            base,
+            ancestors,
             &lookup.file,
             lookup.line,
             lookup.column,
