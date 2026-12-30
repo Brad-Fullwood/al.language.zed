@@ -139,7 +139,59 @@ impl CallContext<'_> {
         self.named_call_result(&name, call)
     }
 
-    pub(super) fn named_call_result(&self, name: &str, call: Option<Node<'_>>) -> Resolved {
+    /// In a value position AL permits omitting the parentheses. Resolve
+    /// these calls before looking up a same-named object. Static receivers
+    /// in longer chains still use primary_type's receiver precedence.
+    pub(super) fn parameterless_value(&self, postfix: Node<'_>) -> Option<ResolvedType> {
+        let mut cursor = postfix.walk();
+        let mut parts = postfix
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment");
+        let value = parts.next()?.named_child(0)?;
+        if !matches!(value.kind(), "name" | "type_keyword") {
+            return None;
+        }
+        let raw = self.text.get(value.byte_range())?;
+        let suffix = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        if let Some(args) = suffix.and_then(|s| s.child_by_field_name("call")) {
+            if args.has_error()
+                || argument_expressions(args, &mut args.walk())
+                    .next()
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        match suffix {
+            None => self
+                .named_call_result(&raw.unquote_identifier(), None)
+                .ok()?,
+            Some(s) if s.kind() == "call_suffix" => self
+                .named_call_result(&raw.unquote_identifier(), Some(s))
+                .ok()?,
+            Some(s)
+                if raw.eq_ignore_ascii_case("this")
+                    && matches!(s.kind(), "member_suffix" | "member_call_suffix") =>
+            {
+                // this.Today() must not fall back to the global Today().
+                let name = al_syntax::node_text_clean(
+                    s.child_by_field_name("member")?,
+                    self.text.as_bytes(),
+                )?;
+                let signatures = signature::local_signatures(self, &name, 0);
+                self.call_result(
+                    suffix.filter(|s| s.kind() == "member_call_suffix"),
+                    &signatures,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn named_call_result(&self, name: &str, call: Option<Node<'_>>) -> Resolved {
         let signatures = signature::local_signatures(self, name, 0);
         if signatures.is_empty() {
             let types = signature::builtin_types(self.workspace)?;

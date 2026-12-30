@@ -996,6 +996,11 @@ codeunit 50111 Caller
             ("Route(Re|, 20261230D)", Some("Ready")),
             ("Route(Re|, Time())", Some("Details")),
             ("Route(Re|, Time)", Some("Details")),
+            ("Route(Re|, Today + 1)", Some("Ready")),
+            ("Route(Re|, GetDue)", Some("Ready")),
+            ("Route(Re|, this.GetDue())", Some("Ready")),
+            ("Route(Re|, This.\"Get Due\"())", Some("Ready")),
+            ("Route(Re|, this.GetDue)", Some("Ready")),
             ("Route(Re|, Due + (/* 📦 */ -2))", Some("Ready")),
             ("Deliver(Due + 1, Re|)", Some("Ready")),
             ("Due := Re|", Some("Due")),
@@ -1005,6 +1010,8 @@ codeunit 50111 Caller
             ("Route(Re|, Due + Order.Delay)", None),
             ("Route(Re|, Due + Missing)", None),
             ("Route(Re|, Missing())", None),
+            ("Route(Re|, this.Today())", None),
+            ("Route(Re|, this.Missing())", None),
             ("Order.Due := Re|", None),
             ("Stage := Re|", None),
             ("Missing := Re|", None),
@@ -1015,6 +1022,8 @@ codeunit 50111 Caller
                     local procedure Route(Description: Text; Planned: Time) begin end;
                     local procedure Deliver(Planned: Date; Flag: Boolean) begin end;
                     local procedure Deliver(Planned: Time; Description: Text) begin end;
+                    local procedure GetDue(): Date begin exit(0D); end;
+                    local procedure "Get Due"(): Date begin exit(0D); end;
                     procedure RunTest()
                     var
                         Due: Date;

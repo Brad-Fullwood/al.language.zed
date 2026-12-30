@@ -516,11 +516,10 @@ impl<'a> CallContext<'a> {
         let Some(value) = postfix.named_child(0).and_then(|p| p.named_child(0)) else {
             return false;
         };
-        let bare = postfix.named_child_count() == 1;
-        if !matches!(value.kind(), "name" | "type_keyword") {
-            return bare;
-        }
-        if bare {
+        if postfix.named_child_count() == 1 {
+            if !matches!(value.kind(), "name" | "type_keyword") {
+                return true;
+            }
             let Some(raw) = self.text.get(value.byte_range()) else {
                 return false;
             };
@@ -533,24 +532,11 @@ impl<'a> CallContext<'a> {
             {
                 return !var.type_name.eq_ignore_ascii_case("Enum");
             }
-            // Ordinary bare names can also refer to a workspace object.
-            if value.kind() != "type_keyword" {
-                return false;
-            }
-        } else if postfix.named_child_count() != 2
-            || !postfix.named_child(1).is_some_and(|suffix| {
-                suffix.kind() == "call_suffix"
-                    && suffix
-                        .child_by_field_name("call")
-                        .is_some_and(|args| args.named_child_count() == 0)
-            })
-        {
-            return false;
         }
-        // A parameterless function like Time() has no argument that could
-        // depend on a package. Its result must also be independent of one.
-        self.postfix_type(postfix)
-            .is_some_and(|ty| ty.subject.is_none())
+        // Do not consult package or object names while indexing. Even a
+        // known function's return type can need a package for conversions.
+        self.parameterless_value(postfix)
+            .is_some_and(|ty| ty.type_subtype.is_none())
     }
 
     fn argument(&self, range: Range<usize>) -> Option<Argument> {
@@ -622,17 +608,22 @@ impl<'a> CallContext<'a> {
                 ));
             }
         }
-        let ty = if alone && value.kind() == "type_keyword" {
-            // A bare keyword can name a function (Time) but a static
-            // receiver such as ErrorInfo is not itself an argument value.
-            self.named_call_result(value.utf8_text(self.text.as_bytes()).ok()?, None)
+        let ty = if let Some(ty) = self.parameterless_value(postfix) {
+            ty
+        } else if alone && matches!(value.kind(), "name" | "type_keyword") {
+            // A static receiver such as ErrorInfo is not itself a value.
+            if value.kind() == "type_keyword" {
+                return None;
+            }
+            self.resolve_text(self.text.get(value.byte_range())?)
+                .ok()??
         } else {
             self.resolve_chain(resolution::access_path::Receiver {
                 postfix,
                 end: postfix.end_byte(),
             })
-        }
-        .ok()??;
+            .ok()??
+        };
         Some(TypeShape::parse(
             &resolution::type_text::format_type_detail(&ty.type_name, ty.type_subtype.as_deref()),
         ))

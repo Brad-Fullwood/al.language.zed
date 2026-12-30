@@ -940,6 +940,47 @@ codeunit 50111 Queue
     }
 
     #[test]
+    fn bare_calls_are_not_replaced_by_objects_with_the_same_name() {
+        let ws = Workspace::new();
+        for (n, name) in ["Today", "NextDue"].iter().enumerate() {
+            ws.file_index.add_file(
+                format!("/test/{name}.Codeunit.al").into(),
+                format!("codeunit {} {name} {{}}", 50110 + n),
+            );
+        }
+        // alc 18 resolves the implicit calls even in a project containing
+        // both codeunits. A local variable only wins without parentheses.
+        let declarations = "local procedure Route(CountArg: Integer; Planned: Time) begin end;
+                            local procedure Route(Flag: Boolean; Planned: Date) begin end;";
+        for (vars, expr, expected) in [
+            ("", "Today", "Enabled"),
+            ("", "NextDue", "Enabled"),
+            ("", "Today + 1", "Enabled"),
+            ("Today: Time;", "Today", "Amount"),
+            ("Today: Time;", "Today()", "Enabled"),
+            ("NextDue: Time;", "NextDue", "Amount"),
+            ("NextDue: Time;", "NextDue()", "Enabled"),
+            ("NextDue: Time;", "this.NextDue()", "Enabled"),
+            ("NextDue: Time;", "this.NextDue", "Enabled"),
+        ] {
+            let items =
+                complete_with_variables(&ws, &format!("Route(|, {expr})"), declarations, vars);
+            let names: Vec<_> = labels(&items)
+                .into_iter()
+                .filter(|name| matches!(*name, "Enabled" | "Amount"))
+                .collect();
+            assert_eq!(names, [expected], "{vars} {expr}");
+        }
+        // Globals are not methods of this codeunit.
+        let items = complete_with(&ws, "Route(|, this.Today())", declarations);
+        let names = labels(&items);
+        assert!(
+            names.contains(&"Enabled") && names.contains(&"Amount"),
+            "{names:?}"
+        );
+    }
+
+    #[test]
     fn array_arguments_check_rank_and_element_type_and_require_storage_for_var() {
         let ws = Workspace::new();
         let declarations = r#"
