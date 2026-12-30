@@ -1032,7 +1032,7 @@ pub(crate) async fn publish_diagnostics(
         uri,
         text,
         expected_client_version,
-        FileTrigger::Change,
+        FileTrigger::Refresh,
     )
     .await;
 }
@@ -1040,7 +1040,9 @@ pub(crate) async fn publish_diagnostics(
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FileTrigger {
     Open,
-    Change,
+    Refresh,
+    /// Earliest time the expensive checks may start for this edit.
+    Edit(tokio::time::Instant),
     /// The project compiler will check this exact buffer with its callers.
     ProjectSave,
 }
@@ -1121,6 +1123,11 @@ pub(crate) async fn publish_queued_diagnostics(
     // The queued project pass already includes the transaction rules.
     if trigger == FileTrigger::ProjectSave {
         return;
+    }
+    // Keep both phases in the document's cancellable task. A second edit
+    // after the local report must still cancel this pending compiler pass.
+    if let FileTrigger::Edit(deadline) = trigger {
+        tokio::time::sleep_until(deadline).await;
     }
     schedule_transaction_refresh(server, uri, &text, expected_client_version).await;
 

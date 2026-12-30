@@ -2426,6 +2426,91 @@ mod project_diagnostics_close_tests {
         assert!(response.is_ok(), "initialize failed: {response:?}");
     }
 
+    /// Measure the two quiet periods on Tokio's clock. A real-time threshold
+    /// would test the build machine's load as well as the edit scheduler.
+    #[tokio::test(start_paused = true)]
+    async fn editing_reports_syntax_before_the_compiler_and_restarts_both_timers() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let (mut service, mut socket) = LspService::new(AlLsp::new);
+        initialize(&mut service).await;
+        let server = service.inner();
+        let uri = Url::parse("file:///proj/Ghost.Codeunit.al").unwrap();
+        {
+            let mut config = server.workspace.config.write().await;
+            config.diagnostics_scope = al_project::config::DiagnosticsScope::OpenFiles;
+            config.diagnostics_trigger = al_project::config::DiagnosticsTrigger::Continuous;
+            // The disabled compiler writes an empty result to the cache. This
+            // lets the test observe the second pass without a .NET runtime.
+            config.enable_code_analysis = false;
+        }
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), SAVED.to_owned(), 0)
+            .unwrap();
+        al_workspace::on_document_change(&server.workspace, &uri, SAVED);
+        let change = |version, text: &str| {
+            server.did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier::new(uri.clone(), version),
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    text: text.to_owned(),
+                    range: None,
+                    range_length: None,
+                }],
+            })
+        };
+        let mut edited = Instant::now();
+        // Repair the syntax immediately after the first report. Neither the
+        // compiler nor the transaction graph should start on the broken text.
+        for (version, text) in [(1, BROKEN), (2, SAVED)] {
+            edited = Instant::now();
+            change(version, text).await;
+            let report = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let message = socket.next().await.expect("client is live");
+                    if message.method() == "textDocument/publishDiagnostics" {
+                        break message;
+                    }
+                }
+            })
+            .await
+            .expect("a versioned native report");
+            let params = report.params().unwrap();
+            assert_eq!(params["uri"], uri.as_str());
+            assert_eq!(params["version"], version);
+            assert_eq!(
+                params["diagnostics"].as_array().unwrap().is_empty(),
+                version == 2
+            );
+            assert!(
+                edited.elapsed() <= Duration::from_millis(150),
+                "first report took {:?}",
+                edited.elapsed()
+            );
+            assert!(!server
+                .semantic_diagnostic_cache
+                .lock()
+                .await
+                .contains_key(&uri));
+            assert!(!server.transaction_tasks.lock().await.contains_key(&uri));
+        }
+        let task = server.diag_tasks.lock().await.remove(&uri).unwrap();
+        task.await.unwrap();
+        assert!(
+            (Duration::from_millis(400)..=Duration::from_millis(405)).contains(&edited.elapsed()),
+            "the compiler window should start at the last edit, elapsed {:?}",
+            edited.elapsed()
+        );
+        assert!(server
+            .semantic_diagnostic_cache
+            .lock()
+            .await
+            .contains_key(&uri));
+        assert!(server.transaction_tasks.lock().await.contains_key(&uri));
+    }
+
     /// Every diagnostics array sent to the client for `uri`, in order.
     ///
     /// The socket has to be read while the test runs: a client send completes
@@ -3009,7 +3094,8 @@ mod project_diagnostics_close_tests {
                 }],
             })
             .await;
-        tokio::time::sleep(DIAGNOSTICS_DEBOUNCE * 2).await;
+        let task = server.diag_tasks.lock().await.remove(&uri).unwrap();
+        task.await.unwrap();
         settle().await;
 
         let sent = std::mem::take(&mut *publishes.lock().unwrap());

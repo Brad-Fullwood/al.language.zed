@@ -206,126 +206,144 @@ async fn test_edit_a04_change_file_updates_semantic_tokens() {
     client.shutdown().await;
 }
 
+const EDIT_FILE: &str = "src/edit_test.al";
+
+async fn edit_client(text: &str) -> (tempfile::TempDir, LspClient) {
+    // The shared example project already declares both object IDs. Open a
+    // real on-disk copy by itself so AL-NC001 cannot race the first report.
+    let project = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    std::fs::create_dir(project.path().join("src")).unwrap();
+    std::fs::write(project.path().join(EDIT_FILE), text).unwrap();
+    let mut client = LspClient::spawn_zed(
+        project.path(),
+        serde_json::json!({"al": {
+            "diagnosticsScope": "openFiles", "diagnosticsTrigger": "continuous",
+            "enableCodeAnalysis": false, "backgroundCodeAnalysis": false,
+            "enableNativeLint": true
+        }}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.open_file_no_wait(EDIT_FILE, text).await, 0);
+    (project, client)
+}
+
+/// drain_diagnostics keeps the latest report and drops its version. Check
+/// the first one for the requested edit, even if another pass follows.
+async fn first_report(client: &mut LspClient, version: i32) -> Vec<serde_json::Value> {
+    use tokio::time::{Duration, Instant};
+    let uri = client.file_uri(EDIT_FILE);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Some((method, mut params)) = client
+        .next_notification(deadline.saturating_duration_since(Instant::now()))
+        .await
+    {
+        if method == "textDocument/publishDiagnostics"
+            && params["uri"] == uri
+            && params["version"] == version
+        {
+            return serde_json::from_value(params["diagnostics"].take()).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no first report for {uri} v{version}"
+        );
+    }
+    panic!("no first report for {uri} v{version}");
+}
+
 #[tokio::test]
 async fn test_edit_b01_diagnostics_appear_after_introducing_error() {
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
-    client.open_file("src/edit_test.al", INITIAL_CODEUNIT).await;
-
-    // Initial: drain the open notification so we start clean
-    let _initial_diags = client.drain_diagnostics();
-
-    // change_file() waits for publishDiagnostics, so the notification is
-    // buffered and available immediately after it returns.
+    let (_project, mut client) = edit_client(INITIAL_CODEUNIT).await;
+    assert!(first_report(&mut client, 0).await.is_empty());
     client
-        .change_file("src/edit_test.al", EDITED_CODEUNIT_SYNTAX_ERROR)
+        .change_file_no_wait(EDIT_FILE, EDITED_CODEUNIT_SYNTAX_ERROR)
         .await;
-
-    let diags = client.drain_diagnostics();
-    let uri = client.file_uri("src/edit_test.al");
-    // The server must publish a diagnostics notification for the edited file
-    // specifically — not just any file. This is the observable evidence that
-    // the server processed the didChange notification.
-    assert!(
-        diags.contains_key(&uri),
-        "server should publish diagnostics for the edited file URI after introducing an error. Got: {:?}",
-        diags.keys().collect::<Vec<_>>()
+    let errors = first_report(&mut client, 1).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["code"], "AL0111");
+    assert_eq!(errors[0]["severity"], 1);
+    assert_eq!(
+        errors[0]["range"],
+        serde_json::json!({
+            "start": {"line": 7, "character": 8},
+            "end": {"line": 7, "character": 15}
+        })
     );
-
     client.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_edit_b02_diagnostics_clear_after_fixing_error() {
-    // AL-L001 belongs to the retired legacy native-lint catalog.
-    // This test verifies that:
-    //   1. The server processes the file with empty begin..end without crashing, and
-    //   2. AL-L001 does NOT reappear now that native rules use AL-NL IDs.
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
-
-    client.open_file("src/edit_test.al", EMPTY_BEGIN_END).await;
-    let diags = client.drain_diagnostics();
-    let uri = client.file_uri("src/edit_test.al");
-    let initial_codes: Vec<&str> = diags
-        .get(&uri)
-        .map(|d| {
-            d.iter()
-                .filter_map(|v| v.get("code").and_then(|c| c.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(
-        !initial_codes.contains(&"AL-L001"),
-        "retired legacy code AL-L001 must not appear: got {initial_codes:?}"
-    );
-
-    client
-        .change_file("src/edit_test.al", INITIAL_CODEUNIT)
+    let (project, mut client) = edit_client(EMPTY_BEGIN_END).await;
+    // Empty procedures no longer produce the retired AL-L001.
+    assert!(first_report(&mut client, 0).await.is_empty());
+    let prefix = "        /* 🐦 */ Message('ok'";
+    let column = prefix.encode_utf16().count() as u32;
+    let broken = client
+        .change_range_no_wait(EDIT_FILE, (4, 0)..(4, 0), &format!("{prefix};\n"))
         .await;
-    let diags = client.drain_diagnostics();
-    let fixed_codes: Vec<&str> = diags
-        .get(&uri)
-        .map(|d| {
-            d.iter()
-                .filter_map(|v| v.get("code").and_then(|c| c.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(
-        !fixed_codes.contains(&"AL-L001"),
-        "AL-L001 must not appear after edit: got {fixed_codes:?}"
+    let errors = first_report(&mut client, broken).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["code"], "AL0104");
+    assert_eq!(
+        errors[0]["range"]["start"],
+        serde_json::json!({"line":4,"character":column})
     );
-
+    let cursor = (4, column);
+    let fixed = client
+        .change_range_no_wait(EDIT_FILE, cursor..cursor, ")")
+        .await;
+    // An explicit empty list is what clears the squiggle in the editor.
+    let cleared = first_report(&mut client, fixed).await;
+    assert!(cleared.is_empty(), "{cleared:?}");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(EDIT_FILE)).unwrap(),
+        EMPTY_BEGIN_END
+    );
     client.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_edit_b03_lint_diagnostics_update_on_edit() {
-    // AL-L007 belongs to the retired legacy native-lint catalog.
-    // This test verifies that:
-    //   1. AL-L007 does NOT reappear even with a TODO comment present, and
-    //   2. The server processes edits without crashing.
-    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
-
-    let with_todo = r#"codeunit 50100 "Edit Test"
-{
-    procedure HelloWorld()
-    begin
-        // TODO: implement this
-    end;
-}"#;
-    client.open_file("src/edit_test.al", with_todo).await;
-    let diags = client.drain_diagnostics();
-    let uri = client.file_uri("src/edit_test.al");
-    let codes: Vec<&str> = diags
-        .get(&uri)
-        .map(|d| {
-            d.iter()
-                .filter_map(|v| v.get("code").and_then(|c| c.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(
-        !codes.contains(&"AL-L007"),
-        "retired legacy code AL-L007 must not appear: got {codes:?}"
+    let table = TABLE_AL.replace(
+        "    keys",
+        "    // TODO: confirm field classification\n    keys",
     );
-
-    client
-        .change_file("src/edit_test.al", INITIAL_CODEUNIT)
-        .await;
-    let diags = client.drain_diagnostics();
-    let codes: Vec<&str> = diags
-        .get(&uri)
-        .map(|d| {
-            d.iter()
-                .filter_map(|v| v.get("code").and_then(|c| c.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(
-        !codes.contains(&"AL-L007"),
-        "AL-L007 must not appear after edit: got {codes:?}"
-    );
-
+    let (_project, mut client) = edit_client(&table).await;
+    let mut version = 0;
+    // Fix one field at a time. No retired AL-L007 for the TODO, no loss
+    // of the second field's warning when the first one is fixed.
+    for (line, expected) in [(4, vec![4, 5]), (5, vec![5])] {
+        let warnings = first_report(&mut client, version).await;
+        let mut lines = Vec::new();
+        for warning in warnings {
+            assert_eq!(warning["code"], "AL-NL002", "{warning}");
+            assert_eq!(warning["severity"], 2);
+            assert_eq!(warning["source"], "al-lint");
+            lines.push(warning["range"]["start"]["line"].as_u64().unwrap());
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        let field = table.lines().nth(line as usize).unwrap();
+        let cursor = (
+            line,
+            field.strip_suffix('}').unwrap().encode_utf16().count() as u32,
+        );
+        version = client
+            .change_range_no_wait(
+                EDIT_FILE,
+                cursor..cursor,
+                "DataClassification = CustomerContent; ",
+            )
+            .await;
+    }
+    assert!(first_report(&mut client, version).await.is_empty());
     client.shutdown().await;
 }
 

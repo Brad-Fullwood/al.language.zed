@@ -38,9 +38,10 @@ fn content_modified_error() -> tower_lsp::jsonrpc::Error {
     }
 }
 
-/// Debounce delay for diagnostics: wait this long after the last keystroke before running.
-/// prevents bridge calls (up to 5s) from blocking hover/completion.
-const DIAGNOSTICS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+/// Give local diagnostics a short pause for a burst of keystrokes. The
+/// compiler bridge and transaction graph still wait for a longer pause.
+const EDIT_NATIVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+const EDIT_COMPILER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Group notifications from Save All, formatting, and disk watchers. A save
 /// has already signalled the end of typing, so it need not wait a full second.
@@ -54,7 +55,7 @@ const PROJECT_SEMANTIC_DEBOUNCE: std::time::Duration = std::time::Duration::from
 ///
 /// That pass recomputes syntax diagnostics for *every* indexed file, so running
 /// it on the per-keystroke debounce made each typing pause O(workspace). The
-/// changed file is still refreshed on the 400 ms debounce; the project-wide
+/// changed file refreshes on its own timers; the project-wide
 /// generation follows a typing burst (and every save).
 const WORKSPACE_DIAGNOSTICS_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -218,9 +219,8 @@ impl AlLsp {
 }
 
 impl AlLsp {
-    /// Schedule the diagnostics of an edit: after `DIAGNOSTICS_DEBOUNCE` of
-    /// quiet, the same two-phase publish as an open or a save, so the
-    /// compiler and analyzer findings follow the text as it is typed.
+    /// Schedule both phases from the same edit. Local syntax and lint can
+    /// arrive while the compiler is still waiting for typing to settle.
     ///
     /// A newer keystroke aborts the pending run for the same document, so only
     /// the last one in a burst does the work. Other documents keep theirs. The
@@ -258,17 +258,22 @@ impl AlLsp {
 
         let server = Arc::clone(&self.0);
         let uri_key = uri.clone();
+        let queued = tokio::time::Instant::now();
         let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
             let (text, version, trigger) = match immediate {
                 Some(snapshot) => snapshot,
                 None => {
-                    tokio::time::sleep(DIAGNOSTICS_DEBOUNCE).await;
+                    tokio::time::sleep_until(queued + EDIT_NATIVE_DEBOUNCE).await;
                     let Some((text, version)) =
                         server.workspace.documents.get_text_and_client_version(&uri)
                     else {
                         return;
                     };
-                    (text, version, diagnostics::FileTrigger::Change)
+                    (
+                        text,
+                        version,
+                        diagnostics::FileTrigger::Edit(queued + EDIT_COMPILER_DEBOUNCE),
+                    )
                 }
             };
             diagnostics::publish_queued_diagnostics(&server, &uri, text, version, trigger).await;
