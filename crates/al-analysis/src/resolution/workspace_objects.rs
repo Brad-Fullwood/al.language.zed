@@ -83,6 +83,18 @@ pub(super) fn receiver_targets(
     subtype: &str,
     keyword: &str,
 ) -> Vec<ObjectTarget> {
+    // A quoted dotted identifier must never fall back to namespace lookup.
+    if subtype.starts_with('"')
+        && subtype.ends_with('"')
+        && subtype.contains('.')
+        && super::type_text::split_last(subtype, ".").is_none()
+    {
+        let mut targets = named_targets(workspace, caller, &subtype.unquote_identifier(), keyword);
+        if let Some(uri) = caller {
+            restrict_to_visible_namespace(workspace, uri, &mut targets);
+        }
+        return targets;
+    }
     let mut targets = named_targets(workspace, caller, subtype, keyword);
     if targets.is_empty() && subtype.contains('.') {
         if let Some((namespace, name)) = super::type_text::split_last(subtype, ".") {
@@ -98,6 +110,31 @@ pub(super) fn receiver_targets(
         restrict_to_visible_namespace(workspace, uri, &mut targets);
     }
     targets
+}
+
+/// Signature help can list members from the first indexed object. Its
+/// return type is not evidence for a chain if another source declares it.
+pub(crate) fn ambiguous_receiver_source(
+    workspace: &Workspace,
+    uri: &Url,
+    ty: &ResolvedType,
+) -> bool {
+    let Some(subtype) = ty.type_subtype.as_deref() else {
+        return false;
+    };
+    let targets = receiver_targets(workspace, Some(uri), subtype, &ty.type_name);
+    let mut sources = targets.iter().filter_map(ObjectTarget::source);
+    let Some((path, info)) = sources.next() else {
+        return false;
+    };
+    sources.next().is_some()
+        || workspace
+            .file_index
+            .object_infos_in(path)
+            .iter()
+            .filter(|o| o.kind == info.kind && o.name.is_identifier(&info.name))
+            .count()
+            > 1
 }
 
 /// A page extension inherits Rec and xRec from the page it actually

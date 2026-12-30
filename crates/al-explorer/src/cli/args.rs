@@ -58,19 +58,26 @@ pub struct LiveArgs {
     pub live_timeout_ms: u64,
 }
 
-/// Standalone Field Journey formats, written to stdout.
+/// Standalone Field Journey formats.
 #[derive(clap::Args)]
-#[group(multiple = false)]
+#[group(skip)]
 pub struct JourneyExport {
-    /// Markdown with source links
+    /// Include one hop of resolved calls to procedures that write the field
     #[arg(long)]
+    pub callers: bool,
+    /// Markdown with source links
+    #[arg(long, group = "journey_format")]
     pub markdown: bool,
     /// Linked SVG diagram
-    #[arg(long)]
+    #[arg(long, group = "journey_format")]
     pub svg: bool,
     /// Offline HTML with a diagram and expandable evidence
-    #[arg(long)]
+    #[arg(long, group = "journey_format")]
     pub html: bool,
+    /// Save a new report in an existing directory in the declaration project.
+    /// Requires --markdown, --html or --svg. Never overwrites a file.
+    #[arg(long, value_name = "PATH", requires = "journey_format")]
+    pub output: Option<std::path::PathBuf>,
 }
 
 #[derive(Parser)]
@@ -367,13 +374,15 @@ Examples:
         /// Column number (1-based)
         col: u32,
     },
-    /// Trace a declared table field offline in the supplied AL files only.
+    /// Trace a table field offline in the supplied files and directories.
     ///
-    /// Select the field name, using a 1-based line and UTF-16 column.
+    /// Select the field name at its declaration or an unambiguous use, using
+    /// a 1-based line and UTF-16 column. Include the declaration as a file
+    /// or via --source-dir when selecting a use in another file.
     /// Reports static assignment, two-argument Record.Validate, read and
     /// unknown sites. Dynamic targets and runtime flow are outside the scan.
     #[command(
-        after_help = "Example: al-explorer field-journey Dispatch.al 8 18 Card.al List.al --json"
+        after_help = "Example: al-explorer field-journey Dispatch.al 8 18 Card.al --source-dir src --json"
     )]
     FieldJourney {
         #[command(flatten)]
@@ -383,6 +392,10 @@ Examples:
         col: u32,
         /// Additional AL source files to include in this search
         sources: Vec<std::path::PathBuf>,
+        /// Recursively include AL files from this directory (repeatable).
+        /// No directories are scanned by default.
+        #[arg(long = "source-dir", value_name = "DIR")]
+        source_dirs: Vec<std::path::PathBuf>,
     },
     /// Show signature help for function call at a position
     Signature {
@@ -1070,6 +1083,48 @@ mod clap_wiring_tests {
         let mut full = vec!["al-explorer"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full)
+    }
+
+    #[test]
+    fn source_dirs_are_scoped_to_field_journey() {
+        let cli = parse(&[
+            "field-journey",
+            "Dispatch.al",
+            "8",
+            "18",
+            "--source-dir",
+            "App",
+            "Card.al",
+            "--source-dir",
+            "Shared",
+            "List.al",
+        ])
+        .unwrap();
+        let Commands::FieldJourney {
+            sources,
+            source_dirs,
+            ..
+        } = cli.command
+        else {
+            panic!("expected field-journey");
+        };
+        assert_eq!(
+            sources,
+            ["Card.al", "List.al"].map(std::path::PathBuf::from)
+        );
+        assert_eq!(source_dirs, ["App", "Shared"].map(std::path::PathBuf::from));
+        assert!(parse(&["field-journey", "Dispatch.al", "8", "18", "--source-dir"]).is_err());
+        assert!(
+            parse(&[
+                "references",
+                "Dispatch.al",
+                "8",
+                "18",
+                "--source-dir",
+                "App"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

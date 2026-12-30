@@ -50,6 +50,19 @@ pub(crate) fn split_last<'a>(value: &'a str, needle: &str) -> Option<(&'a str, &
     Some((&value[..idx], &value[idx + needle.len()..]))
 }
 
+/// Preserve the last namespace separator through lookup, which also
+/// accepts decoded literal names from the workspace index.
+pub(super) fn source_object_name(raw: &str) -> String {
+    match split_last(raw, ".") {
+        Some((ns, name)) => format!(
+            r#"{}."{}""#,
+            ns.trim(),
+            al_project::scaffold::al_escape_name(&name.trim().unquote_identifier())
+        ),
+        None => raw.to_owned(),
+    }
+}
+
 pub(crate) fn parse_type_expr(value: &str) -> ResolvedType {
     let trimmed = value.trim();
     // `array[10] of Text` names an array of `Text`; splitting on the first
@@ -72,7 +85,11 @@ pub(crate) fn parse_type_expr(value: &str) -> ResolvedType {
         let subtype = subtype.trim().trim_matches('\'');
         // Decode an individual quoted identifier once. A qualified name
         // must keep the quotes around its final component until lookup.
-        let clean_subtype = if subtype.contains('.') && split_last(subtype, ".").is_some() {
+        let clean_subtype = if subtype.contains('.')
+            && (name.is_identifier("Record") || name.is_identifier("Codeunit"))
+        {
+            std::borrow::Cow::Owned(source_object_name(subtype))
+        } else if subtype.contains('.') && split_last(subtype, ".").is_some() {
             std::borrow::Cow::Borrowed(subtype)
         } else {
             subtype.unquote_identifier()

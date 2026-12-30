@@ -99,7 +99,7 @@ pub(super) fn source_action_add_parens(
                 }) => via
                     .resolve(workspace, uri, &receiver, &name, Some(0), at)
                     .ok()?,
-                Some(AccessTarget::SectionName | AccessTarget::UnresolvedWith) => return None,
+                Some(AccessTarget::SectionName | AccessTarget::UnresolvedReceiver) => return None,
                 None => None,
             };
         // Keep incomplete calls such as MyHelper and Rec.Modify. A quoted

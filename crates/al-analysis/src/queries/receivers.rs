@@ -118,12 +118,21 @@ impl CallContext<'_> {
             let Some(name) = al_syntax::node_text_clean(member, self.text.as_bytes()) else {
                 return Ok(None);
             };
+            // AL permits F.Pick and F.Pick(). Neither spelling proves
+            // which source owns Pick when the receiver is duplicated.
+            if crate::resolution::workspace_objects::ambiguous_receiver_source(
+                self.workspace,
+                self.uri,
+                &ty,
+            ) {
+                return Ok(None);
+            }
+            let on_this = index == 0
+                && self
+                    .text
+                    .get(value.byte_range())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("this"));
             if suffix.kind() == "member_call_suffix" {
-                let on_this = index == 0
-                    && self
-                        .text
-                        .get(value.byte_range())
-                        .is_some_and(|name| name.eq_ignore_ascii_case("this"));
                 let Some(help) = signature::receiver_signatures(self, &ty, &name, 0, !on_this)
                 else {
                     return Ok(None);
@@ -140,19 +149,23 @@ impl CallContext<'_> {
                 self.uri,
                 &ty,
                 &name,
-                ProcedureLookup::Call(None),
+                ProcedureLookup::Call(Some(0)),
                 Some(self.position),
             )?
             else {
-                return Ok(None);
-            };
-            let Some(next) = member.type_info else {
                 return Ok(None);
             };
             writable = matches!(
                 member.kind,
                 ResolvedMemberKind::Field { .. } | ResolvedMemberKind::Variable { .. }
             );
+            let next = if matches!(member.kind, ResolvedMemberKind::Procedure { .. }) {
+                signature::receiver_signatures(self, &ty, &name, 0, !on_this)
+                    .and_then(|help| self.call_result(None, &help.signatures))
+            } else {
+                member.type_info
+            };
+            let Some(next) = next else { return Ok(None) };
             ty = next;
         }
         Ok(Some((ty, writable)))
