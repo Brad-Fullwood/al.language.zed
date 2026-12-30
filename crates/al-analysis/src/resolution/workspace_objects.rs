@@ -140,19 +140,62 @@ pub(crate) fn ambiguous_receiver_source(
 /// A page extension inherits Rec and xRec from the page it actually
 /// extends, including when the base is installed only as a symbol package.
 pub(super) fn page_source_table(workspace: &Workspace, uri: &Url, page: &str) -> Option<String> {
-    match receiver_targets(workspace, Some(uri), page, "Page")
-        .into_iter()
-        .next()?
-    {
+    match table_binding(workspace, Some(uri), page, "Page", "SourceTable")? {
+        TableBinding::Named(table) => Some(table),
+        TableBinding::Absent => None,
+    }
+}
+
+pub(super) enum TableBinding {
+    Absent,
+    Named(String),
+}
+
+/// A missing declaration or an unresolved numeric table ID does not prove
+/// that the property was omitted. Keep the generic signature in that case.
+pub(super) fn table_binding(
+    workspace: &Workspace,
+    uri: Option<&Url>,
+    name: &str,
+    kind: &str,
+    property: &str,
+) -> Option<TableBinding> {
+    let mut targets = receiver_targets(workspace, uri, name, kind).into_iter();
+    let target = targets.next()?;
+    if kind == "Codeunit" && targets.next().is_some() {
+        return None;
+    }
+    match target {
         ObjectTarget::Source { path, info, .. } => {
             let entry = workspace.file_index.cached_parse_entry(&path)?;
             let object = entry
                 .1
                 .root_node()
                 .named_descendant_for_byte_range(info.range.start_byte, info.range.end_byte)?;
-            al_syntax::binding::object_property(object, entry.0.as_bytes(), "SourceTable")
+            let src = entry.0.as_bytes();
+            match al_syntax::binding::object_property(object, src, property) {
+                Some(name) => Some(TableBinding::Named(name)),
+                None if al_syntax::binding::property_assignment(object, src, property)
+                    .is_some() =>
+                {
+                    None
+                }
+                None => Some(TableBinding::Absent),
+            }
         }
-        ObjectTarget::Package(entry) => workspace.symbols.table_property(&entry, "SourceTable"),
+        ObjectTarget::Package(entry) => {
+            if !entry
+                .properties
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(property))
+            {
+                return Some(TableBinding::Absent);
+            }
+            workspace
+                .symbols
+                .table_property(&entry, property)
+                .map(TableBinding::Named)
+        }
     }
 }
 
@@ -528,21 +571,34 @@ impl ReceiverSource<'_> {
         self.object.children.iter().flatten()
     }
 
+    /// Reuse each declaration for visibility, arity and attributes. Callers
+    /// offering every method already have a line index for documentation.
     pub fn procedures<'a>(
         &'a self,
         name: Option<&'a str>,
-    ) -> impl Iterator<Item = &'a al_syntax::SyntaxDocumentSymbol> {
-        self.children().filter(move |child| {
-            crate::queries::is_procedure_symbol(child.kind.into())
-                && name.is_none_or(|name| child.name.is_identifier(name))
-                && !(self.external
-                    && al_syntax::find_node_at_position(
-                        self.tree,
-                        self.text,
-                        child.selection_range.start,
-                    )
-                    .and_then(|node| al_syntax::binding::outermost_name(node).parent())
-                    .is_some_and(super::calls::is_local))
+        lines: Option<&'a al_syntax::SourceLines<'a>>,
+    ) -> impl Iterator<
+        Item = (
+            &'a al_syntax::SyntaxDocumentSymbol,
+            Option<tree_sitter::Node<'a>>,
+        ),
+    > {
+        self.children().filter_map(move |child| {
+            if !crate::queries::is_procedure_symbol(child.kind.into())
+                || name.is_some_and(|name| !child.name.is_identifier(name))
+            {
+                return None;
+            }
+            let at = child.selection_range.start;
+            let declaration = match lines {
+                Some(lines) => lines.node_at_position(self.tree, at),
+                None => al_syntax::find_node_at_position(self.tree, self.text, at),
+            }
+            .and_then(|node| al_syntax::binding::outermost_name(node).parent());
+            if self.external && declaration.is_some_and(super::calls::is_local) {
+                return None;
+            }
+            Some((child, declaration))
         })
     }
 }
@@ -854,7 +910,7 @@ mod tests {
                 &receiver,
                 Some((&caller, Position::default())),
                 |source| {
-                    names.extend(source.procedures(None).map(|p| p.name.clone()));
+                    names.extend(source.procedures(None, None).map(|(p, _)| p.name.clone()));
                 },
             );
             assert_eq!(names, expected, "{ty}");

@@ -82,6 +82,7 @@ const BARE: &str = r#"codeunit 50121 "Reserve posting slot"
         BindSubscription(this);
         UnbindSubscription(this);
         SetPath(ApplicationPath());
+        SetPath(Format(0));
     end;
     local procedure SetPath(Value: Text)
     begin
@@ -150,12 +151,92 @@ async fn bare_functions_follow_the_same_target_in_menus_hovers_and_arguments() {
             on_prem,
             "{target} argument"
         );
-        assert!(values.contains(&"Format") && !values.contains(&"LockTimeout"));
+        assert!(values.contains(&"UserId") && !values.contains(&"LockTimeout"));
+        assert!(!values.contains(&"Format"), "{target} empty call");
+        let (row, col) = at(BARE, "SetPath(Fo|rmat(0)");
+        let items = client.completion(FILE, row, col).await;
+        assert!(
+            completion_labels(&items).contains(&"Format"),
+            "{target} with arguments"
+        );
         let (row, col) = at(BARE, "LockTimeout(|false)");
         let choices = client.completion(FILE, row, col).await;
         let mut values = completion_labels(&choices);
         values.sort_unstable();
         assert_eq!(values, ["false", "true"], "boolean argument");
+    }
+    client.shutdown().await;
+}
+
+/// Codeunit.Run (static) and a particular codeunit's Run do not share
+/// a parameter list. Changing TableNo affects both the hint and the menu.
+#[tokio::test]
+async fn run_follows_the_instances_table_no_in_an_unsaved_tab() {
+    const SAMPLE: &str = r#"codeunit 50158 "Verify Shipment"
+{
+    // table binding
+    procedure Verify()
+    var
+        EmptyTask: Codeunit "Empty Ledger Task";
+        Reader: Codeunit "First Ledger Reader";
+        Ledger: Record "First Ledger";
+        Allowed: Boolean;
+    begin
+        Allowed := this.Run();
+        Allowed := EmptyTask.Run();
+        Allowed := Reader.Run();
+        Reader.Run(Ledger);
+    end;
+}"#;
+    let (_project, mut client) = start(true).await;
+    for table in [false, true, false] {
+        let source = SAMPLE.replace(
+            "// table binding",
+            if table {
+                r#"TableNo = "First Ledger";"#
+            } else {
+                ""
+            },
+        );
+        client.change_file_no_wait(FILE, &source).await;
+        for (receiver, requires_record) in [("EmptyTask", false), ("Reader", true), ("this", table)]
+        {
+            let (line, col) = at(&source, &format!("Allowed := {receiver}.|Run()"));
+            let items = client.completion(FILE, line, col).await;
+            let labels = completion_labels(&items);
+            assert_eq!(
+                labels.contains(&"Run"),
+                !requires_record,
+                "{receiver} {table} {labels:?}"
+            );
+            let (line, col) = at(&source, &format!("Allowed := {receiver}.Run(|)"));
+            let arguments = client.completion(FILE, line, col).await;
+            let names = completion_labels(&arguments);
+            assert_eq!(
+                names.contains(&"Ledger"),
+                requires_record,
+                "{receiver} {table} {names:?}"
+            );
+            assert!(!names.contains(&"Allowed"), "{receiver} {table} {names:?}");
+            let help = client
+                .signature_help(FILE, line, col)
+                .await
+                .unwrap_or_else(|| panic!("Run signature for {receiver}, table {table}"));
+            let signature = &help["signatures"][0];
+            assert_eq!(
+                signature["parameters"].as_array().map_or(0, Vec::len),
+                usize::from(requires_record),
+                "{receiver} {table} {signature}"
+            );
+            if requires_record {
+                assert!(
+                    signature["label"]
+                        .as_str()
+                        .is_some_and(|label| label.contains("First Ledger")),
+                    "{receiver} {signature}"
+                );
+            }
+        }
     }
     client.shutdown().await;
 }

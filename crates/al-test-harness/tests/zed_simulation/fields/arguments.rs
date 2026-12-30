@@ -361,7 +361,11 @@ async fn an_import_in_the_caller_cannot_redirect_a_packaged_enum_field() {
                 "Name":"Enum","Subtype":{"Name":"StageKind","Id":50156}
             }},
             {"Id":3,"Name":"Allocation","TypeDefinition":allocation}
-        ],"Methods":[{"Name":"Allocate","Parameters":[{"Name":"Needed","TypeDefinition":allocation}]}]}]}
+        ],"Methods":[
+            {"Name":"Allocate","Parameters":[{"Name":"Needed","TypeDefinition":allocation}]},
+            {"Name":"GetStage","Parameters":[{"Name":"Needed","TypeDefinition":allocation}],"ReturnTypeDefinition":allocation},
+            {"Name":"CurrentStage","ReturnTypeDefinition":allocation}
+        ]}]}
     ]});
     let app =
         super::super::symbol_package::symbol_package_with_source(id, "Logistics", symbols, &[]);
@@ -426,6 +430,17 @@ codeunit 50164 "Review Stock"
         labels.sort_unstable();
         assert_eq!(labels, [" ", "Allocated", "SupplyStage"], "{before}");
     }
+    let (items, _) = line
+        .accept_value(
+            "Header.Allocation := Header.",
+            "Cu",
+            "CurrentStage",
+            "CurrentStage()",
+        )
+        .await;
+    let mut labels = completion_labels(&items);
+    labels.sort_unstable();
+    assert_eq!(labels, ["Allocation", "CurrentStage"]);
     line.accept_value(
         "Header.Allocation := Header.Allocation::",
         "",

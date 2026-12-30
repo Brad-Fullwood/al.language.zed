@@ -288,7 +288,10 @@ pub(super) fn help_at(
     }
     let builtins = builtins?;
     if call.before_name.ends_with('.') {
-        return None;
+        // An explicit 'this' can bind an instance method such as Run.
+        // The owner's own declarations won above. Never try a global.
+        let receiver = site.resolve_text("this").ok()??;
+        return builtin_signatures(site, &receiver, &name, active);
     }
     help_for(global_signatures(site, builtins, &name, active), active)
 }
@@ -397,13 +400,25 @@ fn help_for(signatures: Vec<SignatureInfo>, active: u32) -> Option<SignatureHelp
     })
 }
 
-fn source_signature(child: &al_syntax::SyntaxDocumentSymbol, active: u32) -> SignatureInfo {
+fn source_signature(
+    child: &al_syntax::SyntaxDocumentSymbol,
+    declaration: Option<tree_sitter::Node<'_>>,
+    active: u32,
+) -> SignatureInfo {
     let detail = child.detail.as_deref().unwrap_or("()");
+    let mut parameters = parse_parameters_from_detail(detail);
+    // Display parameters omit trailing defaults. Resolve them the same
+    // way as completion and navigation for both bare and qualified calls.
+    if let Some(counts) = declaration.and_then(resolution::calls::parameter_counts) {
+        for parameter in parameters.iter_mut().skip(*counts.start()) {
+            parameter.is_optional = true;
+        }
+    }
     SignatureInfo {
         return_type: resolution::type_text::extract_return_type(detail).map(str::to_owned),
         label: format!("{}{}", child.name, detail),
         documentation: None,
-        parameters: parse_parameters_from_detail(detail),
+        parameters,
         active_parameter: Some(active),
     }
 }
@@ -425,19 +440,27 @@ pub(super) fn receiver_signatures(
         active,
         public_only,
     );
-    if let Some(result) = help_for(signatures, active) {
-        return Some(result);
-    }
+    help_for(signatures, active).or_else(|| builtin_signatures(site, receiver, name, active))
+}
+
+fn builtin_signatures(
+    site: &CallContext<'_>,
+    receiver: &resolution::ResolvedType,
+    name: &str,
+    active: u32,
+) -> Option<SignatureHelpResult> {
+    let workspace = site.workspace;
     let cache = workspace.semantic_cache.read().ok()?;
     let builtin = resolution::members::builtin_for(&cache, receiver)?;
     let owner = receiver
         .type_name
         .strip_suffix("Class")
         .unwrap_or(&receiver.type_name);
-    let signatures = resolution::members::builtin_methods(builtin, receiver, site.target())
-        .filter(|method| method.name.is_identifier(name))
-        .map(|method| builtin_signature_info(owner, &method, active))
-        .collect();
+    let signatures =
+        resolution::members::builtin_methods(workspace, Some(site.uri), builtin, receiver)
+            .filter(|method| method.name.is_identifier(name))
+            .map(|method| builtin_signature_info(owner, &method, active))
+            .collect();
     help_for(signatures, active)
 }
 
@@ -448,7 +471,7 @@ pub(super) fn local_signatures(
 ) -> Vec<SignatureInfo> {
     site.procedures()
         .filter(|child| child.name.is_identifier(name))
-        .map(|child| source_signature(child, active))
+        .map(|child| source_signature(child, site.procedure_node(child), active))
         .collect()
 }
 
@@ -474,23 +497,8 @@ fn declared_signatures(
                 Some((uri, position)),
                 |mut source| {
                     source.external |= public_only;
-                    for child in source.procedures(Some(name)) {
-                        let mut signature = source_signature(child, active);
-                        // Display parameters omit optionality. Use the same
-                        // trailing defaults as navigation for AL source.
-                        if let Some(counts) = al_syntax::find_node_at_position(
-                            source.tree,
-                            source.text,
-                            child.selection_range.start,
-                        )
-                        .and_then(|node| binding::outermost_name(node).parent())
-                        .and_then(resolution::calls::parameter_counts)
-                        {
-                            for param in signature.parameters.iter_mut().skip(*counts.start()) {
-                                param.is_optional = true;
-                            }
-                        }
-                        signatures.push(signature);
+                    for (child, declaration) in source.procedures(Some(name), None) {
+                        signatures.push(source_signature(child, declaration, active));
                     }
                 },
             );

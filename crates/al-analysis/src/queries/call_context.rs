@@ -141,6 +141,13 @@ impl<'a> CallContext<'a> {
         super::local_procedures(self.symbols(), self.position)
     }
 
+    pub(super) fn procedure_node(&self, child: &SyntaxDocumentSymbol) -> Option<Node<'_>> {
+        self.resolver
+            .line_index()
+            .node_at_position(self.tree, child.selection_range.start)
+            .and_then(|node| al_syntax::binding::outermost_name(node).parent())
+    }
+
     /// Missing arguments or a closing paren can put the caret outside the
     /// recovered WITH body. The call name still belongs to the right scope.
     pub(super) fn call_node(&self, call: &CallSite<'_>) -> Option<Node<'_>> {
@@ -685,32 +692,37 @@ impl Argument {
         if resolution::type_text::split_array_element(&parameter.type_name).is_some() {
             return accepts_array(expected, &self.ty);
         }
-        site.accepts_scalar(expected, &self.ty, conversion)
+        // An earlier argument of unknown type must not rule out an overload.
+        site.scalar_compatibility(expected, &self.ty, conversion) != Some(false)
     }
 }
 
 impl CallContext<'_> {
-    pub(super) fn accepts_scalar(
+    pub(super) fn scalar_compatibility(
         &self,
         expected: &TypeShape,
         actual: &TypeShape,
         conversion: ConversionContext,
-    ) -> bool {
+    ) -> Option<bool> {
         if !actual.dimensions.is_empty() {
             // The offline documentation uses Any for untyped arguments.
-            return expected.keyword().eq_ignore_ascii_case("Joker")
-                || expected.keyword().eq_ignore_ascii_case("Any");
+            return Some(
+                expected.keyword().eq_ignore_ascii_case("Joker")
+                    || expected.keyword().eq_ignore_ascii_case("Any"),
+            );
         }
         if expected.keyword().eq_ignore_ascii_case("Enum")
             && actual.keyword().eq_ignore_ascii_case("Enum")
         {
             if let (Some(target), Some(source)) = (&expected.subject, &actual.subject) {
                 if target.same_object(source) == Some(false) {
-                    return conversion != ConversionContext::VarArgument
-                        && self.accepts_other_enum(target);
+                    return Some(
+                        conversion != ConversionContext::VarArgument
+                            && self.accepts_other_enum(target),
+                    );
                 }
             }
         }
-        expected.accepts_value(actual, conversion) != Some(false)
+        expected.accepts_value(actual, conversion)
     }
 }

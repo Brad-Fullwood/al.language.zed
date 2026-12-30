@@ -14,6 +14,7 @@ use super::completions::{
 };
 use super::{property_completions, signature, Position};
 use crate::resolution;
+use crate::resolution::{CompletionCandidate, CompletionCandidateKind};
 
 type Items = Result<Option<Vec<CompletionEntry>>, WorkspaceStateError>;
 
@@ -120,7 +121,7 @@ pub(super) fn argument_items(
 
 /// Only constrain a whole value. A comparison, another suffix, or a later
 /// operand may change the type of the expression containing this member.
-pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEntry]) -> Items {
+pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionCandidate]) -> Items {
     let Some(prefix) =
         al_syntax::context::prefix_at(site.text, site.position.line, site.position.character)
     else {
@@ -178,22 +179,29 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEn
             let array = resolution::type_text::split_array_element(ty).is_some();
             let mut expected = TypeShape::parse(ty);
             site.qualify_subject(&mut expected);
-            let accepts = |member: &&CompletionEntry| {
-                let method = member.kind == CompletionKind::Method;
-                if edit.called && !method {
-                    return false;
-                }
-                if method && context == ConversionContext::VarArgument {
-                    return false;
-                }
+            let known = expected.accepts_value(&expected, context) == Some(true);
+            let accepts = |member: &&CompletionCandidate| {
+                // ValueEdit covers a bare name or an existing empty call.
+                // Both must work without supplying another argument.
+                let method = match member.kind {
+                    CompletionCandidateKind::Method { requires_arguments } => {
+                        if requires_arguments || context == ConversionContext::VarArgument {
+                            return false;
+                        }
+                        true
+                    }
+                    _ if edit.called => return false,
+                    _ => false,
+                };
                 let Some(detail) = member.detail.as_deref() else {
-                    return true;
+                    return !known;
                 };
                 let ty = if method {
                     let Some(ret) = resolution::type_text::extract_return_type(detail) else {
-                        // The fallback catalogue has names only. Only a complete
-                        // signature without a result proves a method is void.
-                        return al_syntax::context::scan_signature(detail, |_, _, _| {}).is_none();
+                        // Name-only fallback methods can still be browsed
+                        // when the caller has no known value type.
+                        return !known
+                            && al_syntax::context::scan_signature(detail, |_, _, _| {}).is_none();
                     };
                     ret
                 } else {
@@ -219,9 +227,19 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEn
                 {
                     return false;
                 }
-                site.accepts_scalar(&expected, &actual, context)
+                // Unlike an unfinished operand used to select an overload,
+                // a suggestion for a known target must actually fit.
+                site.scalar_compatibility(&expected, &actual, context)
+                    .unwrap_or(!known)
             };
-            Ok(Some(members.iter().filter(accepts).cloned().collect()))
+            Ok(Some(
+                members
+                    .iter()
+                    .filter(accepts)
+                    .cloned()
+                    .map(from_lsp_completion)
+                    .collect(),
+            ))
         },
     )
 }
@@ -241,7 +259,7 @@ fn same_option(expected: &TypeShape, actual: &TypeShape) -> bool {
 fn field_designators(
     site: &CallContext<'_>,
     record: &signature::RecordCall<'_>,
-    member: Option<(&str, &[CompletionEntry])>,
+    member: Option<(&str, &[CompletionCandidate])>,
 ) -> Result<Vec<CompletionEntry>, WorkspaceStateError> {
     if let Some((qualifier, members)) = member {
         if !record.owns_field(site, qualifier) {
@@ -249,8 +267,9 @@ fn field_designators(
         }
         return Ok(members
             .iter()
-            .filter(|item| item.kind == CompletionKind::Field)
+            .filter(|item| item.kind == CompletionCandidateKind::Field)
             .cloned()
+            .map(from_lsp_completion)
             .collect());
     }
     // In a table's own SetRange, a variable can hide the field even in
@@ -323,7 +342,7 @@ fn value_items(
     assignment: Option<resolution::access_path::ValuePath<'_>>,
     call: Option<al_syntax::context::CallSite<'_>>,
     scope: Scope,
-    member: Option<(&str, &[CompletionEntry])>,
+    member: Option<(&str, &[CompletionCandidate])>,
     values: impl Fn(&str, ConversionContext, Option<&str>) -> Items,
 ) -> Items {
     let position = site.position;
@@ -537,6 +556,14 @@ impl CallContext<'_> {
         scope: Scope,
         values: &impl Fn(&str, ConversionContext, Option<&str>) -> Items,
     ) -> Items {
+        // A known empty parameter list has no values to offer. Falling back
+        // to general completion would suggest even unrelated records here.
+        if call.active_parameter == 0
+            && !signatures.is_empty()
+            && signatures.iter().all(|s| s.parameters.is_empty())
+        {
+            return Ok(Some(Vec::new()));
+        }
         let mut seen = std::collections::HashSet::new();
         let mut items = Vec::new();
         for candidate in self.matching_signatures(call, signatures) {
@@ -720,6 +747,10 @@ impl CallContext<'_> {
                     .as_deref()
                     .and_then(resolution::type_text::extract_return_type)
                     .is_some_and(compatible)
+                    && self
+                        .procedure_node(procedure)
+                        .and_then(resolution::calls::parameter_counts)
+                        .is_none_or(|counts| counts.contains(&0))
                 {
                     items.push(procedure_item(procedure));
                 }
@@ -730,7 +761,9 @@ impl CallContext<'_> {
                 let types = signature::builtin_types(self.workspace)?;
                 items.extend(
                     resolution::globals::functions(&types, self.target())
-                        .filter(|f| f.return_type().is_some_and(compatible))
+                        .filter(|f| {
+                            !f.requires_arguments() && f.return_type().is_some_and(compatible)
+                        })
                         .map(builtin_item),
                 );
             }
@@ -792,7 +825,18 @@ mod tests {
         declarations: &str,
         variables: &str,
     ) -> Vec<CompletionEntry> {
-        let text = format!(
+        complete_source(ws, &caller_source(call, declarations, variables))
+    }
+
+    fn complete_indexed(ws: &Workspace, call: &str, declarations: &str) -> Vec<CompletionEntry> {
+        let source = caller_source(call, declarations, "");
+        ws.file_index
+            .add_file("/test/calls.al".into(), source.replace('|', ""));
+        complete_source(ws, &source)
+    }
+
+    fn caller_source(call: &str, declarations: &str, variables: &str) -> String {
+        format!(
             r#"namespace Example.Tools;
 
 codeunit 50100 Caller
@@ -830,8 +874,7 @@ codeunit 50100 Caller
         {call};
     end;
 }}"#
-        );
-        complete_source(ws, &text)
+        )
     }
 
     fn complete_source(ws: &Workspace, text: &str) -> Vec<CompletionEntry> {
@@ -1006,6 +1049,41 @@ codeunit 50111 Queue
     }
 
     #[test]
+    fn whole_values_keep_the_overload_that_can_be_called_without_arguments() {
+        let ws = Workspace::new();
+        let declarations = r#"local procedure QuoteDate(Basis: Date): Date begin exit(Basis); end;
+            local procedure QuoteDate(): Date begin exit(Today()); end;
+            local procedure "Ship (Before)"(): Date begin exit(Today()); end;
+            local procedure "Carrier's (Due)"(Basis: Date): Date begin exit(Basis); end;
+            local procedure Estimate(Basis: Date): Date begin exit(Basis); end;"#;
+        for call in [
+            "PickDate(|)",
+            "PickDate(Qu|oteDate())",
+            "Due := this.|",
+            "Due := this.Qu|oteDate(/* keep */)",
+        ] {
+            let items = complete_indexed(&ws, call, declarations);
+            let names = labels(&items);
+            for name in ["NextDue", "QuoteDate", "Ship (Before)"] {
+                assert!(names.contains(&name), "{call} missing {name} in {names:?}");
+            }
+            for name in ["Estimate", "Carrier's (Due)", "CalcDate", "DT2Date"] {
+                assert!(!names.contains(&name), "{call} included {name}");
+            }
+            let chosen = items.iter().find(|item| item.label == "QuoteDate").unwrap();
+            assert_eq!(chosen.detail.as_deref(), Some("(): Date"), "{call}");
+        }
+        for call in [
+            "this.|",
+            "PickDate(this.|(Due))",
+            "PickDate(this.E|stimate(Due))",
+        ] {
+            let items = complete_indexed(&ws, call, declarations);
+            assert!(labels(&items).contains(&"Estimate"), "{call}");
+        }
+    }
+
+    #[test]
     fn boolean_parameters_offer_typed_values_and_var_requires_storage() {
         let ws = Workspace::new();
         assert_eq!(
@@ -1043,11 +1121,13 @@ codeunit 50111 Queue
         for expr in ["PickText(|)", "CaptionText := |"] {
             let values = complete(&ws, expr);
             let names = labels(&values);
-            for text in ["CaptionText", "DescriptionLabel", "ShipCode", "Format"] {
+            for text in ["CaptionText", "DescriptionLabel", "ShipCode", "UserId"] {
                 assert!(names.contains(&text), "{expr}: {text} in {names:?}");
             }
             assert!(
-                !names.contains(&"Message") && !names.contains(&"Amount"),
+                !names.contains(&"Format")
+                    && !names.contains(&"Message")
+                    && !names.contains(&"Amount"),
                 "{expr}"
             );
         }
@@ -1365,6 +1445,15 @@ codeunit 50111 Queue
             }],
             "18.0",
         );
+        for call in ["PickDate(|)", "Due := |()"] {
+            let items = complete(&ws, call);
+            assert!(labels(&items).contains(&"ReadSlot"), "{call}");
+        }
+        let items = complete(&ws, "Amount := |");
+        for name in ["ReadSlot", "NeedsInput"] {
+            assert!(!labels(&items).contains(&name), "{name}");
+        }
+        assert!(labels(&items).contains(&"Ambiguous"));
         let declarations = "local procedure Route(CountArg: Integer; Size: Integer) begin end;
                             local procedure Route(Flag: Boolean; Planned: Date) begin end;";
         for (expr, expected) in [
@@ -1646,11 +1735,13 @@ codeunit 50111 Queue
                 field(2, "Due Day", "Date"),
                 field(3, "Units", "Integer"),
                 field(4, "Title", "Code[20]"),
+                field(5, "Image", "Media"),
             ],
         );
         for (name, result) in [
             ("IsLate", Some("Boolean")),
             ("Refresh", None),
+            ("RecordId", Some("RecordId")),
             ("DueDate", Some("Date")),
             ("ReadyStates", Some("array[4] of Boolean")),
             ("ReadyGrid", Some("array[2,3] of Boolean")),
@@ -1800,7 +1891,9 @@ codeunit 50111 Queue
                 names.contains(&"On Hold") && names.contains(&"IsLate"),
                 "{call}: {names:?}"
             );
-            for bad in ["Units", "Due Day", "Title", "DueDate", "Refresh"] {
+            for bad in [
+                "Units", "Due Day", "Title", "DueDate", "Refresh", "RecordId", "Image",
+            ] {
                 assert!(!names.contains(&bad), "{call}: {bad}");
             }
         }
@@ -2899,6 +2992,9 @@ page 50100 "Customer Card" {{
                 "{call}"
             );
         }
-        assert!(labels(&complete(&ws, "SetFlag(Cust.|)")).contains(&"SetRange"));
+        // A name-only fallback has no return type or parameter list.
+        // It remains useful for browsing, but cannot supply a Boolean.
+        assert!(labels(&complete(&ws, "Cust.|")).contains(&"SetRange"));
+        assert_eq!(labels(&complete(&ws, "SetFlag(Cust.|)")), ["Blocked"]);
     }
 }

@@ -209,15 +209,15 @@ fn expression_items(
                             item.insert_text = None;
                         }
                     }
-                    items.extend(lsp_items.into_iter().map(from_lsp_completion));
-                    if !items.is_empty() {
+                    if !lsp_items.is_empty() {
                         if let Some(mut filtered) =
-                            super::argument_completions::member_value_items(&site, &items)?
+                            super::argument_completions::member_value_items(&site, &lsp_items)?
                         {
                             finalize_completion_items(&mut filtered);
                             return Ok(Some(filtered));
                         }
                     }
+                    items.extend(lsp_items.into_iter().map(from_lsp_completion));
                 }
             }
             if items.is_empty() {
@@ -724,7 +724,7 @@ fn finalize_completion_items(items: &mut Vec<CompletionEntry>) {
 pub(super) fn from_lsp_completion(item: resolution::CompletionCandidate) -> CompletionEntry {
     let kind = match item.kind {
         resolution::CompletionCandidateKind::Variable => CompletionKind::Variable,
-        resolution::CompletionCandidateKind::Method => CompletionKind::Method,
+        resolution::CompletionCandidateKind::Method { .. } => CompletionKind::Method,
         resolution::CompletionCandidateKind::Field => CompletionKind::Field,
         resolution::CompletionCandidateKind::EnumMember => CompletionKind::EnumMember,
     };
@@ -1194,7 +1194,18 @@ mod tests {
         use resolution::CompletionCandidateKind as K;
         let cases = [
             (K::Variable, CompletionKind::Variable),
-            (K::Method, CompletionKind::Method),
+            (
+                K::Method {
+                    requires_arguments: true,
+                },
+                CompletionKind::Method,
+            ),
+            (
+                K::Method {
+                    requires_arguments: false,
+                },
+                CompletionKind::Method,
+            ),
             (K::Field, CompletionKind::Field),
             (K::EnumMember, CompletionKind::EnumMember),
         ];
@@ -1215,7 +1226,9 @@ mod tests {
     fn from_lsp_completion_passes_through_fields() {
         let cand = resolution::CompletionCandidate {
             label: "Foo".to_string(),
-            kind: resolution::CompletionCandidateKind::Method,
+            kind: resolution::CompletionCandidateKind::Method {
+                requires_arguments: true,
+            },
             detail: Some("(A: Text)".to_string()),
             documentation: Some("docs".to_string()),
             insert_text: Some("Foo()".to_string()),

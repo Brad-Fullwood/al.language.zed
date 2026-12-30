@@ -37,7 +37,7 @@ pub(crate) struct CompletionCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompletionCandidateKind {
     Variable,
-    Method,
+    Method { requires_arguments: bool },
     Field,
     EnumMember,
 }
@@ -297,25 +297,23 @@ pub(crate) fn member_items(
                     });
                 }
             }
-            for child in source.procedures(None) {
+            for (child, declaration) in source.procedures(None, Some(&lines)) {
                 workspace_symbols += 1;
                 let documentation =
                     doc_comment_at(&lines, child.selection_range.start.line as usize)
                         .map(|d| format_xml_doc(&d));
                 items.push(CompletionCandidate {
                     label: child.name.clone(),
-                    kind: CompletionCandidateKind::Method,
+                    kind: CompletionCandidateKind::Method {
+                        requires_arguments: declaration
+                            .and_then(super::calls::parameter_counts)
+                            .is_some_and(|counts| *counts.start() != 0),
+                    },
                     detail: child.detail.as_ref().map(|detail| {
                         // Workspace signatures reflect the written declaration.
                         // AL supplies the implicit Boolean in compiled symbols.
                         if detail.ends_with(')')
-                            && al_syntax::find_node_at_position(
-                                source.tree,
-                                source.text,
-                                child.selection_range.start,
-                            )
-                            .and_then(|node| al_syntax::binding::outermost_name(node).parent())
-                            .is_some_and(|procedure| {
+                            && declaration.is_some_and(|procedure| {
                                 al_insight::calls::procedure_attribute_nodes(
                                     procedure,
                                     source.text.as_bytes(),
@@ -349,7 +347,9 @@ pub(crate) fn member_items(
                 index_methods += 1;
                 items.push(CompletionCandidate {
                     label: method.name.clone(),
-                    kind: CompletionCandidateKind::Method,
+                    kind: CompletionCandidateKind::Method {
+                        requires_arguments: !method.parameters.is_empty(),
+                    },
                     detail: Some(format_method_signature(
                         method.name.as_str(),
                         &method.parameters,
@@ -423,14 +423,13 @@ pub(crate) fn member_items(
             component: "semantic_cache",
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
-        let target = caller
-            .map(|(uri, _)| super::target_for(workspace, uri))
-            .unwrap_or_default();
-        for method in builtin_methods(builtin, receiver, target) {
+        for method in builtin_methods(workspace, caller.map(|(uri, _)| uri), builtin, receiver) {
             builtin_count += 1;
             items.push(CompletionCandidate {
                 label: method.name.clone(),
-                kind: CompletionCandidateKind::Method,
+                kind: CompletionCandidateKind::Method {
+                    requires_arguments: method.parameters.iter().any(|p| !p.is_optional),
+                },
                 detail: Some(format_builtin_signature(&method)),
                 documentation: if method.documentation.is_empty() {
                     None
@@ -457,7 +456,9 @@ pub(crate) fn member_items(
             builtin_count += 1;
             items.push(CompletionCandidate {
                 label: name.clone(),
-                kind: CompletionCandidateKind::Method,
+                kind: CompletionCandidateKind::Method {
+                    requires_arguments: false,
+                },
                 detail: Some("Record method".to_string()),
                 documentation: None,
                 insert_text: None,

@@ -67,19 +67,45 @@ pub(crate) fn builtin_for<'a>(
 
 /// Return members valid on this receiver. A bare built-in class name and a
 /// variable of its value type have different methods (e.g. Text.CopyStr vs
-/// MyText.Contains). Only generic methods need to be cloned for substitution.
+/// MyText.Contains). Clone only for generic and receiver-specific signatures.
 pub(crate) fn builtin_methods<'a>(
+    workspace: &Workspace,
+    uri: Option<&Url>,
     builtin: &'a al_semantic::BuiltinType,
     receiver: &'a ResolvedType,
-    target: al_types::app_json::Target,
 ) -> impl Iterator<Item = Cow<'a, al_semantic::BuiltinMethod>> + 'a {
+    use super::workspace_objects::{table_binding, TableBinding};
+    let target = uri
+        .map(|uri| super::target_for(workspace, uri))
+        .unwrap_or_default();
     let static_access = receiver.type_name.ends_with("Class");
     let arguments = collection_arguments(&receiver.type_name);
+    // Microsoft's CodeunitInstanceClass catalog has a single Run(var
+    // Record: Table) template. The compiler substitutes the TableNo
+    // record, or drops the parameter entirely on an unbound codeunit.
+    let run = receiver
+        .type_subtype
+        .as_deref()
+        .filter(|_| builtin.name == "CodeunitInstanceClass" && !static_access)
+        .and_then(|name| table_binding(workspace, uri, name, "Codeunit", "TableNo"));
     builtin
         .methods
         .iter()
         .filter(move |method| method.is_static == static_access && method.available_in(target))
         .map(move |method| {
+            if let Some(binding) = run.as_ref().filter(|_| method.name.is_identifier("Run")) {
+                let mut method = method.clone();
+                match binding {
+                    TableBinding::Absent => method.parameters.clear(),
+                    TableBinding::Named(name) => {
+                        if let Some(record) = method.parameters.first_mut() {
+                            record.type_name =
+                                super::type_text::format_type_detail("Record", Some(name));
+                        }
+                    }
+                }
+                return Cow::Owned(method);
+            }
             let Some((_, first, second)) = arguments else {
                 return Cow::Borrowed(method);
             };
@@ -949,7 +975,7 @@ pub(crate) fn resolve_member_at(
         }
 
         if let Some(builtin) = builtin_for(&cache, receiver) {
-            for method in builtin_methods(builtin, receiver, super::target_for(workspace, uri)) {
+            for method in builtin_methods(workspace, Some(uri), builtin, receiver) {
                 if method.name.is_identifier(target_name) {
                     tracing::debug!(
                         member = %target_name,
@@ -1001,7 +1027,7 @@ pub(crate) fn resolve_builtin_overloads(
             component: "semantic_cache",
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
-        for method in builtin_methods(builtin, receiver, super::target_for(workspace, uri)) {
+        for method in builtin_methods(workspace, Some(uri), builtin, receiver) {
             if method.name.is_identifier(target_name) {
                 results.push(ResolvedMember {
                     name: method.name.clone(),
