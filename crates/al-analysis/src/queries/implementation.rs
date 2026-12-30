@@ -1000,6 +1000,102 @@ tableextension 50104 Foreign extends Purchasing.Demo { fields { field(50104; "Co
     }
 
     #[test]
+    fn page_extension_rec_uses_the_extended_pages_source_table() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Demo",
+            "table 50100 Demo { fields { field(1; Hook; Integer) {} } }",
+        );
+        open(&ws, "Base", "page 50101 BasePage { SourceTable = Demo; }");
+        let ext = open(
+            &ws,
+            "Ext",
+            r#"pageextension 50102 Extra extends BasePage {
+    trigger OnOpenPage()
+    begin
+        Rec.Hook := 1;
+        Rec.Validate(Hook, 2);
+    end;
+}"#,
+        );
+        assert_eq!(usage_hits(&ws, &table, 0, 38), [3, 4]);
+        assert_eq!(usage_hits(&ws, &ext, 3, 13), [3, 4]);
+        assert_eq!(usage_hits(&ws, &ext, 4, 22), [3, 4]);
+    }
+
+    #[test]
+    fn bare_table_and_with_fields_require_a_unique_binding() {
+        let ws = Workspace::new();
+        open(&ws, "Interface", "interface Hook {}");
+        open(&ws, "Impl", "codeunit 50103 Impl implements Hook {}");
+        let table = open(
+            &ws,
+            "Demo",
+            r#"table 50100 Demo {
+    fields { field(1; Hook; Integer) {} }
+    procedure RunIt()
+    begin
+        Hook := 1;
+        Message(Format(Hook));
+        Validate(Hook, 2);
+    end;
+}"#,
+        );
+        open(
+            &ws,
+            "Other",
+            "table 50101 Other { fields { field(1; Hook; Integer) {} } }",
+        );
+        let reader = open(
+            &ws,
+            "Reader",
+            r#"codeunit 50102 Reader {
+    procedure Bad(D: Record Demo; d: Record Other)
+    begin
+        with D do Hook := 2;
+        with Demo do Hook := 3;
+    end;
+    procedure Good(D: Record Demo)
+    begin
+        with D do Hook := 4;
+    end;
+}"#,
+        );
+        assert_eq!(usage_hits(&ws, &table, 1, 23), [4, 6, 8]);
+        assert_eq!(usage_hits(&ws, &table, 5, 24), [4, 6, 8]);
+        assert_eq!(usage_hits(&ws, &table, 6, 18), [4, 6, 8]);
+        assert_eq!(usage_hits(&ws, &reader, 8, 19), [4, 6, 8]);
+        assert!(usage_hits(&ws, &reader, 3, 19).is_empty());
+        assert!(usage_hits(&ws, &reader, 4, 22).is_empty());
+    }
+
+    #[test]
+    fn extension_field_requires_one_declaration_across_the_table() {
+        let ws = Workspace::new();
+        open(&ws, "Base", "table 50100 Demo {}");
+        let ext = open(&ws, "Extra", "tableextension 50101 Extra extends Demo { fields {\nfield(50101; Hook; Integer) {} } }");
+        let reader = open(&ws, "Reader", "codeunit 50102 Reader { procedure RunIt(D: Record Demo) begin\nD.Hook := 1;\nMessage(Format(D.Hook)); end; }");
+        assert_eq!(usage_hits(&ws, &ext, 1, 14), [1]);
+        assert_eq!(usage_hits(&ws, &reader, 2, 18), [1]);
+        open(
+            &ws,
+            "Second",
+            "tableextension 50103 More extends Demo { fields { field(50103; Hook; Integer) {} } }",
+        );
+        assert!(usage_hits(&ws, &ext, 1, 14).is_empty());
+        assert!(usage_hits(&ws, &reader, 2, 18).is_empty());
+        open(&ws, "Second", "tableextension 50103 More extends Demo {}");
+        open(
+            &ws,
+            "Base",
+            "table 50100 Demo { fields { field(1; Hook; Integer) {} } }",
+        );
+        assert!(usage_hits(&ws, &ext, 1, 14).is_empty());
+        assert!(usage_hits(&ws, &reader, 2, 18).is_empty());
+    }
+
+    #[test]
     fn overloaded_record_calls_bind_field_arguments_by_argument_type() {
         let ws = Workspace::new();
         let demo = open(
@@ -1023,22 +1119,24 @@ tableextension 50104 Foreign extends Purchasing.Demo { fields { field(50104; "Co
         F.Pick(T).SetRange(Hook, 1);
         F.Pick(T).Validate(Hook, 1);
         F.Pick(Missing).Validate(Hook, 1);
+        F.Pick(T).ModifyAll(Hook, 2);
     end;
 }"#,
         );
         let a = "procedure Pick(I: Integer): Record Demo begin end;";
         let b = "procedure Pick(T: Text): Record Other begin end;";
-        for (first, second) in [(a, b), (b, a)] {
+        let c = "procedure Pick(I: Integer): Integer begin end;";
+        for (first, second) in [(c, b), (b, c), (a, b), (b, a)] {
             open(
                 &ws,
                 "Factory",
                 &format!("codeunit 50103 Factory {{ {first} {second} }}"),
             );
-            assert_eq!(usage_hits(&ws, &reader, 5, 28), [4, 6]);
-            assert_eq!(usage_hits(&ws, &reader, 6, 28), [4, 6]);
+            assert_eq!(usage_hits(&ws, &reader, 5, 28), [4, 6, 8]);
+            assert_eq!(usage_hits(&ws, &reader, 6, 28), [4, 6, 8]);
             assert!(usage_hits(&ws, &reader, 7, 34).is_empty());
             assert_eq!(usage_hits(&ws, &demo, 0, 38), [3]);
-            assert_eq!(usage_hits(&ws, &other, 0, 39), [4, 6]);
+            assert_eq!(usage_hits(&ws, &other, 0, 39), [4, 6, 8]);
         }
     }
 

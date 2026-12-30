@@ -1685,6 +1685,15 @@ mod implementation_capability_tests {
             "/proj/Demo.al".into(),
             "table 50100 Demo { fields { field(1; Code; Code[20]) {} } }".into(),
         );
+        server.workspace.file_index.add_file(
+            "/proj/Base.al".into(),
+            "page 50102 BasePage { SourceTable = Demo; }".into(),
+        );
+        let extension = Url::parse("file:///proj/Extra.al").unwrap();
+        server.workspace.file_index.add_file(
+            extension.to_file_path().unwrap(),
+            "pageextension 50103 Extra extends BasePage { trigger OnOpenPage() begin\nRec.Validate(Code, 'B');\nend; }".into(),
+        );
         let uri = Url::parse("file:///proj/Read.al").unwrap();
         let source = "codeunit 50101 Reader { procedure Run(D: Record Demo) begin\nD.Code := 'A';\nMessage(D.Code);\nend; }";
         server
@@ -1706,10 +1715,13 @@ mod implementation_capability_tests {
             .unwrap();
         assert_eq!(
             response,
-            Some(GotoImplementationResponse::Array(vec![Location::new(
-                uri,
-                Range::new(Position::new(1, 2), Position::new(1, 6))
-            ),]))
+            Some(GotoImplementationResponse::Array(vec![
+                Location::new(
+                    extension,
+                    Range::new(Position::new(1, 13), Position::new(1, 17))
+                ),
+                Location::new(uri, Range::new(Position::new(1, 2), Position::new(1, 6))),
+            ]))
         );
     }
 
