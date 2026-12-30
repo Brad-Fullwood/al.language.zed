@@ -229,6 +229,50 @@ mod fixtures {
     use super::*;
 
     #[test]
+    fn sorting_keeps_wrapped_caption_options_with_their_inline_property() {
+        // Reduced from seed 03304d4a. The first semicolon ends ApplicationArea,
+        // but the same line also starts a Caption that wraps before MaxLength.
+        let src = "\
+page 50130 Example
+{
+    ApplicationArea = All; Caption = 'First', MaxLength = 30;
+    Editable = true;
+}
+";
+        let opts = FormatOptions {
+            tab_size: 1,
+            insert_spaces: false,
+            max_line_length: 40,
+            sort_properties: true,
+            ..FormatOptions::default()
+        };
+        let once = format_al(src, &opts);
+        assert!(once.contains("Caption = 'First',\n\t\tMaxLength = 30;\n\tEditable = true;"));
+        assert_eq!(token_stream(src), token_stream(&once));
+        assert_eq!(once, format_al(&once, &opts));
+    }
+
+    #[test]
+    fn sorting_a_wrapped_property_cannot_move_a_sibling_out_of_code() {
+        let opts = FormatOptions {
+            sort_properties: true,
+            ..FormatOptions::default()
+        };
+        for tail in [
+            "        MaxLength = 30; }\n",
+            "        MaxLength = 30; /* note\n            continued */\n}\n",
+            "}\npage 50131 Other\n{\n    Caption = 'Other';\n}\n",
+        ] {
+            let src = format!(
+                "page 50130 Example\n{{\n    Editable = true;\n    ApplicationArea = All; Caption = 'First',\n{tail}"
+            );
+            let once = format_al(&src, &opts);
+            assert_eq!(token_stream(&src), token_stream(&once), "{once}");
+            assert_eq!(once, format_al(&once, &opts));
+        }
+    }
+
+    #[test]
     fn conditional_relation_comment_stays_with_its_branch() {
         use algen::Mutation::{JoinLines, Reindent, SwapLines};
 
