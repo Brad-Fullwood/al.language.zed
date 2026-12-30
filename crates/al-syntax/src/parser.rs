@@ -149,8 +149,10 @@ impl AlParser {
     ) -> (Tree, EditScope, InputEdit) {
         let edit = changed_span(old, text);
         let body = enclosing_body(&tree, old, edit.start_byte, edit.old_end_byte);
-        let tree = if let Some(token) = token_preserving_edit(&tree, old, text, &edit) {
-            tree.edit(&token);
+        let move_only = token_preserving_edit(&tree, old, text, &edit)
+            .or_else(|| body.and_then(|_| padding_edit(&tree, old, text, &edit)));
+        let tree = if let Some(span) = move_only {
+            tree.edit(&span);
             tree
         } else {
             tree.edit(&edit);
@@ -310,6 +312,52 @@ fn token_preserving_edit(tree: &Tree, old: &str, new: &str, edit: &InputEdit) ->
     })
 }
 
+// A blank line or indentation change between two tokens leaves the parse
+// intact. Replace the whole existing gap, since Tree::edit may otherwise
+// extend the preceding token on a zero-width insertion at its end.
+fn padding_edit(tree: &Tree, old: &str, new: &str, edit: &InputEdit) -> Option<InputEdit> {
+    let root = tree.root_node();
+    if root.has_error()
+        || !old[edit.start_byte..edit.old_end_byte]
+            .trim_ascii()
+            .is_empty()
+        || !new[edit.start_byte..edit.new_end_byte]
+            .trim_ascii()
+            .is_empty()
+    {
+        return None;
+    }
+    let start = old[..edit.start_byte].trim_ascii_end().len();
+    let suffix = old[edit.old_end_byte..].trim_ascii_start().len();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    // Adding or removing the last separator can split or join tokens.
+    if start == old_end || start == new_end {
+        return None;
+    }
+    let left = root.descendant_for_byte_range(start.checked_sub(1)?, start)?;
+    let right = root.descendant_for_byte_range(old_end, old_end + 1)?;
+    // Whitespace inside a literal, a comment or a directive can be significant.
+    if left.end_byte() != start
+        || right.start_byte() != old_end
+        || [left, right].iter().any(|node| {
+            node.child_count() != 0
+                || node.is_extra()
+                || crate::binding::ancestors(*node).any(|n| n.is_extra())
+        })
+    {
+        return None;
+    }
+    Some(InputEdit {
+        start_byte: start,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_position: left.end_position(),
+        old_end_position: right.start_position(),
+        new_end_position: advance(left.end_position(), &new[start..new_end]),
+    })
+}
+
 /// Match the two unchanged boundaries, measured from opposite ends of
 /// the file. Inserting an end and a new procedure inside a body, or
 /// commenting out the original end, must recheck other files.
@@ -347,16 +395,17 @@ fn enclosing_body(tree: &Tree, source: &str, start: usize, end: usize) -> Option
     Some((begin.end_byte(), source.len() - finish.start_byte()))
 }
 
+fn advance(start: Point, text: &str) -> Point {
+    match text.rsplit_once('\n') {
+        Some((_, tail)) => Point::new(start.row + text.matches('\n').count(), tail.len()),
+        None => Point::new(start.row, start.column + text.len()),
+    }
+}
+
 // LSP ranges address the rope in UTF-16 and a batch can span several
 // intermediate versions. Tree-sitter takes one byte range in the old and
 // final normalized sources. Cover the entire changed span with one edit.
 fn changed_span(old: &str, new: &str) -> InputEdit {
-    fn advance(start: Point, text: &str) -> Point {
-        match text.rsplit_once('\n') {
-            Some((_, tail)) => Point::new(start.row + text.matches('\n').count(), tail.len()),
-            None => Point::new(start.row, start.column + text.len()),
-        }
-    }
     let prefix = old
         .bytes()
         .zip(new.bytes())
@@ -751,6 +800,75 @@ pub fn missing_semicolon_insert_byte_at(tree: &Tree, error_start_byte: usize) ->
 mod tests {
     use super::*;
 
+    fn shape(tree: &Tree) -> Vec<(u16, tree_sitter::Range, bool)> {
+        let mut rows = Vec::new();
+        crate::walk_tree(tree.root_node(), &mut |node| {
+            rows.push((node.kind_id(), node.range(), node.is_missing()));
+        });
+        rows
+    }
+
+    #[test]
+    fn inserting_and_removing_blank_lines_keeps_earlier_local_procedures() {
+        let source = "codeunit 50100 Posting\r\n{\r\n    local procedure Earlier() begin exit; end;\r\n    local procedure Work()\r\n    begin\r\n        Message('📦');\r\n        NextStep();\r\n    end;\r\n}";
+        let symbols: &[&str] = &[];
+        let first_id = |tree: &Tree| {
+            let first = source.find("Earlier").unwrap();
+            let name = tree
+                .root_node()
+                .descendant_for_byte_range(first, first + 1)
+                .unwrap();
+            crate::binding::ancestors(name)
+                .find(|n| n.kind() == "procedure_declaration")
+                .unwrap()
+                .id()
+        };
+        let initial = AlParser::parse_editor_tree(source, symbols, None);
+        let id = first_id(&initial);
+        let mut old = source.to_string();
+        let mut tree = initial.clone();
+        for gap in ["\r\n\r\n        ", "\n\t", " ", "   ", "\r\n        "] {
+            let new = source.replace("\r\n        NextStep", &format!("{gap}NextStep"));
+            let (edited, scope, _) = AlParser::parse_editor_edit(&new, symbols, &old, tree);
+            assert_eq!(scope, EditScope::Body);
+            let fresh = AlParser::parse_editor_tree(&new, symbols, None);
+            assert_eq!(shape(&edited), shape(&fresh), "{gap:?}");
+            assert_eq!(first_id(&edited), id, "reparsed Earlier for {gap:?}");
+            tree = edited;
+            old = new;
+        }
+    }
+
+    #[test]
+    fn padding_must_remain_between_tokens_and_outside_comments_or_directives() {
+        for (body, before, after) in [
+            ("RunCheck();", "RunCheck", "Run Check"),
+            ("if Ready then RunCheck();", "if Ready", "ifReady"),
+            ("// One\n    RunCheck();", "One\n    ", "One "),
+            ("// One two\n    RunCheck();", "One two", "One\n two"),
+            ("RunCheck(); // Note", "; //", ";\n//"),
+            ("Message('One two');", "One two", "One\n two"),
+            (
+                "#if ACTIVE\n    RunCheck();\n#endif",
+                "ACTIVE\n    ",
+                "ACTIVE ",
+            ),
+        ] {
+            let old = format!("codeunit 50100 X {{ procedure Work() begin\n{body}\nend; }}");
+            let new = old.replace(before, after);
+            let symbols = ["ACTIVE"];
+            let tree = AlParser::parse_editor_tree(&old, &symbols, None);
+            assert!(!tree.root_node().has_error(), "{body}");
+            assert!(
+                padding_edit(&tree, &old, &new, &changed_span(&old, &new)).is_none(),
+                "{body}"
+            );
+            let edited = AlParser::parse_editor_tree(&new, &symbols, Some((&old, tree)));
+            let fresh = AlParser::parse_editor_tree(&new, &symbols, None);
+            assert_eq!(shape(&edited), shape(&fresh), "{new}");
+        }
+    }
+
     #[test]
     fn only_edits_within_the_same_executable_block_are_body_only() {
         use EditScope::{Body, Declarations};
@@ -814,14 +932,7 @@ mod tests {
             let next = source.replacen(old, replacement, 1);
             let edited = AlParser::parse_editor_tree(&next, &symbols, Some((&source, tree)));
             let fresh = AlParser::parse_quick_with_symbols(&next, &symbols);
-            let nodes = |tree: &Tree| {
-                let mut rows = Vec::new();
-                crate::walk_tree(tree.root_node(), &mut |node| {
-                    rows.push((node.kind_id(), node.range(), node.is_missing()));
-                });
-                rows
-            };
-            assert_eq!(nodes(&edited), nodes(&fresh.tree), "{next}");
+            assert_eq!(shape(&edited), shape(&fresh.tree), "{next}");
             let errors = AlParser::errors_from_tree(&edited, next.as_bytes());
             assert!(errors
                 .iter()
