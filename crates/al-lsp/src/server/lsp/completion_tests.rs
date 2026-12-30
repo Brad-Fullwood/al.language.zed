@@ -125,6 +125,18 @@ async fn first_local_call_does_not_wait_for_symbol_packages() {
             "Due",
             "Enabled",
         ),
+        (
+            "        /* 📦 */ Route(En|, Due + (/* delay */ -2));",
+            "Flag: Boolean",
+            "Enabled",
+            "Cust",
+        ),
+        (
+            "        Route(|, 20261230D);",
+            "Flag: Boolean",
+            "true",
+            "Cust",
+        ),
     ] {
         let (service, _socket) = LspService::new(AlLsp::new);
         let server = service.inner();
@@ -220,6 +232,9 @@ async fn the_first_member_or_enum_argument_still_waits_for_complete_symbols() {
         "        Helper.CheckFlag(|);",
         "        Cust.Validate(Name, |);",
         "        Route(Cust.Blocked = Cust.Blocked::All, |);",
+        "        Route(En|, Due + Helper.Delay);",
+        "        Route(En|, Due + Missing);",
+        "        Cust.Name := |;",
         "        Stage(|);",
     ] {
         let (service, _socket) = LspService::new(AlLsp::new);

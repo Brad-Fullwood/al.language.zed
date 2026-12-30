@@ -192,8 +192,10 @@ fn signature_help_at(
     };
     let matching = || site.matching_signatures(&call, &help.signatures);
     let selected = if builtins.is_none()
-        && complete.is_some()
-        && !local_argument(&site, call.current_argument)
+        && complete
+            .as_ref()
+            .and_then(|args| args.get(call.active_parameter as usize))
+            .is_some_and(|range| !site.argument_is_local(range))
     {
         // The parser also accepts a single typed letter as a complete value.
         // If the local siblings already select one overload, resolving that
@@ -226,17 +228,6 @@ fn signature_help_at(
     }
     help.active_parameter = help.signatures[index].active_parameter;
     Some(help)
-}
-
-// Without the index only a literal Boolean or a local variable is enough
-// to select an overload. A member or enum may need a package declaration.
-fn local_argument(site: &CallContext<'_>, raw: &str) -> bool {
-    raw.eq_ignore_ascii_case("true")
-        || raw.eq_ignore_ascii_case("false")
-        || site
-            .resolver
-            .resolve_type(&raw.unquote_identifier(), site.position.into())
-            .is_some_and(|var| !var.type_name.eq_ignore_ascii_case("Enum"))
 }
 
 pub(super) fn builtin_types(
@@ -284,8 +275,7 @@ pub(super) fn help_at(
                 .iter()
                 .enumerate()
                 .any(|(i, range)| {
-                    i != call.active_parameter as usize
-                        && !local_argument(site, &site.text[range.clone()])
+                    i != call.active_parameter as usize && !site.argument_is_local(range)
                 })
             {
                 return None;
@@ -927,6 +917,9 @@ codeunit 50111 Caller
         for (value, expected) in [
             ("false", Some(0)),
             ("Due", Some(1)),
+            ("Due + 1", Some(1)),
+            ("(/* 📦 */ Due - 3 * 2)", Some(1)),
+            ("20261230D", Some(1)),
             ("Du", None),
             ("/* 📦 */ Due /* note */", Some(1)),
             ("Order.GetDueDate()", None),
@@ -954,6 +947,9 @@ codeunit 50111 Caller
         let workspace = Workspace::new();
         for (value, expected) in [
             ("Due", Some(0)),
+            ("Due + 1", Some(0)),
+            ("Due - (/* offset */ -2)", Some(0)),
+            ("Due + Order.Delay", None),
             ("false", Some(1)),
             ("Order.GetDueDate()", None),
             ("Order.Status", None),
@@ -986,6 +982,66 @@ codeunit 50111 Caller
                     "{current}, {value}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn startup_menus_match_ready_menus_for_local_expressions_and_assignment() {
+        use crate::queries::completions::{completions_before_index, completions_native};
+        let workspace = Workspace::new();
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&workspace, types, &version);
+        for (statement, wanted) in [
+            ("Route(Re|, Due + 1)", Some("Ready")),
+            ("Route(Re|, 20261230D)", Some("Ready")),
+            ("Route(Re|, Time())", Some("Details")),
+            ("Route(Re|, Time)", Some("Details")),
+            ("Route(Re|, Due + (/* 📦 */ -2))", Some("Ready")),
+            ("Deliver(Due + 1, Re|)", Some("Ready")),
+            ("Due := Re|", Some("Due")),
+            ("Ready := Re|", Some("Ready")),
+            ("Details := Re|", Some("Details")),
+            ("Route(Re|, Order.Due)", None),
+            ("Route(Re|, Due + Order.Delay)", None),
+            ("Route(Re|, Due + Missing)", None),
+            ("Route(Re|, Missing())", None),
+            ("Order.Due := Re|", None),
+            ("Stage := Re|", None),
+            ("Missing := Re|", None),
+        ] {
+            let code = format!(
+                r#"codeunit 50110 Dispatcher {{
+                    local procedure Route(Flag: Boolean; Planned: Date) begin end;
+                    local procedure Route(Description: Text; Planned: Time) begin end;
+                    local procedure Deliver(Planned: Date; Flag: Boolean) begin end;
+                    local procedure Deliver(Planned: Time; Description: Text) begin end;
+                    procedure RunTest()
+                    var
+                        Due: Date;
+                        Ready: Boolean;
+                        Details: Text[50];
+                        Order: Record "Sales Header";
+                        Stage: Enum "Delivery Stage";
+                    begin
+                        /* 📦 */ {statement};
+                    end;
+                }}"#
+            );
+            let (uri, pos) = open_at_marker(&workspace, &code);
+            let source = workspace.documents.get_text_arc(&uri).unwrap();
+            let early = completions_before_index(&workspace, &uri, &source, pos).unwrap();
+            let Some(label) = wanted else {
+                assert!(early.is_none(), "needs the index: {statement}");
+                continue;
+            };
+            let early = early.unwrap_or_else(|| panic!("waited for the index: {statement}"));
+            assert!(early.iter().any(|item| item.label == label), "{statement}");
+            let ready = completions_native(&workspace, &uri, pos).unwrap();
+            assert_eq!(
+                serde_json::to_value(&early).unwrap(),
+                serde_json::to_value(&ready).unwrap(),
+                "{statement}"
+            );
         }
     }
 

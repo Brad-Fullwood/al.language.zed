@@ -23,6 +23,31 @@ pub(super) enum Scope {
     Workspace,
 }
 
+impl Scope {
+    // Variables and functions for scalar values come from the current
+    // document and AL's catalogue. Other types may need indexed declarations.
+    fn can_list_values(self, ty: &str) -> bool {
+        self == Scope::Workspace
+            || matches!(
+                TypeShape::parse(ty).keyword(),
+                "Boolean"
+                    | "Date"
+                    | "DateTime"
+                    | "Time"
+                    | "Duration"
+                    | "DateFormula"
+                    | "Integer"
+                    | "BigInteger"
+                    | "Decimal"
+                    | "Byte"
+                    | "Char"
+                    | "Text"
+                    | "Code"
+                    | "Guid"
+            )
+    }
+}
+
 pub(super) fn argument_items(
     workspace: &Workspace,
     uri: &Url,
@@ -38,9 +63,6 @@ pub(super) fn argument_items(
         return Ok(None);
     };
     let assignment = resolution::access_path::assignment_target(edit.before);
-    if scope == Scope::Document && assignment.is_some() {
-        return Ok(None);
-    }
     let cached = super::completions::cached_parse(workspace, uri, text);
     let call = if assignment.is_none() {
         let tree = cached.as_ref().map(|(_, tree)| tree);
@@ -192,11 +214,15 @@ fn value_items(
                 .resolver
                 .resolve_type(&target.unquote_identifier(), position.into())
             {
-                return values(
-                    &resolution::type_text::variable_type_detail(&variable),
-                    ConversionContext::Assignment,
-                );
+                let ty = resolution::type_text::variable_type_detail(&variable);
+                if !scope.can_list_values(&ty) {
+                    return Ok(None);
+                }
+                return values(&ty, ConversionContext::Assignment);
             }
+        }
+        if scope == Scope::Document {
+            return Ok(None);
         }
         let Some(expected) = resolution::resolve_expression_type(
             workspace, uri, site.text, site.tree, target, position,
@@ -316,24 +342,7 @@ impl CallContext<'_> {
             else {
                 continue;
             };
-            // The menu for a scalar parameter only needs local declarations
-            // and the bundled AL functions. Enum members and options can be
-            // supplied by other files or packages, even late in startup.
-            if scope == Scope::Document
-                && !matches!(
-                    TypeShape::parse(&arg.type_name).keyword(),
-                    "Boolean"
-                        | "Date"
-                        | "DateTime"
-                        | "Time"
-                        | "Integer"
-                        | "BigInteger"
-                        | "Decimal"
-                        | "Text"
-                        | "Code"
-                        | "Guid"
-                )
-            {
+            if !scope.can_list_values(&arg.type_name) {
                 return Ok(None);
             }
             if !seen.insert((arg.type_name.identifier_key(), arg.is_var)) {

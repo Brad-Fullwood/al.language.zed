@@ -487,7 +487,7 @@ impl<'a> CallContext<'a> {
         })
     }
 
-    fn argument(&self, range: Range<usize>) -> Option<Argument> {
+    fn argument_expression(&self, range: &Range<usize>) -> Option<Node<'_>> {
         if range.is_empty() {
             return None;
         }
@@ -495,9 +495,66 @@ impl<'a> CallContext<'a> {
             .tree
             .root_node()
             .named_descendant_for_byte_range(range.start, range.end)?;
-        let expression = std::iter::successors(Some(node), |n| n.parent())
-            .take_while(|n| n.byte_range() == range)
-            .find(|n| n.kind() == "expression")?;
+        std::iter::successors(Some(node), |n| n.parent())
+            .take_while(|n| n.byte_range() == *range)
+            .find(|n| n.kind() == "expression")
+    }
+
+    /// Before indexing, check every operand, including those inside
+    /// parentheses. Leave the actual type and overload rules to argument().
+    pub(super) fn argument_is_local(&self, range: &Range<usize>) -> bool {
+        let Some(expr) = self.argument_expression(range) else {
+            return false;
+        };
+        !expr.has_error()
+            && al_syntax::walk_tree_until(expr, &mut |node| {
+                node.kind() != "postfix_expression" || self.operand_is_local(node)
+            })
+    }
+
+    fn operand_is_local(&self, postfix: Node<'_>) -> bool {
+        let Some(value) = postfix.named_child(0).and_then(|p| p.named_child(0)) else {
+            return false;
+        };
+        let bare = postfix.named_child_count() == 1;
+        if !matches!(value.kind(), "name" | "type_keyword") {
+            return bare;
+        }
+        if bare {
+            let Some(raw) = self.text.get(value.byte_range()) else {
+                return false;
+            };
+            if raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false") {
+                return true;
+            }
+            if let Some(var) = self
+                .resolver
+                .resolve_type(&raw.unquote_identifier(), self.position.into())
+            {
+                return !var.type_name.eq_ignore_ascii_case("Enum");
+            }
+            // Ordinary bare names can also refer to a workspace object.
+            if value.kind() != "type_keyword" {
+                return false;
+            }
+        } else if postfix.named_child_count() != 2
+            || !postfix.named_child(1).is_some_and(|suffix| {
+                suffix.kind() == "call_suffix"
+                    && suffix
+                        .child_by_field_name("call")
+                        .is_some_and(|args| args.named_child_count() == 0)
+            })
+        {
+            return false;
+        }
+        // A parameterless function like Time() has no argument that could
+        // depend on a package. Its result must also be independent of one.
+        self.postfix_type(postfix)
+            .is_some_and(|ty| ty.subject.is_none())
+    }
+
+    fn argument(&self, range: Range<usize>) -> Option<Argument> {
+        let expression = self.argument_expression(&range)?;
         // infer_expression models scalar operators. Preserve a whole array
         // returned by the resolver without resolving its receiver twice.
         let array = Cell::new(None);
