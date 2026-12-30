@@ -553,22 +553,61 @@ async fn test_edit_e02_rapid_edits_final_state_correct() {
 #[tokio::test]
 async fn test_edit_f01_folding_ranges_update_after_edit() {
     let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
-    client.open_file("src/edit_test.al", INITIAL_CODEUNIT).await;
-
-    let folds_before = client.folding_ranges("src/edit_test.al").await;
-
+    client.open_file(EDIT_FILE, INITIAL_CODEUNIT).await;
+    let before = client.folding_ranges(EDIT_FILE).await;
+    assert!(before
+        .iter()
+        .any(|r| r["startLine"] == 2 && r["endLine"] == 8));
     client
-        .change_file("src/edit_test.al", EDITED_CODEUNIT_ADD_PROC)
+        .change_file_no_wait(EDIT_FILE, EDITED_CODEUNIT_ADD_PROC)
         .await;
-
-    let folds_after = client.folding_ranges("src/edit_test.al").await;
+    let after = client.folding_ranges(EDIT_FILE).await;
     assert!(
-        folds_after.len() >= folds_before.len(),
-        "adding a procedure should not reduce folding ranges: before={}, after={}",
-        folds_before.len(),
-        folds_after.len()
+        after
+            .iter()
+            .any(|r| r["startLine"] == 10 && r["endLine"] == 13),
+        "{after:?}"
     );
+    client
+        .change_file_no_wait(EDIT_FILE, INITIAL_CODEUNIT)
+        .await;
+    assert_eq!(client.folding_ranges(EDIT_FILE).await, before);
+    client.shutdown().await;
+}
 
+#[tokio::test]
+async fn global_fold_includes_an_uncommented_variable_until_undo() {
+    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    let source = r#"codeunit 50100 "Edit Test"
+{
+    var
+        Active: Boolean;
+        // Former name
+        // Released: Boolean;
+    procedure Work()
+    begin
+        Message(Format(Active));
+    end;
+}"#;
+    client.open_file(EDIT_FILE, source).await;
+    let initial = client.folding_ranges(EDIT_FILE).await;
+    assert!(initial
+        .iter()
+        .any(|r| r["startLine"] == 2 && r["endLine"] == 3));
+    client
+        .change_range_no_wait(EDIT_FILE, (5, 8)..(5, 11), "")
+        .await;
+    let extended = client.folding_ranges(EDIT_FILE).await;
+    assert!(
+        extended
+            .iter()
+            .any(|r| r["startLine"] == 2 && r["endLine"] == 5),
+        "Released is outside the var fold after uncommenting it: {extended:?}"
+    );
+    client
+        .change_range_no_wait(EDIT_FILE, (5, 8)..(5, 8), "// ")
+        .await;
+    assert_eq!(client.folding_ranges(EDIT_FILE).await, initial);
     client.shutdown().await;
 }
 

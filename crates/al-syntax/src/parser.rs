@@ -155,7 +155,14 @@ impl AlParser {
             tree.edit(&span);
             tree
         } else {
-            tree.edit(&edit);
+            let mut parse_span = edit;
+            if body.is_none() {
+                if let Some(section) = preceding_var_section(&tree, edit.start_byte) {
+                    parse_span.start_byte = section.start_byte();
+                    parse_span.start_position = section.start_position();
+                }
+            }
+            tree.edit(&parse_span);
             Self::editor_tree(text, symbols, Some(&tree))
         };
         let scope = if body.is_some()
@@ -310,6 +317,24 @@ fn token_preserving_edit(tree: &Tree, old: &str, new: &str, edit: &InputEdit) ->
         old_end_position: leaf.end_position(),
         new_end_position: Point::new(pos.row, pos.column + after.len()),
     })
+}
+
+// A declaration revealed after a run of comments can extend a previously
+// complete (even empty) global var section. Tree-sitter can reuse that
+// section and parse the new declaration as a separate object member. Include
+// the section in the reparse without moving the diagnostic edit boundary.
+fn preceding_var_section(tree: &Tree, start: usize) -> Option<tree_sitter::Node<'_>> {
+    let node = tree.root_node().descendant_for_byte_range(start, start)?;
+    let body = std::iter::once(node)
+        .chain(crate::binding::ancestors(node))
+        .find(|n| n.kind() == "object_body")?;
+    let member = body.first_child_for_byte(start)?;
+    if member.start_byte() < start && !member.is_extra() && !member.is_error() {
+        return None;
+    }
+    std::iter::successors(member.prev_named_sibling(), |n| n.prev_named_sibling())
+        .find(|n| !n.is_extra())
+        .filter(|n| matches!(n.kind(), "empty_var_section" | "object_var_section"))
 }
 
 // A blank line or indentation change between two tokens leaves the parse
@@ -866,6 +891,28 @@ mod tests {
             let edited = AlParser::parse_editor_tree(&new, &symbols, Some((&old, tree)));
             let fresh = AlParser::parse_editor_tree(&new, &symbols, None);
             assert_eq!(shape(&edited), shape(&fresh), "{new}");
+        }
+    }
+
+    #[test]
+    fn revealing_a_global_after_comments_extends_the_var_section() {
+        let symbols: &[&str] = &[];
+        for existing in ["", "        First: Boolean;\n"] {
+            let old = format!(
+                "codeunit 50100 X\n{{\n    var\n{existing}        // Former name\n        // CaptionTxt: Label '📦';\n    procedure Work() begin end;\n}}"
+            );
+            let initial = AlParser::parse_editor_tree(&old, symbols, None);
+            for replacement in ["CaptionTxt", "//\n        CaptionTxt", "/* */ CaptionTxt"] {
+                let new = old.replace("// CaptionTxt", replacement);
+                let fresh = AlParser::parse_editor_tree(&new, symbols, None);
+                let (edited, scope, span) =
+                    AlParser::parse_editor_edit(&new, symbols, &old, initial.clone());
+                assert_eq!(scope, EditScope::Declarations);
+                assert_eq!(span.start_byte, changed_span(&old, &new).start_byte);
+                assert_eq!(shape(&edited), shape(&fresh), "{new}");
+                let undo = AlParser::parse_editor_tree(&old, symbols, Some((&new, edited)));
+                assert_eq!(shape(&undo), shape(&initial), "{old}");
+            }
         }
     }
 
