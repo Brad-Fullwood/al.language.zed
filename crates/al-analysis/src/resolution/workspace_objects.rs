@@ -103,16 +103,9 @@ pub(super) fn receiver_targets(
             return targets;
         }
     }
-    // The loader represents package Option values as pseudo-enums. Only
-    // member lookup may use them, and a real type always takes precedence.
-    if targets.is_empty() && keyword.eq_ignore_ascii_case("Enum") {
-        targets.extend(
-            super::members::packages_named(workspace, subtype, keyword)
-                .into_iter()
-                .filter(|entry| entry.synthetic)
-                .map(ObjectTarget::Package),
-        );
-    }
+    // A package Option carries its members in the field or parameter type.
+    // Its synthetic index entry is not a type. Looking it up by name here
+    // would merge the values of every unrelated field called e.g. Status.
     if let Some(uri) = caller {
         restrict_to_visible_namespace(workspace, uri, &mut targets);
     }
@@ -776,36 +769,9 @@ pub(super) fn workspace_member(
         }));
     }
 
-    let resolver = al_syntax::TypeResolver::new(tree, content);
-    for var in resolver.variables_at(symbol.selection_range.start) {
-        if var.scope == al_syntax::VariableScope::Global && var.name.is_identifier(member_name) {
-            tracing::debug!(
-                member = %member_name,
-                found = "variable",
-                name = %var.name,
-                type_name = %var.type_name,
-                "workspace_member: found global variable"
-            );
-            return Ok(Some(ResolvedMember {
-                name: var.name.clone(),
-                type_info: Some(ResolvedType {
-                    type_name: var.type_name.clone(),
-                    type_subtype: var.type_subtype.clone(),
-                }),
-                uri: Url::from_file_path(path).ok(),
-                kind: ResolvedMemberKind::Variable {
-                    range: Some(
-                        // Direct conversion — see object_path_to_uri_and_range above
-                        // for rationale.
-                        al_syntax::ts_range_to_syntax(&var.range, content.as_bytes()).into(),
-                    ),
-                    scope: "global variable",
-                },
-            }));
-        }
-    }
-
-    let result = tree
+    // A record receiver (including WITH) binds the field even when
+    // the table also declares a global with the same name.
+    let field = tree
         .root_node()
         .named_descendant_for_byte_range(range.start_byte, range.end_byte)
         .filter(|node| node.range() == range)
@@ -819,20 +785,41 @@ pub(super) fn workspace_member(
             },
         });
 
-    match &result {
-        Some(member) => tracing::debug!(
-            member = %member_name,
-            found = "field",
-            name = %member.name,
-            "workspace_member: found field"
-        ),
-        None => tracing::debug!(
-            member = %member_name,
-            path = %path.display(),
-            "workspace_member: nothing found"
-        ),
+    if let Some(field) = field {
+        tracing::debug!(member = %member_name, "workspace_member: found field");
+        return Ok(Some(field));
     }
-    Ok(result)
+
+    let resolver = al_syntax::TypeResolver::new(tree, content);
+    for var in resolver.variables_at(symbol.selection_range.start) {
+        if var.scope == al_syntax::VariableScope::Global && var.name.is_identifier(member_name) {
+            tracing::debug!(
+                member = %member_name,
+                found = "variable",
+                name = %var.name,
+                type_name = %var.type_name,
+                "workspace_member: found global variable"
+            );
+            return Ok(Some(ResolvedMember {
+                name: var.name.clone(),
+                type_info: Some(parse_type_expr(&super::type_text::variable_type_detail(
+                    &var,
+                ))),
+                uri: Url::from_file_path(path).ok(),
+                kind: ResolvedMemberKind::Variable {
+                    range: Some(
+                        // Direct conversion — see object_path_to_uri_and_range above
+                        // for rationale.
+                        al_syntax::ts_range_to_syntax(&var.range, content.as_bytes()).into(),
+                    ),
+                    scope: "global variable",
+                },
+            }));
+        }
+    }
+
+    tracing::debug!(member = %member_name, path = %path.display(), "workspace_member: nothing found");
+    Ok(None)
 }
 
 #[cfg(test)]

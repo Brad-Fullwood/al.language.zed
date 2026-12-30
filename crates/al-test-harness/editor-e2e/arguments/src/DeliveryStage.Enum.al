@@ -4,4 +4,5 @@ enum 50111 "Delivery Stage"
 
     value(0; Waiting) { }
     value(1; "Shipped Today") { }
+    value(2; "begin") { }
 }

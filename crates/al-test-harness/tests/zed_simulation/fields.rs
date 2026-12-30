@@ -31,6 +31,7 @@ const SALES: &str = r#"table 50111 "First Ledger"
         field(1; "No."; Code[20]) { }
         field(2; Name; Text[100]) { }
         field(3; Blocked; Boolean) { }
+        field(5; "Rate Format"; Option) { OptionMembers = Amount,"%","A::B","begin"; }
     }
     keys
     {
@@ -99,7 +100,10 @@ async fn start(packaged: bool) -> (tempfile::TempDir, LspClient) {
         let symbols = json!({"Tables":[{"Id":50111,"Name":"First Ledger","Fields":[
             {"Id":1,"Name":"No.","TypeDefinition":{"Name":"Code","Length":20}},
             {"Id":2,"Name":"Name","TypeDefinition":{"Name":"Text","Length":100}},
-            {"Id":3,"Name":"Blocked","TypeDefinition":{"Name":"Boolean"}}
+            {"Id":3,"Name":"Blocked","TypeDefinition":{"Name":"Boolean"}},
+            {"Id":5,"Name":"Rate Format","TypeDefinition":{
+                "Name":"Option","OptionMembers":["Amount","%","A::B","begin"]
+            }}
         ],"Methods":[
             {"Name":"GetStages","ReturnTypeDefinition":{"Name":"Boolean","ArrayDimensions":[2]}},
             {"Name":"GetGrid","ReturnTypeDefinition":{"Name":"Boolean","ArrayDimensions":[2,3]}},

@@ -186,11 +186,12 @@ fn expression_items(
                 let site = super::call_context::CallContext::new(
                     workspace, uri, &file_text, &tree, position,
                 );
-                if let Some(receiver) = site.completion_receiver()? {
-                    let mut lsp_items = resolution::completion::completion_items_at(
+                if let Some((receiver, list)) = site.completion_receiver()? {
+                    let mut lsp_items = resolution::completion::member_items(
                         workspace,
                         &receiver,
                         Some((uri, position)),
+                        list,
                     )?;
                     // Code[20] has no instance members in the AL catalogue.
                     // A semantic lookup returns the same empty set, but
@@ -227,19 +228,46 @@ fn expression_items(
             if let Some((file_text, tree)) =
                 al_source::parsing::get_or_parse(&workspace.documents, uri)
             {
-                if let Some((receiver_expr, _)) = resolution::receiver_chain_before(text, position)
+                use resolution::access_path::{completion_operator, value_path};
+                let site = super::call_context::CallContext::new(
+                    workspace, uri, &file_text, &tree, position,
+                );
+                if let Some(path) = completion_operator(&file_text, position, &site.resolver)
+                    .and_then(|prefix| value_path(&tree, prefix.strip_suffix("::")?))
                 {
-                    let enum_type = resolution::resolve_expression_type(
-                        workspace,
-                        uri,
-                        &file_text,
-                        &tree,
-                        &receiver_expr,
-                        position,
-                    )?
+                    use resolution::members::{AccessTarget, MemberAccess};
+                    let receiver_expr = path.text;
+                    let field = if path.chain.is_none()
+                        && resolution::type_text::split_last(receiver_expr, ".").is_none()
+                        && resolution::type_text::split_last(receiver_expr, "::").is_none()
+                    {
+                        site.value_field(receiver_expr, path.start)?
+                    } else {
+                        None
+                    };
+                    let enum_type = match field {
+                        Some(AccessTarget::Member {
+                            via: MemberAccess::ScopedField(field),
+                            ..
+                        }) => field.type_info,
+                        Some(_) => return Ok(Some(Vec::new())),
+                        None => match path.chain {
+                            Some(chain) => {
+                                use super::receivers::ChainValue;
+                                match site.chain_value(chain)? {
+                                    Some(ChainValue::Bound { ty, .. }) => Some(ty),
+                                    Some(ChainValue::Inaccessible) => return Ok(Some(Vec::new())),
+                                    None => None,
+                                }
+                            }
+                            None => site.resolve_text(receiver_expr)?,
+                        },
+                    }
                     .unwrap_or_else(|| resolution::ResolvedType {
-                        type_name: receiver_expr.clone(),
-                        type_subtype: Some(receiver_expr.clone()),
+                        type_name: receiver_expr.to_owned(),
+                        type_subtype: Some(resolution::type_text::source_object_name(
+                            receiver_expr,
+                        )),
                     });
                     let mut lsp_items = resolution::enum_completion_items(
                         workspace,

@@ -285,6 +285,33 @@ impl Type {
         )
     }
 
+    /// Result of a single AL arithmetic operation, checked against alc 18.
+    /// Assignment conversions alone cannot tell a date offset from a
+    /// difference, or resolve a one-character literal against a Byte.
+    fn arithmetic(&self, op: &str, right: &Self) -> Option<Self> {
+        use Type::*;
+        let number = |t: &Self| t.is_number() || *t == OneCharacter;
+        Some(match (self, op, right) {
+            (Date, "-", Date) | (Time, "-", Time) => Integer,
+            (DateTime, "-", DateTime) => Duration,
+            (Date | Time | DateTime, "+" | "-", offset) if number(offset) => self.clone(),
+            // Two literals concatenate, but a Char plus a one-character
+            // literal adds their codes. Decide at each + in source order.
+            (left, "+", right) if left.is_text() && right.is_text() => Text(None),
+            (Text(_) | Code(_) | Label, "+", Char) | (Char, "+", Text(_) | Code(_) | Label) => {
+                Text(None)
+            }
+            (left, _, right) if !number(left) || !number(right) => return None,
+            // Byte with a literal is ambiguous, even where a Char works.
+            (OneCharacter, _, Byte | OneCharacter) | (Byte, _, OneCharacter) => return None,
+            (Duration, "div" | "mod", Duration) => BigInteger,
+            (_, "/", _) | (Duration | Decimal, _, _) | (_, _, Duration | Decimal) => Decimal,
+            (BigInteger, _, _) | (_, _, BigInteger) => BigInteger,
+            (Byte, _, Char) | (Char, _, Byte) => Char,
+            _ => Integer,
+        })
+    }
+
     fn is_text(&self) -> bool {
         matches!(
             self,
@@ -1150,9 +1177,7 @@ impl<'project> Checker<'_, 'project, '_> {
 
     /// `AL0122` when the expression's type is known and does not convert.
     fn converts(&mut self, expression: Node, target: &Type, body: &Body) {
-        let mut cursor = expression.walk();
-        let parts: Vec<Node> = expression.named_children(&mut cursor).collect();
-        self.parts_convert(&parts, target, body);
+        self.parts_convert(&expression_parts(expression), target, body);
     }
 
     fn parts_convert(&mut self, parts: &[Node], target: &Type, body: &Body) {
@@ -1183,8 +1208,7 @@ impl<'project> Checker<'_, 'project, '_> {
         let Some(expression) = statement.named_child(0) else {
             return;
         };
-        let mut cursor = expression.walk();
-        let parts: Vec<Node> = expression.named_children(&mut cursor).collect();
+        let parts = expression_parts(expression);
         if parts.len() < 3
             || parts[1].kind() != "binary_operator"
             || parts[1].utf8_text(self.src) != Ok(":=")
@@ -1246,13 +1270,21 @@ impl<'project> Checker<'_, 'project, '_> {
         ExpressionTypes {
             src: self.src,
             resolve: move |postfix: Node, name: Node| {
-                if name.kind() != "name" {
+                if !matches!(name.kind(), "name" | "type_keyword") {
                     return None;
                 }
                 self.type_of_name(postfix, name, body)
             },
         }
     }
+}
+
+fn expression_parts(expression: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = expression.walk();
+    expression
+        .named_children(&mut cursor)
+        .filter(|part| part.kind() != "comment")
+        .collect()
 }
 
 /// The verifier resolves names against its project snapshot. Editor queries
@@ -1269,6 +1301,9 @@ impl<F: Fn(Node, Node) -> Option<Type>> ExpressionTypes<'_, F> {
     fn type_of_parts(&self, parts: &[Node]) -> Option<Type> {
         if let [operand] = parts {
             return self.type_of_operand(*operand);
+        }
+        if parts.len().is_multiple_of(2) {
+            return None;
         }
         let mut operators = Vec::new();
         let mut operands = Vec::new();
@@ -1306,37 +1341,28 @@ impl<F: Fn(Node, Node) -> Option<Type>> ExpressionTypes<'_, F> {
                 .all(|ty| *ty == Type::Boolean)
                 .then_some(Type::Boolean);
         }
-        if all(&["+"])
-            && types.iter().all(|ty| ty.is_text() || *ty == Type::Char)
-            // Two one-unit literals concatenate. Mixing a Char variable
-            // with a single-unit literal instead performs integer addition.
-            && (types.iter().all(|ty| *ty == Type::OneCharacter)
-                || types.iter().any(|ty| ty.is_text() && *ty != Type::OneCharacter))
-        {
-            return Some(Type::Text(None));
+        if !all(ARITHMETIC) {
+            return None;
         }
-        if all(ARITHMETIC)
-            && types
-                .iter()
-                .all(|ty| ty.is_number() && *ty != Type::Duration)
-        {
-            return Some(
-                if types.contains(&Type::Decimal) || operators.iter().any(|o| o == "/") {
-                    Type::Decimal
-                } else if types.contains(&Type::BigInteger) {
-                    Type::BigInteger
-                } else {
-                    Type::Integer
-                },
-            );
+        // The tree is flat. Finish the factors of each offset before
+        // applying it, then add and subtract from left to right. For
+        // example, Due + 2 * Days - Due is an Integer.
+        let mut values = types.into_iter();
+        let mut left = values.next()?;
+        let mut rest = operators.iter().map(String::as_str).zip(values).peekable();
+        while let Some((op, mut right)) = rest.next() {
+            if matches!(op, "+" | "-") {
+                while let Some((mul, factor)) = rest.next_if(|(op, _)| !matches!(*op, "+" | "-")) {
+                    right = right.arithmetic(mul, &factor)?;
+                }
+            }
+            left = left.arithmetic(op, &right)?;
         }
-        None
+        Some(left)
     }
 
     fn type_of(&self, expression: Node) -> Option<Type> {
-        let mut cursor = expression.walk();
-        let parts: Vec<Node> = expression.named_children(&mut cursor).collect();
-        self.type_of_parts(&parts)
+        self.type_of_parts(&expression_parts(expression))
     }
 
     fn type_of_operand(&self, mut operand: Node) -> Option<Type> {
@@ -1345,7 +1371,7 @@ impl<F: Fn(Node, Node) -> Option<Type>> ExpressionTypes<'_, F> {
             let first = operand.named_child(0)?;
             if first.kind() == "unary_operator" {
                 signs.push(first.utf8_text(self.src).ok()?.to_ascii_lowercase());
-                operand = operand.named_child(1)?;
+                operand = al_syntax::binding::next_non_comment(first)?;
             } else {
                 operand = first;
             }
@@ -1371,7 +1397,12 @@ impl<F: Fn(Node, Node) -> Option<Type>> ExpressionTypes<'_, F> {
         let value = primary.named_child(0)?;
         let alone = postfix.named_child_count() == 1;
         match value.kind() {
-            "parenthesized_expression" if alone => self.type_of(value.named_child(0)?),
+            "parenthesized_expression" if alone => {
+                let inner = value
+                    .named_children(&mut value.walk())
+                    .find(|n| n.kind() == "expression")?;
+                self.type_of(inner)
+            }
             "string" if alone => {
                 let text = value.utf8_text(self.src).ok()?;
                 Some(if al_syntax::is_char_literal(text) {
@@ -1393,9 +1424,9 @@ impl<F: Fn(Node, Node) -> Option<Type>> ExpressionTypes<'_, F> {
             "date_literal" if alone => Some(Type::Date),
             "time_literal" if alone => Some(Type::Time),
             "datetime_literal" if alone => Some(Type::DateTime),
-            // Static calls such as ErrorInfo.Create() also start with a
-            // keyword. Let the workspace resolve their return types.
-            "type_keyword" if !alone => (self.resolve)(postfix, value),
+            // Time can be a variable or a call with optional parentheses.
+            // The resolver also handles static calls such as ErrorInfo.Create().
+            "type_keyword" => (self.resolve)(postfix, value),
             // Enum::Status::Ready starts with a keyword, not a name. The
             // caller with access to the workspace resolves its declared type.
             "object_keyword" if !alone && value.utf8_text(self.src).ok()?.is_identifier("Enum") => {
@@ -1446,15 +1477,12 @@ impl Checker<'_, '_, '_> {
         }
         let suffix = postfix.named_child(1);
         let is_call = suffix.is_some_and(|suffix| suffix.kind() == "call_suffix");
+        // A local named Time wins for a bare reference. Time() still
+        // resolves against the object's procedures and then the globals.
         if !is_call && self.variable(&key, body).is_some() {
             return self.variable_type(postfix, body);
         }
         if postfix.named_child_count() > 2 || (suffix.is_some() && !is_call) {
-            return None;
-        }
-        // A variable does not hide a procedure from a call, but the locals of
-        // a call are not modelled further.
-        if body.locals.contains_key(&key) {
             return None;
         }
         match self.facts.lookup(self.project.symbols, &key) {
@@ -1668,7 +1696,7 @@ fn primary_name(postfix: Node) -> Option<Node> {
         .named_child(0)
         .filter(|node| node.kind() == "primary_expression")?
         .named_child(0)
-        .filter(|node| node.kind() == "name")
+        .filter(|node| matches!(node.kind(), "name" | "type_keyword"))
 }
 
 /// The postfix expression an expression without operators consists of.
@@ -1752,4 +1780,92 @@ fn last_statement(block: Node) -> Option<Node> {
         .filter(|child| child.kind() == "statement")
         .last()?;
     unwrap_statement(last)
+}
+
+#[cfg(test)]
+mod arithmetic_tests {
+    use super::TypeShape;
+
+    fn inferred(raw: &str) -> Option<String> {
+        let source =
+            format!("codeunit 50110 Dispatch {{ procedure RunChecks() begin Check({raw}); end; }}");
+        let parsed = al_syntax::AlParser::parse_quick(&source);
+        let root = parsed.tree.root_node();
+        assert!(!root.has_error(), "{raw}");
+        let start = source.find(raw).unwrap();
+        let range = start..start + raw.len();
+        let node = root
+            .descendant_for_byte_range(range.start, range.end)
+            .unwrap();
+        let expression = std::iter::successors(Some(node), |n| n.parent())
+            .find(|n| n.kind() == "expression" && n.byte_range() == range)
+            .unwrap();
+        TypeShape::infer_expression(expression, source.as_bytes(), |postfix| {
+            Some(TypeShape::parse(match &source[postfix.byte_range()] {
+                "Due" => "Date",
+                "StartAt" | "Time" | "Time()" => "Time",
+                "Stamp" => "DateTime",
+                "Span" => "Duration",
+                "Steps" => "Integer",
+                "SmallSteps" => "Byte",
+                "Letter" => "Char",
+                _ => return None,
+            }))
+        })
+        .map(|shape| shape.name)
+    }
+
+    // From alc 18.1.43.24897: passing each expression to a Boolean
+    // parameter exposes its actual result type in AL0133.
+    #[test]
+    fn temporal_arithmetic_obeys_operand_order_and_precedence() {
+        for (expr, expected) in [
+            ("Due + /* days */ 1", "Date"),
+            ("Due + -Steps", "Date"),
+            ("Due + - /* days */ Steps", "Date"),
+            ("Due + (/* offset */ +Steps)", "Date"),
+            ("20261228D + 2 * Steps", "Date"),
+            ("Due - (Due + 1)", "Integer"),
+            ("Due + 2 * Steps - Due", "Integer"),
+            ("StartAt + 1.0", "Time"),
+            ("StartAt - StartAt", "Integer"),
+            ("StartAt - Time", "Integer"),
+            ("Time() - StartAt", "Integer"),
+            ("0DT - 1000", "DateTime"),
+            ("Stamp + (Stamp - Stamp)", "DateTime"),
+            ("Stamp + Span - Stamp", "Duration"),
+            ("Stamp - Stamp + Span", "Decimal"),
+            ("Span div Span + Steps", "BigInteger"),
+            ("Span mod Span", "BigInteger"),
+            ("Span * Steps", "Decimal"),
+            ("SmallSteps + Letter", "Char"),
+            ("Letter + 'A'", "Integer"),
+            ("'A' + 'B'", "Text"),
+            ("'A' + 'B' + Letter", "Text"),
+            ("Letter + 'A' + 'B'", "Integer"),
+            ("SmallSteps + Letter + 'AB'", "Text"),
+        ] {
+            assert_eq!(inferred(expr).as_deref(), Some(expected), "{expr}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_invalid_arithmetic_does_not_select_a_parameter() {
+        for expr in [
+            "1 + Due",
+            "Due + Due",
+            "Due - StartAt",
+            "Span + Stamp",
+            "Stamp - Stamp - Stamp",
+            "StartAt * 2",
+            "Due + Missing",
+            "Due - Due * 2",
+            "-Span",
+            "'A' - 'B'",
+            "SmallSteps + 'A'",
+            "Letter + 'A' + 'BC'",
+        ] {
+            assert_eq!(inferred(expr), None, "{expr}");
+        }
+    }
 }

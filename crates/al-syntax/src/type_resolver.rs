@@ -35,8 +35,19 @@ impl VariableDecl {
     /// name such as `ListPage` cannot acquire the methods of a list.
     #[must_use]
     pub fn type_keyword(&self) -> &str {
-        collection_arguments(&self.type_name).map_or(&self.type_name, |(name, _, _)| name)
+        option_keyword(&self.type_name).unwrap_or_else(|| {
+            collection_arguments(&self.type_name).map_or(&self.type_name, |(name, _, _)| name)
+        })
     }
+}
+
+/// An inline Option carries its own list, including any unnamed ordinals.
+/// A name such as OptionPage is a different type.
+pub fn option_keyword(text: &str) -> Option<&str> {
+    let (word, rest) = text.split_at_checked("Option".len())?;
+    (word.eq_ignore_ascii_case("Option")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('/')))
+    .then_some(word)
 }
 
 /// The element type, or the key and value types. A dictionary value can
@@ -691,6 +702,13 @@ impl<'a> TypeResolver<'a> {
         for child in node.children(&mut cursor) {
             let kind = child.kind();
 
+            // The grammar wraps both the keyword and the list in one node.
+            // Preserve the declaration as for a collection, with no subtype.
+            if kind == "option_type" {
+                if let Ok(declaration) = child.utf8_text(self.source) {
+                    return (declaration.trim().to_owned(), None, false);
+                }
+            }
             if type_keyword.is_empty() && kind.starts_with("kw_") {
                 if let Ok(text) = child.utf8_text(self.source) {
                     type_keyword = text.to_string();
@@ -967,6 +985,34 @@ mod tests {
         let mut parser = AlParser::new();
         let result = parser.parse(src);
         (result.tree, src.to_string())
+    }
+
+    #[test]
+    fn option_type_preserves_its_members_instead_of_a_named_subtype() {
+        let src = r#"codeunit 50101 Test
+{
+    procedure Send(Mode: Option Auto,"By Post")
+    var
+        Stage: Option Open,"A ""B""",Closed;
+    begin
+        Send(Mode);
+    end;
+}"#;
+        let (tree, text) = parse(src);
+        let resolver = TypeResolver::new(&tree, &text);
+        let position = Position {
+            line: 6,
+            character: 9,
+        };
+        for (name, ty) in [
+            ("Mode", r#"Option Auto,"By Post""#),
+            ("Stage", r#"Option Open,"A ""B""",Closed"#),
+        ] {
+            let var = resolver.resolve_type(name, position).unwrap();
+            assert_eq!(var.type_keyword(), "Option");
+            assert_eq!(var.type_name, ty);
+            assert_eq!(var.type_subtype, None);
+        }
     }
 
     #[test]

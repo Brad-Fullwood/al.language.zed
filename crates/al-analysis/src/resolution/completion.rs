@@ -13,10 +13,10 @@ use al_workspace::{Workspace, WorkspaceStateError};
 
 use crate::queries::{AlSymbolKind, Position};
 
-use super::fields::{field_decl_nodes, parse_field_node};
+use super::fields::{field_decl_nodes, field_type, parse_field_node};
 use super::members::{builtin_for, builtin_methods, composed_members_for, RECORD_SYSTEM_FIELDS};
 use super::type_text::{
-    doc_comment_at, format_builtin_signature, format_method_signature, format_type_detail,
+    doc_comment_at, format_builtin_signature, format_method_signature, variable_type_detail,
 };
 use super::workspace_objects::visit_receiver_sources;
 use super::xml_doc::format_xml_doc;
@@ -196,7 +196,7 @@ fn proc_doc(docs: &[ProcDocs], name: &str) -> Option<String> {
 /// `resolve_expression_type`, returns the resolution-owned (already
 /// transport-agnostic) [`CompletionCandidate`], and depends on six private
 /// resolution helpers (`receiver_object`, `composed_members_for`,
-/// `format_type_detail`/`format_method_signature`/`format_builtin_signature`,
+/// `variable_type_detail`/`format_method_signature`/`format_builtin_signature`,
 /// `workspace_field_items`). Moving it would force those internals to `pub(crate)`
 /// and split two tightly-coupled resolution calls across the layer boundary —
 /// increasing coupling, not reducing it.
@@ -205,15 +205,24 @@ pub(crate) fn completion_items_for_receiver(
     workspace: &Workspace,
     receiver: &ResolvedType,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    completion_items_at(workspace, receiver, None)
+    member_items(workspace, receiver, None, MemberList::Instance)
 }
 
-pub(crate) fn completion_items_at(
-    workspace: &Workspace,
-    receiver: &ResolvedType,
-    caller: Option<(&url::Url, Position)>,
-) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, caller, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberList {
+    Fields,
+    Instance,
+    This,
+}
+
+impl MemberList {
+    pub(crate) fn for_receiver(expr: &str) -> Self {
+        if expr.trim().eq_ignore_ascii_case("this") {
+            Self::This
+        } else {
+            Self::Instance
+        }
+    }
 }
 
 /// Field designators never need method documentation or compiler metadata.
@@ -222,15 +231,16 @@ pub(crate) fn field_items(
     receiver: &ResolvedType,
     caller: (&url::Url, Position),
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, Some(caller), true)
+    member_items(workspace, receiver, Some(caller), MemberList::Fields)
 }
 
-fn member_items(
+pub(crate) fn member_items(
     workspace: &Workspace,
     receiver: &ResolvedType,
     caller: Option<(&url::Url, Position)>,
-    fields_only: bool,
+    list: MemberList,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
+    let fields_only = list == MemberList::Fields;
     tracing::debug!(
         receiver = %receiver.type_name,
         receiver_subtype = ?receiver.type_subtype,
@@ -245,7 +255,7 @@ fn member_items(
     let mut builtin_count = 0usize;
 
     if let Some(subtype) = receiver.type_subtype.as_deref() {
-        visit_receiver_sources(workspace, receiver, caller, |source| {
+        visit_receiver_sources(workspace, receiver, caller, |mut source| {
             if receiver.type_name.eq_ignore_ascii_case("Record") {
                 let within = source.range.start_byte..source.range.end_byte;
                 let fields = workspace_field_items_where(source.text, source.tree, |node| {
@@ -257,6 +267,9 @@ fn member_items(
             if fields_only {
                 return;
             }
+            // A variable of the current object's type, even Rec, is a
+            // separate receiver. Only this. can name private members.
+            source.external |= list != MemberList::This;
             let lines = al_syntax::SourceLines::new(source.text.as_bytes());
             if !source.external {
                 let resolver = al_syntax::TypeResolver::new(source.tree, source.text);
@@ -275,12 +288,9 @@ fn member_items(
                 {
                     workspace_vars += 1;
                     items.push(CompletionCandidate {
+                        detail: Some(variable_type_detail(&var)),
                         label: var.name,
                         kind: CompletionCandidateKind::Variable,
-                        detail: Some(format_type_detail(
-                            &var.type_name,
-                            var.type_subtype.as_deref(),
-                        )),
                         documentation: None,
                         insert_text: None,
                         sort_text: None,
@@ -382,6 +392,30 @@ fn member_items(
         return Ok(items);
     }
 
+    if workspace_vars != 0 && receiver.type_name.eq_ignore_ascii_case("Record") {
+        // A global and a field can share a name, but this.Name then
+        // gives AL0275. Rec.Name still binds the field unambiguously.
+        let globals: std::collections::HashSet<_> = items
+            .iter()
+            .filter(|item| item.kind == CompletionCandidateKind::Variable)
+            .map(|item| item.label.identifier_key())
+            .collect();
+        let ambiguous: std::collections::HashSet<_> = items
+            .iter()
+            .filter(|item| item.kind == CompletionCandidateKind::Field)
+            .map(|item| item.label.identifier_key())
+            .filter(|name| globals.contains(name))
+            .collect();
+        if !ambiguous.is_empty() {
+            items.retain(|item| {
+                !matches!(
+                    item.kind,
+                    CompletionCandidateKind::Variable | CompletionCandidateKind::Field
+                ) || !ambiguous.contains(&item.label.identifier_key())
+            });
+        }
+    }
+
     let cache = workspace
         .semantic_cache
         .read()
@@ -452,10 +486,37 @@ fn member_items(
 /// not compile. Object-name completions already quote the same way.
 fn quote_member_names(items: &mut [CompletionCandidate]) {
     for item in items {
-        if item.insert_text.is_none() && crate::queries::completions::needs_quoting(&item.label) {
+        if item.insert_text.is_some() {
+            continue;
+        }
+        let quote = if item.kind == CompletionCandidateKind::EnumMember {
+            // A value such as "begin" still needs quotes after :: (AL0107).
+            crate::queries::rename::needs_quoting(&item.label)
+        } else {
+            crate::queries::completions::needs_quoting(&item.label)
+        };
+        if quote {
             item.insert_text = Some(format!("\"{}\"", item.label.replace('"', "\"\"")));
         }
     }
+}
+
+fn option_items(name: &str, values: impl IntoIterator<Item = String>) -> Vec<CompletionCandidate> {
+    let mut items: Vec<_> = values
+        .into_iter()
+        // An omitted ordinal has no spelling. A single space is a real name.
+        .filter(|value| !value.is_empty())
+        .map(|value| CompletionCandidate {
+            detail: Some(format!("{name}::{value}")),
+            label: value,
+            kind: CompletionCandidateKind::EnumMember,
+            documentation: None,
+            insert_text: None,
+            sort_text: None,
+        })
+        .collect();
+    quote_member_names(&mut items);
+    items
 }
 
 pub(crate) fn enum_completion_items(
@@ -475,6 +536,10 @@ pub(crate) fn enum_completion_items(
     // different types. Do not let composed package values hide the system
     // option, or leak system values into a declared application enum.
     if enum_type.type_subtype.is_none() {
+        if al_syntax::type_resolver::option_keyword(enum_name).is_some() {
+            let ty = al_emit::type_text::TypeShape::parse(enum_name);
+            return Ok(option_items("Option", ty.option_members));
+        }
         let cache = workspace
             .semantic_cache
             .read()
@@ -485,20 +550,7 @@ pub(crate) fn enum_completion_items(
             .get_type(enum_name)
             .filter(|bt| !bt.enum_values.is_empty())
         {
-            let mut values: Vec<_> = bt
-                .enum_values
-                .iter()
-                .map(|value| CompletionCandidate {
-                    label: value.clone(),
-                    kind: CompletionCandidateKind::EnumMember,
-                    detail: Some(format!("{}::{}", bt.name, value)),
-                    documentation: None,
-                    insert_text: None,
-                    sort_text: None,
-                })
-                .collect();
-            quote_member_names(&mut values);
-            return Ok(values);
+            return Ok(option_items(&bt.name, bt.enum_values.iter().cloned()));
         }
     }
 
@@ -577,7 +629,7 @@ fn workspace_field_items_where(
             Some(CompletionCandidate {
                 label: al_syntax::clean_identifier(name_part),
                 kind: CompletionCandidateKind::Field,
-                detail: Some(ty.to_string()),
+                detail: Some(field_type(node, content, ty).into_owned()),
                 documentation: None,
                 insert_text: None,
                 sort_text: None,
@@ -817,9 +869,14 @@ enumextension 51102 Wrong extends Shape {{ value(51102; Circle) {{ }} }}"#
         let mut option = enum_entry(-1, "Priority", vec![enum_value("High", 1)]);
         option.synthetic = true;
         let ws = workspace_with(vec![option]);
-        let receiver = ResolvedType {
+        let unrelated = ResolvedType {
             type_name: "Enum".into(),
             type_subtype: Some("Priority".into()),
+        };
+        assert!(enum_completion_items(&ws, &unrelated).is_empty());
+        let receiver = ResolvedType {
+            type_name: "Option High".into(),
+            type_subtype: None,
         };
         let items = enum_completion_items(&ws, &receiver);
         assert_eq!(

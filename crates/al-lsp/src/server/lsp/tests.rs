@@ -647,6 +647,8 @@ mod document_close_generation_tests {
     #[tokio::test]
     async fn closing_an_unedited_buffer_with_the_saved_text_starts_no_project_analysis() {
         assert!(!close_schedules_project_analysis(SAVED_CODEUNIT, None).await);
+        let crlf = SAVED_CODEUNIT.replace('\n', "\r\n");
+        assert!(!close_schedules_project_analysis(&crlf, None).await);
     }
 
     /// Closing a buffer with unsaved text brings the project findings back to
@@ -678,6 +680,77 @@ mod document_close_generation_tests {
 mod project_semantic_schedule_tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_changed_tabs_after_startup_queue_a_continuous_project_check() {
+        use al_project::config::{DiagnosticsScope::*, DiagnosticsTrigger::*};
+        let compiler = if cfg!(feature = "semantic") {
+            ProjectPass::Idle
+        } else {
+            ProjectPass::Native
+        };
+        for (ready, dirty, scope, trigger, enabled, expected) in [
+            (true, true, Project, Continuous, true, Some(compiler)),
+            (true, false, Project, Continuous, true, None),
+            (false, true, Project, Continuous, true, None),
+            (true, true, Project, OnSave, true, None),
+            (true, true, OpenFiles, Continuous, true, None),
+            (
+                true,
+                true,
+                Project,
+                Continuous,
+                false,
+                Some(ProjectPass::Native),
+            ),
+        ] {
+            let (service, _socket) = LspService::new(AlLsp::new);
+            let server = service.inner();
+            let _running = server.project_semantic_running.lock().await;
+            let uri = Url::parse("file:///project/Api.Codeunit.al").unwrap();
+            let source = "codeunit 50100 Api {\r\n    procedure Amount() begin end;\r\n}\r\n";
+            server
+                .workspace
+                .file_index
+                .add_file(uri.to_file_path().unwrap(), source.to_owned());
+            if ready {
+                server
+                    .workspace_init_state
+                    .send_replace(WorkspaceInitState::Ready);
+            }
+            {
+                let mut config = server.workspace.config.write().await;
+                config.diagnostics_scope = scope;
+                config.diagnostics_trigger = trigger;
+                config.enable_code_analysis = enabled;
+                config.background_code_analysis = enabled;
+            }
+            // Zed can send LF for a file saved with CRLF on disk.
+            let mut text = source.replace("\r\n", "\n");
+            if dirty {
+                text = text.replace("Amount", "Price");
+            }
+            server
+                .did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem::new(uri, "al".into(), 0, text),
+                })
+                .await;
+            let pass = server
+                .project_semantic_task
+                .lock()
+                .await
+                .take()
+                .map(|task| {
+                    task.handle.abort();
+                    task.pass
+                });
+            assert_eq!(
+                pass, expected,
+                "ready={ready}, dirty={dirty}, {scope:?}, {trigger:?}, enabled={enabled}"
+            );
+            server.session.cancel();
+        }
+    }
 
     #[tokio::test]
     async fn save_all_can_accept_more_files_than_transport_slots_while_lint_is_blocked() {
@@ -716,6 +789,57 @@ mod project_semantic_schedule_tests {
         drop(permit);
         drop(publication);
         server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_project_pass_tracks_declarations_but_yields_to_a_refresh() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let permit = server.project_semantic_running.lock().await;
+        let edit = |compiler| {
+            server.queue_project_check(PROJECT_EDIT_DEBOUNCE, ProjectChange::Edit { compiler })
+        };
+        let current = || async {
+            let slot = server.project_semantic_task.lock().await;
+            let task = slot.as_ref().unwrap();
+            (task.pass, task.handle.id())
+        };
+        edit(false).await;
+        assert_eq!(current().await.0, ProjectPass::Native);
+        edit(true).await;
+        let rename = current().await;
+        assert_eq!(rename.0, ProjectPass::Idle);
+        // A second change to the declaration restarts the timer. Typing
+        // inside the new procedure must not delay feedback in callers.
+        edit(true).await;
+        let amended = current().await;
+        assert_eq!(amended.0, ProjectPass::Idle);
+        assert_ne!(amended.1, rename.1);
+        edit(false).await;
+        assert_eq!(current().await, amended);
+        tokio::task::yield_now().await;
+        tokio::time::advance(PROJECT_EDIT_DEBOUNCE).await;
+        // The timer expired while the compiler was occupied. Keep the
+        // existing place in the queue once the declaration is stable.
+        edit(false).await;
+        assert_eq!(current().await, amended);
+        server
+            .schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
+            .await;
+        let refresh = current().await;
+        assert_eq!(refresh.0, ProjectPass::Refresh);
+        edit(true).await;
+        server.cancel_pending_edits().await;
+        assert_eq!(current().await, refresh);
+        server
+            .project_semantic_task
+            .lock()
+            .await
+            .take()
+            .unwrap()
+            .handle
+            .abort();
+        drop(permit);
     }
 
     /// The running slot can be held for seconds by startup. An intervening
@@ -767,7 +891,7 @@ mod project_semantic_schedule_tests {
             let slot = server.project_semantic_task.lock().await;
             let check = slot.as_ref().unwrap();
             let saves = check.pending.as_ref().expect("running permit still held");
-            assert!(check.disk_changed);
+            assert_eq!(check.pass, ProjectPass::Disk);
             assert_eq!(saves.len(), 2);
             for (uri, text, version) in [&a, &b] {
                 let (buffer, saved_version) = &saves[uri];
@@ -777,6 +901,24 @@ mod project_semantic_schedule_tests {
             check.handle.abort_handle()
         };
         assert_ne!(first.id(), second.id());
+        server
+            .queue_project_check(
+                PROJECT_EDIT_DEBOUNCE,
+                ProjectChange::Edit { compiler: true },
+            )
+            .await;
+        assert_eq!(
+            server
+                .project_semantic_task
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .handle
+                .id(),
+            second.id(),
+            "typing must not postpone a pending Save All"
+        );
         // With code analysis disabled, the file-level fallback still runs
         // and the project task ends without a compiler or any test sleeps.
         server
@@ -2477,6 +2619,91 @@ mod project_diagnostics_close_tests {
         assert!(response.is_ok(), "initialize failed: {response:?}");
     }
 
+    /// Measure the two quiet periods on Tokio's clock. A real-time threshold
+    /// would test the build machine's load as well as the edit scheduler.
+    #[tokio::test(start_paused = true)]
+    async fn editing_reports_syntax_before_the_compiler_and_restarts_both_timers() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let (mut service, mut socket) = LspService::new(AlLsp::new);
+        initialize(&mut service).await;
+        let server = service.inner();
+        let uri = Url::parse("file:///proj/Ghost.Codeunit.al").unwrap();
+        {
+            let mut config = server.workspace.config.write().await;
+            config.diagnostics_scope = al_project::config::DiagnosticsScope::OpenFiles;
+            config.diagnostics_trigger = al_project::config::DiagnosticsTrigger::Continuous;
+            // The disabled compiler writes an empty result to the cache. This
+            // lets the test observe the second pass without a .NET runtime.
+            config.enable_code_analysis = false;
+        }
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), SAVED.to_owned(), 0)
+            .unwrap();
+        al_workspace::on_document_change(&server.workspace, &uri, SAVED);
+        let change = |version, text: &str| {
+            server.did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier::new(uri.clone(), version),
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    text: text.to_owned(),
+                    range: None,
+                    range_length: None,
+                }],
+            })
+        };
+        let mut edited = Instant::now();
+        // Repair the syntax immediately after the first report. Neither the
+        // compiler nor the transaction graph should start on the broken text.
+        for (version, text) in [(1, BROKEN), (2, SAVED)] {
+            edited = Instant::now();
+            change(version, text).await;
+            let report = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let message = socket.next().await.expect("client is live");
+                    if message.method() == "textDocument/publishDiagnostics" {
+                        break message;
+                    }
+                }
+            })
+            .await
+            .expect("a versioned native report");
+            let params = report.params().unwrap();
+            assert_eq!(params["uri"], uri.as_str());
+            assert_eq!(params["version"], version);
+            assert_eq!(
+                params["diagnostics"].as_array().unwrap().is_empty(),
+                version == 2
+            );
+            assert!(
+                edited.elapsed() <= Duration::from_millis(150),
+                "first report took {:?}",
+                edited.elapsed()
+            );
+            assert!(!server
+                .semantic_diagnostic_cache
+                .lock()
+                .await
+                .contains_key(&uri));
+            assert!(!server.transaction_tasks.lock().await.contains_key(&uri));
+        }
+        let task = server.diag_tasks.lock().await.remove(&uri).unwrap();
+        task.await.unwrap();
+        assert!(
+            (Duration::from_millis(400)..=Duration::from_millis(405)).contains(&edited.elapsed()),
+            "the compiler window should start at the last edit, elapsed {:?}",
+            edited.elapsed()
+        );
+        assert!(server
+            .semantic_diagnostic_cache
+            .lock()
+            .await
+            .contains_key(&uri));
+        assert!(server.transaction_tasks.lock().await.contains_key(&uri));
+    }
+
     /// Every diagnostics array sent to the client for `uri`, in order.
     ///
     /// The socket has to be read while the test runs: a client send completes
@@ -3060,7 +3287,8 @@ mod project_diagnostics_close_tests {
                 }],
             })
             .await;
-        tokio::time::sleep(DIAGNOSTICS_DEBOUNCE * 2).await;
+        let task = server.diag_tasks.lock().await.remove(&uri).unwrap();
+        task.await.unwrap();
         settle().await;
 
         let sent = std::mem::take(&mut *publishes.lock().unwrap());

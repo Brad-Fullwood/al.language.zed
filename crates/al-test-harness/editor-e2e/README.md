@@ -80,8 +80,19 @@ environment with the argument fixture.
 ```
 
 Zed selects an existing value or method, types a prefix, accepts the first
-suggestion and saves. Each of 18 edits must match the entire expected file.
+suggestion and saves. Each of 30 edits must match the entire expected file.
+The first two complete `this.Del` in assignments. The globals and locals
+have the same names but opposite types, so qualifying a name changes which
+suggestion Zed should insert.
+In `ReviewPosting`, `this.IsDelayed` is a method result even without
+parentheses. Only the overload taking it by value can accept it. The next
+edit replaces the method and must add one argument list.
+Four edits replace the first argument of `Schedule`. The expression after
+the comma selects either `DeliveryDate` or `DeliveryAllowed` for the same
+`Del` prefix. These cover date arithmetic, a call on `this` and `StrLen`.
 The same `Del` prefix tests repeated Text, Boolean and Integer arguments.
+The option edits cover a field from the Item table, a value after `::`
+and a local variable. The enum value `"begin"` must keep both quotes.
 Typing `Hea` tests array and dictionary arguments, including replacements
 before a comma. The test also completes a method after `Split(Parts).Get(1)`.
 The last four edits accept calls on `this`, checking the return type, quotes
@@ -89,6 +100,31 @@ and whether an argument list already follows the name, even across a comment.
 The original and final projects must both compile. When the toolchain includes
 CodeCop, the saved project must also be free of AA0008. The output contains the menu
 screenshots, saved source, compiler output and `artifact-accept.log`.
+
+For the eight field edits, run the same command with
+`--proj-dir "$d/field-arguments" --file src/RouteHeader.Table.al` and
+`--out target/field-arguments/zed.png`. Zed first replaces a field hidden
+by a local variable, then completes the next argument on that saved line.
+The remaining edits cover a reserved word, the local and record option
+lists, a choice whose ordinal skips a blank entry, and fields on both
+an array element and a record returned by a local procedure.
+
+To check project diagnostics during an unsaved edit, run the pricing fixture.
+
+```sh
+"$d/drive.sh" --prebuilt --toolchain --symbols "$AL_PACKAGE_CACHE_PATH" \
+  --proj-dir "$d/diagnostics" --file src/Pricing.Codeunit.al \
+  --zed-settings "$d/diagnostics/settings.json" --no-settings-prompt \
+  --keys-file "$d/diagnostic-keys.sh" --out target/diagnostics/zed.png
+```
+
+The project starts clean. Zed types `Draft` after `GetAmount` in the
+declaration. Both unopened callers must appear in the Problems panel with
+AL0132. Undo must clear both errors. The test compares the file on disk
+with the original at each step and saves the three panel screenshots,
+their OCR text and the analysis timings in `artifact-events.txt`.
+The fixture disables autosave and optional analyzers so the only expected
+findings are the two compiler errors.
 
 The toolchain fixture deliberately calls a missing method. Its check requires the
 compiler to report AL0132 at line 8, column 24, the semantic bridge to finish,

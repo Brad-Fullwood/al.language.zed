@@ -1039,6 +1039,18 @@ impl FileIndex {
                 .is_some_and(|indexed| indexed.value() == text)
     }
 
+    /// An editor may use LF for a CRLF file. AL names and LSP positions
+    /// then match, but byte offsets differ. Never reuse a tree on this
+    /// comparison alone. A final newline still changes the last position.
+    pub fn holds_editor_lines(&self, path: &Path, text: &str) -> bool {
+        !self.file_gaps.contains_key(path)
+            && self.files.get(path).is_some_and(|indexed| {
+                indexed.value() == text
+                    || (indexed.ends_with('\n') == text.ends_with('\n')
+                        && indexed.lines().eq(text.lines()))
+            })
+    }
+
     /// Add a source [`Self::stage_source`] parsed. It is parsed again when
     /// the preprocessor symbols of its app changed since.
     pub fn add_staged(&self, staged: StagedSource) {

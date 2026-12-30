@@ -65,215 +65,10 @@ impl CachedSemanticDiagnostics {
     }
 }
 
-/// Local evidence for a verified warning. Only the quiet-time graph pass
-/// can prove reachability, but a removed call or write disproves its old site.
-#[derive(Debug, PartialEq, Eq)]
-enum TransactionAnchor {
-    Commit(Option<String>),
-    SubscriberCommit(String),
-    Write(String, bool),
-    TryFunction,
-}
-
-type TransactionAnchors = std::collections::BTreeMap<(Position, Position), TransactionAnchor>;
-
-#[derive(Debug, Default)]
-pub(crate) struct CachedTransactions {
-    pub(crate) diagnostics: Vec<Diagnostic>,
-    anchors: Option<TransactionAnchors>,
-    verified_buffer: std::sync::Weak<String>,
-}
-
-fn is_transaction(d: &Diagnostic) -> bool {
-    use al_analysis::queries::transaction_lint::{
-        COMMIT_AFTER_DATABASE_CHANGE, DATABASE_WRITE_IN_TRY_STACK,
-    };
-    matches!(&d.code, Some(NumberOrString::String(code)) if matches!(code.as_str(), COMMIT_AFTER_DATABASE_CHANGE | DATABASE_WRITE_IN_TRY_STACK))
-}
-
-fn advance(mut pos: Position, text: &str) -> Position {
-    for ch in text.chars() {
-        if ch == '\n' {
-            pos.line += 1;
-            pos.character = 0;
-        } else {
-            pos.character += ch.len_utf16() as u32;
-        }
-    }
-    pos
-}
-
-impl CachedTransactions {
-    // The parser's changed_span works in bytes. The editor needs UTF-16
-    // positions for the common prefix and the two ends of the changed span.
-    pub(crate) fn remap_replacement(&mut self, old: &str, new: &str) {
-        if self.diagnostics.is_empty() || old == new {
-            return;
-        }
-        fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
-            a.zip(b)
-                .take_while(|(x, y)| x == y)
-                .map(|(ch, _)| ch.len_utf8())
-                .sum()
-        }
-        let prefix = common_bytes(old.chars(), new.chars());
-        let start = advance(Position::default(), &old[..prefix]);
-        let (old, new) = (&old[prefix..], &new[prefix..]);
-        let suffix = common_bytes(old.chars().rev(), new.chars().rev());
-        self.remap_range(
-            Range::new(start, advance(start, &old[..old.len() - suffix])),
-            advance(start, &new[..new.len() - suffix]),
-        );
-    }
-
-    // Each incremental range is relative to the preceding change in the batch.
-    pub(crate) fn remap(&mut self, changes: &[TextDocumentContentChangeEvent]) {
-        for change in changes {
-            if self.diagnostics.is_empty() {
-                break;
-            }
-            if let Some(range) = change.range {
-                self.remap_range(range, advance(range.start, &change.text));
-            }
-        }
-    }
-
-    fn remap_range(&mut self, range: Range, end: Position) {
-        let shift = |pos: Position| {
-            Position::new(
-                end.line + (pos.line - range.end.line),
-                if pos.line == range.end.line {
-                    end.character + (pos.character - range.end.character)
-                } else {
-                    pos.character
-                },
-            )
-        };
-        let mut old = self.anchors.take();
-        let mut moved = TransactionAnchors::new();
-        self.diagnostics.retain_mut(|d| {
-            let key = (d.range.start, d.range.end);
-            if d.range.start >= range.end {
-                d.range = Range::new(shift(d.range.start), shift(d.range.end));
-            } else if d.range.end > range.start {
-                return false;
-            }
-            if let Some(anchor) = old.as_mut().and_then(|map| map.remove(&key)) {
-                moved.insert((d.range.start, d.range.end), anchor);
-            }
-            true
-        });
-        self.anchors = old.map(|_| moved);
-    }
-
-    fn retain_supported(&mut self, current: &TransactionAnchors) {
-        let Some(previous) = &self.anchors else {
-            return;
-        };
-        self.diagnostics.retain(|d| {
-            previous
-                .get(&(d.range.start, d.range.end))
-                .is_none_or(|anchor| current.get(&(d.range.start, d.range.end)) == Some(anchor))
-        });
-    }
-}
-
-/// Reuse the transaction lint collector on the open overlay only. Never
-/// request the workspace call graph or read a saved file on the edit path.
-async fn transaction_anchors(
-    workspace: &al_workspace::Workspace,
-    uri: &Url,
-    text: &Arc<String>,
-    positions: Vec<Position>,
-) -> Option<TransactionAnchors> {
-    let (source, tree) = workspace.documents.get_cached_parse(uri)?;
-    if !Arc::ptr_eq(&source, text) {
-        return None;
-    }
-    crate::server::cancel::spawn_blocking(move || {
-        let range = |r: al_insight::calls::SourceRange| {
-            (
-                Position::new(r.start_line, r.start_character),
-                Position::new(r.end_line, r.end_character),
-            )
-        };
-        let mut anchors = TransactionAnchors::new();
-        let lines = al_syntax::SourceLines::new(source.as_bytes());
-        let mut seen = std::collections::HashSet::new();
-        let mut overloads = std::collections::HashMap::new();
-        for position in positions {
-            let pos = al_syntax::types::SyntaxPosition {
-                line: position.line,
-                character: position.character,
-            };
-            let Some(procedure) = lines.node_at_position(&tree, pos).and_then(|node| {
-                al_syntax::find_ancestor(node, |n| {
-                    matches!(n.kind(), "procedure_declaration" | "trigger_declaration")
-                })
-            }) else {
-                continue;
-            };
-            if !seen.insert(procedure.id()) {
-                continue;
-            }
-            let Some(mut sites) =
-                al_insight::calls::procedure_effect_sites(procedure, &tree, &source)
-            else {
-                continue;
-            };
-            if !sites.commits.is_empty() {
-                use al_analysis::queries::transaction_lint::CommitOverloads;
-                let scope =
-                    al_syntax::find_ancestor(procedure, |n| n.kind() == "object_declaration")
-                        .unwrap_or(tree.root_node());
-                overloads
-                    .entry(scope.id())
-                    .or_insert_with(|| CommitOverloads::in_object(scope, &source))
-                    .retain_builtin(scope, &mut sites);
-            }
-            let is_try = sites
-                .attributes
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("TryFunction"));
-            if is_try {
-                anchors.insert(
-                    range(sites.declaration_range),
-                    TransactionAnchor::TryFunction,
-                );
-            }
-            for commit in &sites.commits {
-                let prior = sites
-                    .writes
-                    .first()
-                    .filter(|w| w.byte_start < commit.byte_start);
-                // An earlier local write is sufficient on its own. Otherwise
-                // a changed subscription needs a fresh publisher resolution.
-                let evidence = match prior {
-                    Some(write) => TransactionAnchor::Commit(Some(write.label.clone())),
-                    None => sites
-                        .attributes
-                        .iter()
-                        .find(|(name, _)| {
-                            name.eq_ignore_ascii_case(al_insight::attr_names::EVENT_SUBSCRIBER)
-                        })
-                        .map_or(TransactionAnchor::Commit(None), |(_, attr)| {
-                            TransactionAnchor::SubscriberCommit(attr.clone())
-                        }),
-                };
-                anchors.insert(range(commit.range), evidence);
-            }
-            for write in sites.writes {
-                anchors.insert(
-                    range(write.range),
-                    TransactionAnchor::Write(write.label, is_try),
-                );
-            }
-        }
-        anchors
-    })
-    .await
-    .ok()
-}
+mod edits;
+mod transactions;
+pub(crate) use transactions::CachedTransactions;
+use transactions::{is_transaction, transaction_anchors, TransactionLookup};
 
 pub(crate) struct DiagnosticPublicationState {
     pub(crate) semantic_cache: std::sync::Arc<
@@ -376,7 +171,7 @@ pub(crate) async fn compute_diagnostics(
         .collect();
 
     if let Some(output) = run_semantic_analysis(server, uri, text).await {
-        if output.is_current(&server.workspace).await {
+        if output.is_current(&server.workspace, &server.session).await {
             merge_semantic(&mut diagnostics, &output.diagnostics);
         }
     }
@@ -384,7 +179,7 @@ pub(crate) async fn compute_diagnostics(
     diagnostics
 }
 
-/// A native binding error can arrive immediately, before CodeAnalysis
+/// A native syntax or binding error can arrive immediately, before CodeAnalysis
 /// reports the same error. LSP replaces the entire list on each publish and
 /// considers different sources distinct. Keep the compiler's copy only when
 /// code, message, severity and span all agree.
@@ -410,7 +205,7 @@ fn merge_semantic(diagnostics: &mut Vec<Diagnostic>, semantic: &[Diagnostic]) {
             })
             .collect();
         diagnostics.retain(|d| {
-            d.source.as_deref() != Some("al-native")
+            !matches!(d.source.as_deref(), Some("al-native" | "al"))
                 || d.code.as_ref().is_none_or(|code| {
                     reported.get(&(span(d.range), code, d.message.as_str())) != Some(&d.severity)
                 })
@@ -451,18 +246,29 @@ fn native_rules_covered_by(configured_analyzers: &[String]) -> Vec<&'static str>
 /// explicitly in `al.nativeLintRules` stays on.
 pub(crate) async fn native_lint_config(
     workspace: &al_workspace::Workspace,
+    config: al_project::config::AlConfig,
+) -> al_project::config::AlConfig {
+    native_lint_config_at(workspace, config, None).await
+}
+
+async fn native_lint_config_at(
+    workspace: &al_workspace::Workspace,
     mut config: al_project::config::AlConfig,
+    staged_root: Option<&Path>,
 ) -> al_project::config::AlConfig {
     let compiler_pass_runs = config.enable_code_analysis
         && config.background_code_analysis
         && workspace.toolchain.read().await.is_some();
     if compiler_pass_runs {
-        let project_root = workspace
-            .project
-            .read()
-            .await
-            .as_ref()
-            .map(|p| p.root.clone());
+        let project_root = match staged_root {
+            Some(root) => Some(root.to_path_buf()),
+            None => workspace
+                .project
+                .read()
+                .await
+                .as_ref()
+                .map(|p| p.root.clone()),
+        };
         let analyzers = match project_root {
             Some(root) => config.effective_code_analyzers(&root),
             None => config.code_analyzers.clone(),
@@ -778,6 +584,29 @@ async fn take_project_snapshot(
 type NativeDiagnostic = al_analysis::queries::diagnostics::SyntaxDiagnostic;
 type NativeReports = std::collections::BTreeMap<PathBuf, Vec<NativeDiagnostic>>;
 
+/// Both startup paths walk the same parse entries. The full project pass
+/// reuses these rows for files whose contents the editor did not replace.
+async fn local_reports(
+    workspace: &Arc<al_workspace::Workspace>,
+    files: Vec<al_workspace::IndexedFile>,
+    config: &al_project::config::AlConfig,
+    staged_root: Option<&Path>,
+) -> Option<NativeReports> {
+    let config = native_lint_config_at(workspace, config.clone(), staged_root).await;
+    let worker = Arc::clone(workspace);
+    let rows = crate::server::cancel::spawn_blocking(move || {
+        al_analysis::queries::diagnostics::file_diagnostics_of(&worker, files, &config)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let local: NativeReports = rows
+        .into_iter()
+        .filter(|(_, findings)| !findings.is_empty())
+        .collect();
+    (!local.is_empty()).then_some(local)
+}
+
 async fn compute_workspace_push_diagnostics(
     workspace: std::sync::Arc<al_workspace::Workspace>,
     snapshot: ProjectSnapshot,
@@ -1035,22 +864,14 @@ async fn publish_workspace_and_collect(
                         .filter(|d| is_transaction(d))
                         .cloned()
                         .collect();
-                    let anchors = if findings.is_empty() {
-                        None
-                    } else {
-                        transaction_anchors(
-                            &workspace,
-                            &uri,
-                            text,
-                            findings.iter().map(|d| d.range.start).collect(),
-                        )
-                        .await
-                    };
-                    Some(CachedTransactions {
-                        diagnostics: findings,
-                        anchors,
-                        verified_buffer: Arc::downgrade(text),
-                    })
+                    let anchors = transaction_anchors(
+                        &workspace,
+                        &uri,
+                        text,
+                        TransactionLookup::positions(&findings),
+                    )
+                    .await;
+                    Some(CachedTransactions::verified(text, findings, anchors))
                 } else {
                     None
                 }
@@ -1221,6 +1042,24 @@ fn payload_hash(diagnostics: &[Diagnostic], version: Option<i32>) -> Option<u64>
     Some(hasher.finish())
 }
 
+/// The cached disk ranges belong to the indexed text, which didOpen is
+/// about to replace. Use the same edit as didChange before publishing
+/// the first versioned report. The caller holds the generation write lock.
+pub(super) async fn remap_opening_tab(server: &AlServer, uri: &Url, path: &Path, text: &str) {
+    let mut cache = server.semantic_diagnostic_cache.lock().await;
+    let Some(cached) = cache.get_mut(uri) else {
+        return;
+    };
+    let Some(old) = server.workspace.file_index.files.get(path) else {
+        // Without the old text there is no reliable way to move a range.
+        cache.remove(uri);
+        return;
+    };
+    if !cached.diagnostics.is_empty() {
+        cached.remap(&old, text, al_syntax::parser::changed_span(&old, text));
+    }
+}
+
 pub(super) async fn compiled_buffer_is_current(
     server: &AlServer,
     uri: &Url,
@@ -1246,7 +1085,7 @@ pub(crate) async fn publish_diagnostics(
         uri,
         text,
         expected_client_version,
-        FileTrigger::Change,
+        FileTrigger::Refresh,
     )
     .await;
 }
@@ -1254,7 +1093,9 @@ pub(crate) async fn publish_diagnostics(
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FileTrigger {
     Open,
-    Change,
+    Refresh,
+    /// Earliest time the expensive checks may start for this edit.
+    Edit(tokio::time::Instant),
     /// The project compiler will check this exact buffer with its callers.
     ProjectSave,
 }
@@ -1335,6 +1176,11 @@ pub(crate) async fn publish_queued_diagnostics(
     // The queued project pass already includes the transaction rules.
     if trigger == FileTrigger::ProjectSave {
         return;
+    }
+    // Keep both phases in the document's cancellable task. A second edit
+    // after the local report must still cancel this pending compiler pass.
+    if let FileTrigger::Edit(deadline) = trigger {
+        tokio::time::sleep_until(deadline).await;
     }
     schedule_transaction_refresh(server, uri, &text, expected_client_version).await;
 
@@ -1492,7 +1338,9 @@ async fn schedule_transaction_refresh(
                 .lock()
                 .await
                 .get(&uri_task)
-                .map_or(transaction.is_empty(), |old| old.diagnostics == transaction);
+                .map_or(transaction.is_empty(), |old| {
+                    old.visible() == Some(transaction.as_slice())
+                });
             if workspace.generation_revision() != revision {
                 continue;
             }
@@ -1556,24 +1404,21 @@ async fn publish_if_current(
 ) -> bool {
     // Collect outside the send lock, only for files with transaction findings.
     // The snapshot check below guards both cache mutation and publication.
-    let positions =
-        |findings: &[Diagnostic]| findings.iter().map(|d| d.range.start).collect::<Vec<_>>();
-    let sites = match &pass {
+    let lookup = match &pass {
         FilePass::Native(_) => state
             .session
             .transaction_cache
             .lock()
             .await
             .get(uri)
-            .map(|old| positions(&old.diagnostics))
-            .unwrap_or_default(),
-        FilePass::Transactions(_, findings, _) => positions(findings),
-        _ => Vec::new(),
+            .map(CachedTransactions::lookup),
+        FilePass::Transactions(_, findings, _) => Some(TransactionLookup::positions(findings)),
+        _ => None,
     };
-    let anchors = if sites.is_empty() {
-        None
-    } else {
+    let anchors = if let Some(sites) = lookup {
         transaction_anchors(workspace, uri, text, sites).await
+    } else {
+        None
     };
     let mut publication = workspace.diagnostic_publication.lock().await;
     if state.session.is_cancelled() || !snapshot_is_current(workspace, uri, text, client_version) {
@@ -1607,9 +1452,7 @@ async fn publish_if_current(
                     if !snapshot_is_current(workspace, uri, text, client_version) {
                         return false;
                     }
-                    if !old.verified_buffer.ptr_eq(&Arc::downgrade(text)) {
-                        old.retain_supported(&anchors);
-                    }
+                    old.retain_supported(text, anchors);
                 }
             }
             native
@@ -1618,7 +1461,9 @@ async fn publish_if_current(
             // Config changes clear the compiler cache. Check *after* taking
             // its lock so an older pass cannot refill it after a clear.
             let mut cache = state.semantic_cache.lock().await;
-            if !output.is_current(workspace).await {
+            if !output.is_current(workspace, &state.session).await
+                || !snapshot_is_current(workspace, uri, text, client_version)
+            {
                 return false;
             }
             let deferred = cache.remove(uri).and_then(|old| old.deferred);
@@ -1641,17 +1486,15 @@ async fn publish_if_current(
             }
             cache.insert(
                 uri.clone(),
-                CachedTransactions {
-                    diagnostics,
-                    anchors,
-                    verified_buffer: Arc::downgrade(text),
-                },
+                CachedTransactions::verified(text, diagnostics, anchors),
             );
             native
         }
     };
     let checked = if let Some(cached) = state.session.transaction_cache.lock().await.get(uri) {
-        diagnostics.extend_from_slice(&cached.diagnostics);
+        if let Some(visible) = cached.visible() {
+            diagnostics.extend_from_slice(visible);
+        }
         true
     } else {
         false
@@ -1664,6 +1507,11 @@ async fn publish_if_current(
                 .map(syntax_diag_to_lsp),
         );
         merge_semantic(&mut diagnostics, &cached.diagnostics);
+    }
+    // didChange can advance the document while we wait for the cache.
+    // Never combine native diagnostics and compiler ranges from two versions.
+    if state.session.is_cancelled() || !snapshot_is_current(workspace, uri, text, client_version) {
+        return false;
     }
     record_project_publication_of(
         workspace,
@@ -1732,15 +1580,25 @@ pub(crate) fn snapshot_is_current(
 /// The buffer version alone cannot identify compiler output. A settings
 /// change or package refresh can invalidate it without changing the buffer.
 struct FileCompilation {
+    /// Only a file compiled with the project's other buffers depends on
+    /// their declarations. A standalone symbol document has no such input.
+    project_revision: Option<u64>,
     packages: u64,
     config: al_project::config::AlConfig,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl FileCompilation {
-    async fn is_current(&self, workspace: &al_workspace::Workspace) -> bool {
+    async fn is_current(
+        &self,
+        workspace: &al_workspace::Workspace,
+        session: &LspSessionState,
+    ) -> bool {
         let current = workspace.config.read().await;
         workspace.package_revision() == self.packages
+            && !self
+                .project_revision
+                .is_some_and(|revision| session.compiler_inputs_changed_since(revision))
             && super::lsp::same_settings(&current, &self.config)
     }
 }
@@ -1771,29 +1629,30 @@ async fn run_semantic_analysis(
         let config = workspace.config.read().await;
         (config.clone(), workspace.package_revision())
     };
-    let diagnostics = if !config.enable_code_analysis || !config.background_code_analysis {
-        Vec::new()
-    } else {
-        match ready? {
-            Ok(()) => analyze_file(server, uri, text, &config).await?,
+    let mut output = Box::new(FileCompilation {
+        packages,
+        config,
+        project_revision: None,
+        diagnostics: Vec::new(),
+    });
+    if output.config.enable_code_analysis && output.config.background_code_analysis {
+        output.diagnostics = match ready? {
+            Ok(()) => analyze_file(server, uri, text, &mut output).await?,
             Err(error) => vec![semantic_pipeline_diagnostic(format!(
                 "Microsoft semantic analysis could not start because workspace initialization failed: {error}"
             ))],
-        }
-    };
-    Some(Box::new(FileCompilation {
-        packages,
-        config,
-        diagnostics,
-    }))
+        };
+    }
+    Some(output)
 }
 
 async fn analyze_file(
     server: &AlServer,
     uri: &Url,
     text: &str,
-    analyzer_config: &al_project::config::AlConfig,
+    output: &mut FileCompilation,
 ) -> Option<Vec<Diagnostic>> {
+    let analyzer_config = &output.config;
     let file_path = match uri.to_file_path() {
         Ok(path) => path,
         Err(()) => {
@@ -1842,10 +1701,14 @@ async fn analyze_file(
     // Inside its project, the file is compiled with the project's other files
     // and dependencies. A file outside it (a rendered symbol file, for one) is
     // compiled alone.
+    let revision = server.workspace.generation_revision();
     let project_context =
         al_workspace::semantic_project_context(&server.workspace, &file_path).await;
     let (project_root, open_documents) = match project_context {
-        Some(context) => (Some(context.root), context.open_documents),
+        Some(context) => {
+            output.project_revision = Some(revision);
+            (Some(context.root), context.open_documents)
+        }
         None => (None, Vec::new()),
     };
 
@@ -2183,17 +2046,74 @@ impl StartupPass {
         }
     }
 
+    fn has_preview(&self) -> bool {
+        !self
+            .previewed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Cold startup has no verified compiler results to display. While
+    /// packages load, use only the local syntax and lint of closed files.
+    /// The staged index stays private and a failed scan can withdraw these
+    /// reports through the same path as a verified preview.
+    pub(super) async fn show_scanned_files(
+        &self,
+        root: &Path,
+        disk_revision: u64,
+        scanned: oneshot::Receiver<Vec<al_workspace::IndexedFile>>,
+    ) {
+        if self.has_preview() {
+            return;
+        }
+        let Ok(files) = scanned.await else { return };
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let workspace = &server.workspace;
+        let config = workspace.config.read().await.clone();
+        if config.diagnostics_scope != al_project::config::DiagnosticsScope::Project
+            || server.session.is_cancelled()
+        {
+            return;
+        }
+        let Some(mut native) = local_reports(workspace, files, &config, Some(root)).await else {
+            return;
+        };
+        // A clean tab restore can change the workspace revision while the
+        // scan runs. Disk changes invalidate it, open tabs own their text.
+        let snapshot = {
+            let _generation = workspace.generation_lock.read().await;
+            if !server.init_controls.scan_is_current(disk_revision) {
+                return;
+            }
+            CompilationSnapshot {
+                revision: workspace.generation_revision(),
+                packages: workspace.package_revision(),
+                config,
+                inputs: Default::default(),
+            }
+        };
+        native.retain(|path, _| {
+            Url::from_file_path(path)
+                .is_ok_and(|uri| !is_cache_path(&uri) && !workspace.documents.contains(&uri))
+        });
+        if !native.is_empty() {
+            let findings = al_workspace::ProjectFindings {
+                compiler: Vec::new(),
+                native,
+            };
+            snapshot.send_preview(&server, findings, self).await;
+        }
+    }
+
     /// A native publish replaces the entire diagnostic list. If the editor
     /// has already seen a verified preview, let the indexed pass restore or
     /// reject it before publishing again. Otherwise show file-local errors
     /// immediately, without waiting for the compiler or for cross-file checks.
     pub(crate) async fn prepare_initial_publish(&self, restored: &mut oneshot::Receiver<()>) {
-        if !self
-            .previewed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        if self.has_preview() {
             // A skipped or cancelled compiler pass drops the sender. Either
             // outcome lets the native pass proceed with the current inputs.
             let _ = restored.await;
@@ -2226,22 +2146,10 @@ impl StartupPass {
             };
             (files, snapshot)
         };
-        let config = native_lint_config(workspace, snapshot.config.clone()).await;
-        let worker = Arc::clone(workspace);
-        let Ok(Ok(rows)) = crate::server::cancel::spawn_blocking(move || {
-            al_analysis::queries::diagnostics::file_diagnostics_of(&worker, files, &config)
-        })
-        .await
-        else {
+        let Some(local) = local_reports(workspace, files, &snapshot.config, None).await else {
             return;
         };
-        let local: NativeReports = rows
-            .into_iter()
-            .filter(|(_, findings)| !findings.is_empty())
-            .collect();
-        if local.is_empty()
-            || !super::lsp::same_settings(&*workspace.config.read().await, &snapshot.config)
-        {
+        if !super::lsp::same_settings(&*workspace.config.read().await, &snapshot.config) {
             return;
         }
         // An open tab has its own publisher and can differ from the disk.
@@ -2730,7 +2638,11 @@ impl CompilationSnapshot {
         let workspace = &server.workspace;
         let _generation = workspace.generation_lock.read().await;
         if server.session.is_cancelled()
+            // A changed declaration can invalidate errors in untouched
+            // callers. Keep the last verified list until the queued pass
+            // replaces it. Body-only edits still get the first project pass.
             || (restored && workspace.generation_revision() != self.revision)
+            || server.session.compiler_inputs_changed_since(self.revision)
             || workspace.package_revision() != self.packages
             || !super::lsp::same_settings(&*workspace.config.read().await, &self.config)
         {
@@ -3018,6 +2930,34 @@ pub fn semantic_to_diagnostic(entry: &crate::semantic::DiagnosticEntry) -> Diagn
 #[cfg(test)]
 mod merge_tests {
     use super::*;
+
+    #[test]
+    fn keep_one_copy_of_matching_syntax_errors_and_preserve_other_sources() {
+        for (code, message) in [
+            ("AL0111", "Semicolon expected"),
+            ("AL0104", "Syntax error, ')' expected"),
+        ] {
+            let syntax = Diagnostic {
+                source: Some("al".into()),
+                code: Some(NumberOrString::String(code.into())),
+                severity: Some(DiagnosticSeverity::ERROR),
+                message: message.into(),
+                range: Range::new(Position::new(5, 24), Position::new(5, 25)),
+                ..Default::default()
+            };
+            let compiler = Diagnostic {
+                source: Some("al-analyzer".into()),
+                ..syntax.clone()
+            };
+            let other = Diagnostic {
+                source: Some("other".into()),
+                ..syntax.clone()
+            };
+            let mut items = vec![syntax, other.clone()];
+            merge_semantic(&mut items, std::slice::from_ref(&compiler));
+            assert_eq!(items, [other, compiler]);
+        }
+    }
 
     #[test]
     fn an_immediate_binding_error_is_replaced_by_the_matching_compiler_error_only() {
@@ -3921,6 +3861,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn early_scan_rejects_old_disk_and_respects_open_files_and_lint_settings() {
+        use al_project::config::DiagnosticsScope;
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let workspace = &server.workspace;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let broken = root.join("Broken.al");
+        let uri = Url::from_file_path(&broken).unwrap();
+        workspace.file_index.add_file(
+            broken,
+            "codeunit 50100 Broken { procedure F() begin exit(; end; }".to_owned(),
+        );
+        workspace.file_index.add_file(
+            root.join("Other.al"),
+            "table 50101 Other { fields { field(1; Number; Integer) { } } }".to_owned(),
+        );
+        let scan = || {
+            let (tx, rx) = oneshot::channel();
+            let files = al_analysis::queries::diagnostics::project_snapshot(workspace).unwrap();
+            assert!(tx.send(files).is_ok());
+            rx
+        };
+        let startup = server.startup_pass(Arc::new(tokio::sync::watch::channel(None).0));
+        let old = scan();
+        {
+            let _guard = workspace.generation_lock.write().await;
+            server.init_controls.note_disk_publication();
+            workspace.mark_generation_changed();
+        }
+        startup.show_scanned_files(root, 0, old).await;
+        assert!(sent.sent().await.is_empty());
+        workspace.config.write().await.diagnostics_scope = DiagnosticsScope::OpenFiles;
+        startup.show_scanned_files(root, 1, scan()).await;
+        assert!(sent.sent().await.is_empty());
+        {
+            let mut config = workspace.config.write().await;
+            config.diagnostics_scope = DiagnosticsScope::Project;
+            config.enable_native_lint = false;
+        }
+        startup.show_scanned_files(root, 1, scan()).await;
+        assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+        assert!(server.semantic_diagnostic_cache.lock().await.is_empty());
+        startup.discard_preview().await;
+        assert_eq!(sent.sent().await, [(uri, 0)]);
+        assert!(server.workspace_diagnostic_uris.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn cold_start_publishes_closed_file_lints_before_binding_and_reuses_the_walk() {
         use al_analysis::queries::pass_rows::pass_work;
 
@@ -4042,6 +4031,12 @@ mod tests {
             };
             snapshot.send_preview(server, previous, &startup).await;
             assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+            // When the full verified report won the race, neither wait
+            // for the local scan nor replace the compiler's warning.
+            let (scan, files) = oneshot::channel();
+            let local = startup.show_scanned_files(root.path(), 0, files);
+            assert!(futures::FutureExt::now_or_never(local).is_some());
+            assert!(scan.is_closed());
             let (check, mut restored) = oneshot::channel();
             let publish = startup.prepare_initial_publish(&mut restored);
             tokio::pin!(publish);
@@ -4127,6 +4122,49 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_old_report_waiting_for_the_compiler_cache_cannot_publish_moved_ranges() {
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let workspace = &server.workspace;
+        let uri = Url::parse("file:///project/Active.al").unwrap();
+        let state = server.diagnostic_publication_state();
+        workspace
+            .documents
+            .open_with_client_version(uri.clone(), "before".into(), 7)
+            .unwrap();
+        let (text, version) = workspace
+            .documents
+            .get_text_and_client_version(&uri)
+            .unwrap();
+        let cache = state.semantic_cache.lock().await;
+        let report = publish_if_current(
+            workspace,
+            &server.client,
+            &state,
+            &uri,
+            &text,
+            version,
+            FilePass::Native(vec![]),
+        );
+        tokio::pin!(report);
+        tokio::select! {
+            biased;
+            _ = &mut report => panic!("the report bypassed the locked cache"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(workspace.diagnostic_publication.try_lock().is_err());
+        workspace.documents.close(&uri);
+        // Reopening can reuse both the client version and the text.
+        workspace
+            .documents
+            .open_with_client_version(uri.clone(), "before".into(), 7)
+            .unwrap();
+        drop(cache);
+        assert!(!report.await);
+        assert!(sent.sent().await.is_empty());
     }
 
     #[tokio::test]

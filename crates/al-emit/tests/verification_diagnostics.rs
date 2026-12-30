@@ -205,6 +205,65 @@ fn al0122_assigning_a_record_to_an_integer() {
 }
 
 #[test]
+fn temporal_assignments_and_calls_distinguish_a_variable_from_time() {
+    // alc 18.1.43.24897 reports exactly the last four statements. The
+    // parentheses call the system function even with a local named Time.
+    let source = r#"codeunit 50100 Delivery
+{
+    procedure Schedule()
+    var
+        Time: Date;
+        Clock: Time;
+        Due: Date;
+        Stamp: DateTime;
+        Elapsed: Duration;
+        Days: Integer;
+    begin
+        Due := Time + (/* days */ -Days);
+        Clock := Time();
+        Days := Due - Time;
+        Elapsed := Stamp - Stamp;
+        Stamp := Stamp + Elapsed;
+        RequireDate(Due + - /* offset */ 2 * Days);
+        RequireDate(Time);
+        RequireDate(Time());
+        Due := Clock - Time();
+        RequireDate(Clock + 1);
+        Due := Time();
+    end;
+    local procedure RequireDate(Planned: Date)
+    begin
+    end;
+}"#;
+    let dir = tempfile::tempdir().unwrap();
+    write_project(
+        dir.path(),
+        APP_JSON_ALONE,
+        &[("Delivery.Codeunit.al", source)],
+    );
+    let built =
+        build_verified_app_from_project(dir.path(), "13.0.0.0", "2026-01-01T00:00:00Z").unwrap();
+    let mut actual: Vec<_> = built
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == al_emit::VerificationSeverity::Error)
+        .map(|d| (d.line, d.column, d.code))
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [
+            (19, 21, "AL0133"),
+            (20, 16, "AL0122"),
+            (21, 21, "AL0133"),
+            (22, 16, "AL0122"),
+        ],
+        "{:?}",
+        built.diagnostics,
+    );
+}
+
+#[test]
 fn al0132_unknown_field_on_a_known_record() {
     let codes = codes_for_with_manifest(
         APP_JSON_ALONE,

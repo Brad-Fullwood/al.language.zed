@@ -6,6 +6,8 @@ codeunit 50110 "Delivery Review"
         InvoiceReady: Boolean;
         DeliveryDate: Date;
         Cust: Record Customer;
+        Product: Record Item;
+        ShippingMode: Option Standard,"Next Day","begin";
         Flags: List of [Boolean];
         CaptionText: Text;
         Parts: List of [Text];
@@ -23,12 +25,25 @@ codeunit 50110 "Delivery Review"
         Secrets: Dictionary of [Text, SecretText];
         Result: SecretText;
     begin
+        DeliveryAllowed := false;
+        DeliveryDate := 0D;
         SetFlag(InvoiceReady);
         CheckFlag(false);
         Route(Cust, InvoiceReady);
         Route(true, Today());
+        ReviewPosting(this.IsDelayed, 0D);
+        Schedule(0D, DeliveryDate + 1);
+        Schedule(false, DeliveryDate - Today());
+        Schedule(0D, this.IssueDate() + /* working days */ 2);
+        Schedule(false, StrLen(CaptionText));
         Cust.Validate("Prices Including VAT", /* enabled */ false);
         ChangeStage(Enum::"Delivery Stage"::Waiting);
+        Product.Validate("Stockout Warning", Product."Stockout Warning"::No);
+        Product.SetRange("Stockout Warning", Product."Stockout Warning"::Yes);
+        ShippingMode := ShippingMode::Standard;
+        if ShippingMode = ShippingMode::Standard then
+            Message('Standard delivery');
+        ChangeStage(Enum::"Delivery Stage"::"Shipped Today");
         Parts := CaptionText.Split('::', '📦', '#');
         Flags.AddRange(true, false, InvoiceReady, false);
         Ref.AddLoadFields(1, 2, 3, 4);
@@ -82,7 +97,27 @@ codeunit 50110 "Delivery Review"
     begin
     end;
 
+    local procedure ReviewPosting(var Delayed: Boolean; Notify: Boolean)
+    begin
+    end;
+
+    local procedure ReviewPosting(Delayed: Boolean; ShipDate: Date)
+    begin
+    end;
+
+    local procedure Schedule(Allowed: Boolean; Days: Integer)
+    begin
+    end;
+
+    local procedure Schedule(StartDate: Date; Due: Date)
+    begin
+    end;
+
     local procedure ChangeStage(Stage: Enum "Delivery Stage")
     begin
     end;
+
+    var
+        DeliveryAllowed: Date;
+        DeliveryDate: Boolean;
 }

@@ -785,43 +785,70 @@ pub(crate) struct TypeDefJson {
 pub(crate) struct SubtypeJson {
     #[serde(alias = "Name", default)]
     pub name: String,
+    #[serde(alias = "Id", default)]
+    pub id: Option<i32>,
 }
+
+/// SymbolReference stores the namespace on the enum declaration, not its
+/// uses. Match both ID and decoded name before writing a qualified type.
+type EnumOwners = std::collections::HashMap<i32, (String, String)>;
+struct DeclaredType<'a>(&'a TypeDefJson, &'a EnumOwners);
 
 impl TypeDefJson {
     /// SymbolReference splits AL types across several properties. Reuse
     /// the name allocation for the common case of a plain scalar.
-    fn into_full_type(self) -> String {
+    fn into_full_type(self, owners: &EnumOwners) -> String {
         if self.subtype.is_none()
             && self.array_dimensions.is_empty()
             && self.type_arguments.is_empty()
+            && self.option_members.is_empty()
         {
             return self.name;
         }
-        self.to_string()
+        DeclaredType(&self, owners).to_string()
     }
 }
 
-impl fmt::Display for TypeDefJson {
+impl fmt::Display for DeclaredType<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some((first, rest)) = self.array_dimensions.split_first() {
+        let Self(ty, owners) = *self;
+        if let Some((first, rest)) = ty.array_dimensions.split_first() {
             write!(f, "array[{first}")?;
             for dimension in rest {
                 write!(f, ",{dimension}")?;
             }
             f.write_str("] of ")?;
         }
-        f.write_str(&self.name)?;
-        if let Some(sub) = self.subtype.as_ref().filter(|s| !s.name.is_empty()) {
-            if sub.name.contains('"') {
+        f.write_str(&ty.name)?;
+        // An Option belongs to the declaration, not to a shared type named
+        // after the field. Keep its ordinals and the spelling of each member
+        // in the AL type text consumed by the resolver.
+        if ty.name.eq_ignore_ascii_case("Option") {
+            for (index, member) in ty.option_members.iter().enumerate() {
+                f.write_str(if index == 0 { " " } else { "," })?;
+                if !member.is_empty() {
+                    write!(f, "\"{}\"", member.replace('"', "\"\""))?;
+                }
+            }
+        }
+        if let Some(sub) = ty.subtype.as_ref().filter(|s| !s.name.is_empty()) {
+            let namespace = sub
+                .id
+                .filter(|_| ty.name.eq_ignore_ascii_case("Enum"))
+                .and_then(|id| owners.get(&id))
+                .filter(|(name, _)| name.is_identifier(&sub.name));
+            if let Some((_, owner)) = namespace {
+                write!(f, " {owner}.\"{}\"", sub.name.replace('"', "\"\""))?;
+            } else if sub.name.contains('"') {
                 write!(f, " \"{}\"", sub.name.replace('"', "\"\""))?;
             } else {
                 write!(f, " \"{}\"", sub.name)?;
             }
         }
-        if let Some((first, rest)) = self.type_arguments.split_first() {
-            write!(f, " of [{first}")?;
+        if let Some((first, rest)) = ty.type_arguments.split_first() {
+            write!(f, " of [{}", DeclaredType(first, owners))?;
             for argument in rest {
-                write!(f, ", {argument}")?;
+                write!(f, ", {}", DeclaredType(argument, owners))?;
             }
             f.write_str("]")?;
         }
@@ -953,35 +980,38 @@ impl SymbolReferenceJson {
             std::collections::HashMap::new();
         let mut existing_enum_names: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        let mut root = self;
-        let nested = std::mem::take(&mut root.namespaces);
-        root.collect_entries_at_level(
-            package_name,
-            "",
-            &mut entries,
-            &mut option_enums,
-            &mut existing_enum_names,
-        );
-
-        let mut stack: Vec<(SymbolReferenceJson, String)> = nested
-            .into_iter()
-            .map(|namespace| (namespace, String::new()))
-            .collect();
-        while let Some((mut current, parent)) = stack.pop() {
-            let namespace = if parent.is_empty() {
-                current.namespace_segment.clone()
-            } else if current.namespace_segment.is_empty() {
-                parent.clone()
-            } else {
-                format!("{parent}.{}", current.namespace_segment)
-            };
-            let nested = std::mem::take(&mut current.namespaces);
-            for child in nested {
-                stack.push((child, namespace.clone()));
+        // Flatten once, preserving the existing depth-first order. A field in
+        // the first namespace can reference an enum in the last namespace.
+        // The root Name belongs to the package, not to an AL namespace.
+        let mut levels = Vec::new();
+        let mut owners = EnumOwners::new();
+        let mut stack = vec![(String::new(), self)];
+        while let Some((namespace, mut current)) = stack.pop() {
+            if !namespace.is_empty() {
+                for en in &current.enums {
+                    if en.id > 0 {
+                        owners.insert(en.id, (en.name.clone(), namespace.clone()));
+                    }
+                }
             }
+            for child in std::mem::take(&mut current.namespaces) {
+                let mut path = namespace.clone();
+                if !child.namespace_segment.is_empty() {
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(&child.namespace_segment);
+                }
+                stack.push((path, child));
+            }
+            levels.push((namespace, current));
+        }
+
+        for (namespace, current) in levels {
             current.collect_entries_at_level(
                 package_name,
                 &namespace,
+                &owners,
                 &mut entries,
                 &mut option_enums,
                 &mut existing_enum_names,
@@ -1005,6 +1035,7 @@ impl SymbolReferenceJson {
         self,
         package_name: &str,
         namespace: &str,
+        owners: &EnumOwners,
         entries: &mut Vec<SymbolEntry>,
         option_enums: &mut std::collections::HashMap<(ObjectKind, String, String), Vec<String>>,
         existing_enum_names: &mut std::collections::HashSet<String>,
@@ -1078,7 +1109,7 @@ impl SymbolReferenceJson {
 
         for (kind, objects) in collections {
             for obj in objects {
-                entries.push(obj.into_entry(kind, &pkg, namespace));
+                entries.push(obj.into_entry(kind, &pkg, namespace, owners));
             }
         }
     }
@@ -1162,7 +1193,13 @@ pub(crate) fn without_target_app_id(target: &str) -> &str {
 }
 
 impl ObjectJson {
-    fn into_entry(self, kind: ObjectKind, package: &str, namespace: &str) -> SymbolEntry {
+    fn into_entry(
+        self,
+        kind: ObjectKind,
+        package: &str,
+        namespace: &str,
+        owners: &EnumOwners,
+    ) -> SymbolEntry {
         let mut data_item_tables = Vec::new();
         for item in self.data_items {
             item.collect_tables(&mut data_item_tables);
@@ -1175,8 +1212,16 @@ impl ObjectJson {
             extends_app_id: self.extends.as_deref().and_then(target_app_id),
             extends: self.extends.map(strip_target_app_id),
             package: package.to_string(),
-            methods: self.methods.into_iter().map(|m| m.into_method()).collect(),
-            fields: self.fields.into_iter().map(|f| f.into_field()).collect(),
+            methods: self
+                .methods
+                .into_iter()
+                .map(|m| m.into_method(owners))
+                .collect(),
+            fields: self
+                .fields
+                .into_iter()
+                .map(|f| f.into_field(owners))
+                .collect(),
             controls: self
                 .controls
                 .into_iter()
@@ -1205,7 +1250,11 @@ impl ObjectJson {
                     value: permission.value,
                 })
                 .collect(),
-            variables: self.variables.into_iter().map(|v| v.into_var()).collect(),
+            variables: self
+                .variables
+                .into_iter()
+                .map(|v| v.into_var(owners))
+                .collect(),
             implements: self.implements,
             namespace: namespace.to_string(),
             data_item_tables,
@@ -1214,15 +1263,15 @@ impl ObjectJson {
 }
 
 impl MethodJson {
-    fn into_method(self) -> MethodSymbol {
+    fn into_method(self, owners: &EnumOwners) -> MethodSymbol {
         MethodSymbol {
             name: self.name,
             parameters: self
                 .parameters
                 .into_iter()
-                .map(|p| p.into_param())
+                .map(|p| p.into_param(owners))
                 .collect(),
-            return_type: self.return_type.map(TypeDefJson::into_full_type),
+            return_type: self.return_type.map(|t| t.into_full_type(owners)),
             attributes: self.attributes.into_iter().map(|a| a.into_attr()).collect(),
             is_local: self.is_local,
             is_internal: self.is_internal,
@@ -1231,12 +1280,12 @@ impl MethodJson {
 }
 
 impl ParameterJson {
-    fn into_param(self) -> ParameterSymbol {
+    fn into_param(self, owners: &EnumOwners) -> ParameterSymbol {
         ParameterSymbol {
             name: self.name,
             type_name: self
                 .type_definition
-                .map(TypeDefJson::into_full_type)
+                .map(|t| t.into_full_type(owners))
                 .unwrap_or_default(),
             is_var: self.is_var,
         }
@@ -1253,13 +1302,13 @@ impl AttributeJson {
 }
 
 impl FieldJson {
-    fn into_field(self) -> FieldSymbol {
+    fn into_field(self, owners: &EnumOwners) -> FieldSymbol {
         FieldSymbol {
             id: self.id,
             name: self.name,
             type_name: self
                 .type_definition
-                .map(TypeDefJson::into_full_type)
+                .map(|t| t.into_full_type(owners))
                 .unwrap_or_default(),
             properties: self
                 .properties
@@ -1291,12 +1340,12 @@ impl KeyJson {
 }
 
 impl VariableJson {
-    fn into_var(self) -> VariableSymbol {
+    fn into_var(self, owners: &EnumOwners) -> VariableSymbol {
         VariableSymbol {
             name: self.name,
             type_name: self
                 .type_definition
-                .map(TypeDefJson::into_full_type)
+                .map(|t| t.into_full_type(owners))
                 .unwrap_or_default(),
             is_protected: self.protected,
         }
@@ -1416,6 +1465,58 @@ mod tests {
                 ot.keyword
             );
         }
+    }
+
+    #[test]
+    fn compiled_enum_ids_bind_across_namespaces_before_types_become_text() {
+        // A consumer can import another StageKind from a different app. Its
+        // using directives cannot change the type of our published field.
+        let json = r#"{
+            "Namespaces":[
+                {"Name":"Warehouse","Namespaces":[{"Name":"Logistics","EnumTypes":[
+                    {"Id":50156,"Name":"StageKind"}
+                ]}]},
+                {"Name":"Shipping","EnumTypes":[{"Id":50157,"Name":"Warehouse.StageKind"}],
+                 "Tables":[{"Id":50158,"Name":"Stock Line","Fields":[
+                    {"Name":"Stage","TypeDefinition":{"Name":"Enum","Subtype":{"Name":"StageKind","Id":50156}}},
+                    {"Name":"LocalStage","TypeDefinition":{"Name":"Enum","Subtype":{"Name":"Warehouse.StageKind","Id":50157}}},
+                    {"Name":"Other","TypeDefinition":{"Name":"Enum","Subtype":{"Name":"StageKind","Id":50678}}},
+                    {"Name":"Different","TypeDefinition":{"Name":"Enum","Subtype":{"Name":"Different","Id":50156}}},
+                    {"Name":"Code","TypeDefinition":{"Name":"Record","Subtype":{"Name":"StageKind","Id":50156}}}
+                 ],"Methods":[{"Name":"Review","Parameters":[
+                    {"Name":"Stages","TypeDefinition":{"Name":"List","TypeArguments":[
+                       {"Name":"Enum","Subtype":{"Name":"StageKind","Id":50156}}]}}
+                 ],"ReturnTypeDefinition":{"Name":"Enum","Subtype":{"Name":"StageKind","Id":50156}}}]}]}
+            ]
+        }"#;
+        let entries = serde_json::from_str::<SymbolReferenceJson>(json)
+            .unwrap()
+            .into_entries("App");
+        let table = entries
+            .iter()
+            .find(|e| e.kind == ObjectKind::Table)
+            .unwrap();
+        let fields = table
+            .fields
+            .iter()
+            .map(|f| f.type_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            [
+                r#"Enum Warehouse.Logistics."StageKind""#,
+                r#"Enum Shipping."Warehouse.StageKind""#,
+                r#"Enum "StageKind""#,
+                r#"Enum "Different""#,
+                r#"Record "StageKind""#,
+            ]
+        );
+        let review = &table.methods[0];
+        assert_eq!(
+            review.parameters[0].type_name,
+            r#"List of [Enum Warehouse.Logistics."StageKind"]"#
+        );
+        assert_eq!(review.return_type.as_deref(), Some(fields[0]));
     }
 
     #[test]
@@ -1878,6 +1979,18 @@ mod tests {
         let sr: SymbolReferenceJson = serde_json::from_str(json).unwrap();
         let entries = sr.into_entries("Pkg");
 
+        // A field's members also have to survive on its own declaration.
+        // A synthetic name alone cannot distinguish these two Status fields.
+        let status_types: Vec<_> = entries
+            .iter()
+            .flat_map(|e| &e.fields)
+            .filter(|field| field.name == "Status")
+            .map(|field| field.type_name.as_str())
+            .collect();
+        assert_eq!(
+            status_types,
+            [r#"Option "Open","Released""#, r#"Option "Open","Closed""#]
+        );
         let status: Vec<_> = entries
             .iter()
             .filter(|e| e.synthetic && e.name == "Status")

@@ -23,6 +23,31 @@ pub(super) enum Scope {
     Workspace,
 }
 
+impl Scope {
+    // Variables and functions for scalar values come from the current
+    // document and AL's catalogue. Other types may need indexed declarations.
+    fn can_list_values(self, ty: &str) -> bool {
+        self == Scope::Workspace
+            || matches!(
+                TypeShape::parse(ty).keyword(),
+                "Boolean"
+                    | "Date"
+                    | "DateTime"
+                    | "Time"
+                    | "Duration"
+                    | "DateFormula"
+                    | "Integer"
+                    | "BigInteger"
+                    | "Decimal"
+                    | "Byte"
+                    | "Char"
+                    | "Text"
+                    | "Code"
+                    | "Guid"
+            )
+    }
+}
+
 pub(super) fn argument_items(
     workspace: &Workspace,
     uri: &Url,
@@ -37,10 +62,7 @@ pub(super) fn argument_items(
     let Some(edit) = ValueEdit::at(text, prefix.len()) else {
         return Ok(None);
     };
-    let assignment = resolution::access_path::assignment_target(edit.before);
-    if scope == Scope::Document && assignment.is_some() {
-        return Ok(None);
-    }
+    let assignment = resolution::access_path::before_assignment(edit.before);
     let cached = super::completions::cached_parse(workspace, uri, text);
     let call = if assignment.is_none() {
         let tree = cached.as_ref().map(|(_, tree)| tree);
@@ -67,9 +89,25 @@ pub(super) fn argument_items(
         return Ok(None);
     }
     let site = CallContext::new(workspace, uri, &source, &tree, position);
-    let mut items = value_items(&site, assignment, call, scope, |ty, context| {
-        site.values(ty, context)
-    })?;
+    let assignment = assignment.and_then(|lhs| resolution::access_path::value_path(&tree, lhs));
+    let anchor = assignment
+        .and_then(|target| {
+            tree.root_node()
+                .descendant_for_byte_range(target.start, target.start + target.text.len())
+        })
+        .or_else(|| call.as_ref().and_then(|call| site.call_node(call)));
+    let variables = std::cell::LazyCell::new(|| site.visible_variables(anchor, scope));
+    let mut items = value_items(
+        &site,
+        assignment,
+        call,
+        scope,
+        None,
+        |ty, context, owner| match variables.as_ref().map_err(|err| *err)? {
+            Some(vars) => site.values(ty, context, vars, owner),
+            None => Ok(None),
+        },
+    )?;
     if edit.called {
         if let Some(items) = &mut items {
             items.retain(|item| {
@@ -91,16 +129,18 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEn
     let Some(edit) = ValueEdit::at(site.text, prefix.len()) else {
         return Ok(None);
     };
-    let before = if let Some(receiver) = resolution::access_path::completion_receiver(
+    let (before, receiver) = if let Some(receiver) = resolution::access_path::completion_receiver(
         site.tree,
         site.text,
         site.position,
         &site.resolver,
     ) {
-        &prefix[..receiver.postfix.start_byte()]
+        (
+            &prefix[..receiver.postfix.start_byte()],
+            std::borrow::Cow::Borrowed(receiver.text(site.text).unwrap_or_default()),
+        )
     } else {
-        let Some((receiver, _)) =
-            resolution::access_path::receiver_chain_before(site.text, site.position)
+        let Some((receiver, _)) = resolution::receiver_chain_before(site.text, site.position)
         else {
             return Ok(None);
         };
@@ -112,22 +152,14 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEn
         else {
             return Ok(None);
         };
-        before
+        (before, std::borrow::Cow::Owned(receiver))
     };
-    let assignment = resolution::access_path::assignment_target(before);
+    let assignment = resolution::access_path::before_assignment(before)
+        .and_then(|lhs| resolution::access_path::value_path(site.tree, lhs));
     let call = if assignment.is_none() {
         let Some(call) = al_syntax::context::call_site_with_tree(before, Some(site.tree)) else {
             return Ok(None);
         };
-        // A field designator belongs to the called record, not the
-        // receiver being completed.
-        if al_syntax::binding::takes_field_argument(
-            &call.name.unquote_identifier(),
-            call.active_parameter,
-        ) && signature::record_call(site, &call)?.is_some()
-        {
-            return Ok(None);
-        }
         if !call.current_argument.is_empty() && !call.current_argument.eq_ignore_ascii_case("not") {
             return Ok(None);
         }
@@ -135,102 +167,233 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEn
     } else {
         None
     };
-    value_items(site, assignment, call, Scope::Workspace, |ty, context| {
-        // Open-rank intrinsic parameters (array[]) have no explicit dimensions.
-        let array = resolution::type_text::split_array_element(ty).is_some();
-        let mut expected = TypeShape::parse(ty);
-        site.qualify_subject(&mut expected);
-        let accepts = |member: &&CompletionEntry| {
-            let method = member.kind == CompletionKind::Method;
-            if edit.called && !method {
-                return false;
-            }
-            if method && context == ConversionContext::VarArgument {
-                return false;
-            }
-            let Some(detail) = member.detail.as_deref() else {
-                return true;
-            };
-            let ty = if method {
-                let Some(ret) = resolution::type_text::extract_return_type(detail) else {
-                    // The fallback catalogue has names only. Only a complete
-                    // signature without a result proves a method is void.
-                    return al_syntax::context::scan_signature(detail, |_, _, _| {}).is_none();
+    value_items(
+        site,
+        assignment,
+        call,
+        Scope::Workspace,
+        Some((&receiver, members)),
+        |ty, context, _| {
+            // Open-rank intrinsic parameters (array[]) have no explicit dimensions.
+            let array = resolution::type_text::split_array_element(ty).is_some();
+            let mut expected = TypeShape::parse(ty);
+            site.qualify_subject(&mut expected);
+            let accepts = |member: &&CompletionEntry| {
+                let method = member.kind == CompletionKind::Method;
+                if edit.called && !method {
+                    return false;
+                }
+                if method && context == ConversionContext::VarArgument {
+                    return false;
+                }
+                let Some(detail) = member.detail.as_deref() else {
+                    return true;
                 };
-                ret
-            } else {
-                detail
+                let ty = if method {
+                    let Some(ret) = resolution::type_text::extract_return_type(detail) else {
+                        // The fallback catalogue has names only. Only a complete
+                        // signature without a result proves a method is void.
+                        return al_syntax::context::scan_signature(detail, |_, _, _| {}).is_none();
+                    };
+                    ret
+                } else {
+                    detail
+                };
+                let mut actual = TypeShape::parse(ty);
+                if expected.subject.is_some()
+                    && expected.keyword().eq_ignore_ascii_case(actual.keyword())
+                {
+                    site.qualify_subject(&mut actual);
+                }
+                if array {
+                    return accepts_array(&expected, &actual);
+                }
+                if !expected.option_members.is_empty() {
+                    return same_option(&expected, &actual);
+                }
+                // An arbitrary integer such as SystemRowVersion can convert
+                // to an enum with AL0603. Prefer the declared enum members.
+                if expected.keyword().eq_ignore_ascii_case("Enum")
+                    && expected.subject.is_some()
+                    && !actual.keyword().eq_ignore_ascii_case("Enum")
+                {
+                    return false;
+                }
+                site.accepts_scalar(&expected, &actual, context)
             };
-            let mut actual = TypeShape::parse(ty);
-            if expected.subject.is_some()
-                && expected.keyword().eq_ignore_ascii_case(actual.keyword())
-            {
-                site.qualify_subject(&mut actual);
-            }
-            if array {
-                return accepts_array(&expected, &actual);
-            }
-            site.accepts_scalar(&expected, &actual, context)
-        };
-        Ok(Some(members.iter().filter(accepts).cloned().collect()))
+            Ok(Some(members.iter().filter(accepts).cloned().collect()))
+        },
+    )
+}
+
+// Options have no named type. An ordinal can compile against unrelated
+// lists, but it is only a useful suggestion when the names match in order.
+fn same_option(expected: &TypeShape, actual: &TypeShape) -> bool {
+    actual.dimensions.is_empty()
+        && expected.option_members.len() == actual.option_members.len()
+        && expected
+            .option_members
+            .iter()
+            .zip(&actual.option_members)
+            .all(|(a, b)| a.is_identifier(b))
+}
+
+fn field_designators(
+    site: &CallContext<'_>,
+    record: &signature::RecordCall<'_>,
+    member: Option<(&str, &[CompletionEntry])>,
+) -> Result<Vec<CompletionEntry>, WorkspaceStateError> {
+    if let Some((qualifier, members)) = member {
+        if !record.owns_field(site, qualifier) {
+            return Ok(Vec::new());
+        }
+        return Ok(members
+            .iter()
+            .filter(|item| item.kind == CompletionKind::Field)
+            .cloned()
+            .collect());
+    }
+    // In a table's own SetRange, a variable can hide the field even in
+    // the first argument. A page's implicit WITH already binds the field.
+    let hidden = if matches!(record.owner, signature::RecordOwner::Table) {
+        site.resolver
+            .variables_at(site.position.into())
+            .into_iter()
+            .map(|var| var.name.identifier_key())
+            .collect::<std::collections::HashSet<_>>()
+    } else {
+        std::collections::HashSet::new()
+    };
+    Ok(resolution::completion::field_items(
+        site.workspace,
+        &record.receiver,
+        (site.uri, site.position),
+    )?
+    .into_iter()
+    .map(|field| {
+        let mut item = from_lsp_completion(field);
+        if item.insert_text.is_none() && super::rename::needs_quoting(&item.label) {
+            item.insert_text = Some(format!("\"{}\"", item.label));
+        }
+        if !hidden.is_empty() && hidden.contains(&item.label.identifier_key()) {
+            item.insert_text = Some(format!(
+                "Rec.{}",
+                item.insert_text.as_deref().unwrap_or(&item.label)
+            ));
+        }
+        item
     })
+    .collect())
+}
+
+fn field_owner(
+    site: &CallContext<'_>,
+    record: &signature::RecordCall<'_>,
+    call: &al_syntax::context::CallSite<'_>,
+) -> Result<Option<String>, WorkspaceStateError> {
+    let field = call.first_argument;
+    if resolution::type_text::split_last(field, ".").is_none() {
+        match &record.owner {
+            signature::RecordOwner::Qualified(owner) => {
+                return Ok(Some(format!("{owner}.{field}")))
+            }
+            signature::RecordOwner::Implicit
+                if site
+                    .resolver
+                    .resolve_type(&field.unquote_identifier(), site.position.into())
+                    .is_some() =>
+            {
+                // Report data items need not have a corresponding Rec.
+                let rec = site.resolve_text("Rec")?;
+                return Ok(rec
+                    .filter(|ty| {
+                        ty.type_name.is_identifier("Record")
+                            && ty.type_subtype == record.receiver.type_subtype
+                    })
+                    .map(|_| format!("Rec.{field}")));
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(field.to_owned()))
 }
 
 fn value_items(
     site: &CallContext<'_>,
-    assignment: Option<&str>,
+    assignment: Option<resolution::access_path::ValuePath<'_>>,
     call: Option<al_syntax::context::CallSite<'_>>,
     scope: Scope,
-    values: impl Fn(&str, ConversionContext) -> Items,
+    member: Option<(&str, &[CompletionEntry])>,
+    values: impl Fn(&str, ConversionContext, Option<&str>) -> Items,
 ) -> Items {
-    let (workspace, uri, position) = (site.workspace, site.uri, site.position);
-    if let Some(target) = assignment {
+    let position = site.position;
+    if let Some(path) = assignment {
+        let (target, start) = (path.text, path.start);
         // Keep a bare variable's declared qualification. Formatting its
         // decoded subtype again would quote the namespace as part of the name.
-        if resolution::type_text::split_last(target, ".").is_none() {
+        if path.chain.is_none() && resolution::type_text::split_last(target, ".").is_none() {
+            use resolution::members::{AccessTarget, MemberAccess};
+            if scope == Scope::Workspace {
+                match site.value_field(target, start)? {
+                    Some(AccessTarget::Member {
+                        via: MemberAccess::ScopedField(field),
+                        ..
+                    }) => {
+                        let Some(ty) = field.type_info else {
+                            return Ok(None);
+                        };
+                        let ty = resolution::type_text::format_type_detail(
+                            &ty.type_name,
+                            ty.type_subtype.as_deref(),
+                        );
+                        return values(&ty, ConversionContext::Assignment, Some(target));
+                    }
+                    Some(_) => return Ok(None),
+                    None => {}
+                }
+            }
             if let Some(variable) = site
                 .resolver
                 .resolve_type(&target.unquote_identifier(), position.into())
             {
-                return values(
-                    &resolution::type_text::variable_type_detail(&variable),
-                    ConversionContext::Assignment,
-                );
+                let ty = resolution::type_text::variable_type_detail(&variable);
+                if !scope.can_list_values(&ty)
+                    || (scope == Scope::Document
+                        && site
+                            .tree
+                            .root_node()
+                            .descendant_for_byte_range(start, start + target.len())
+                            .is_some_and(|node| {
+                                al_syntax::binding::with_records(node).next().is_some()
+                                    || (variable.scope == al_syntax::VariableScope::Global
+                                        && !site.resolver.implicit_records(node).is_empty())
+                            }))
+                {
+                    return Ok(None);
+                }
+                return values(&ty, ConversionContext::Assignment, Some(target));
             }
         }
-        let Some(expected) = resolution::resolve_expression_type(
-            workspace, uri, site.text, site.tree, target, position,
-        )?
-        else {
+        if scope == Scope::Document {
+            return Ok(None);
+        }
+        use super::receivers::ChainValue;
+        let expected = match path.chain {
+            Some(chain) => match site.chain_value(chain)? {
+                Some(ChainValue::Bound { ty, writable: true }) => Some(ty),
+                Some(ChainValue::Inaccessible) => return Ok(Some(Vec::new())),
+                _ => None,
+            },
+            None => site.resolve_text(target)?,
+        };
+        let Some(expected) = expected else {
             return Ok(None);
         };
-        // ResolvedType decodes both Namespace.Name and "Namespace.Name"
-        // to the same string. Only the field declaration distinguishes them.
-        if expected.type_name.eq_ignore_ascii_case("Enum")
-            && expected
-                .type_subtype
-                .as_deref()
-                .is_some_and(|s| s.contains('.'))
-        {
-            if let Some((lhs, rhs)) = resolution::type_text::split_last(target, ".") {
-                if let Some(receiver) = site.resolve_text(lhs)? {
-                    let name = rhs.trim().unquote_identifier();
-                    if let Some(ty) =
-                        resolution::completion::field_items(workspace, &receiver, (uri, position))?
-                            .into_iter()
-                            .find(|field| field.label.is_identifier(&name))
-                            .and_then(|field| field.detail)
-                    {
-                        return values(&ty, ConversionContext::Assignment);
-                    }
-                }
-            }
-        }
         let ty = resolution::type_text::format_type_detail(
             &expected.type_name,
             expected.type_subtype.as_deref(),
         );
-        return values(&ty, ConversionContext::Assignment);
+        return values(&ty, ConversionContext::Assignment, Some(target));
     }
     let Some(call) = call else { return Ok(None) };
     let method = call.name.unquote_identifier();
@@ -243,28 +406,24 @@ fn value_items(
         }
         if let Some(mut record) = signature::record_call(site, &call)? {
             let mut items: Vec<_> = if field_arg {
-                resolution::completion::field_items(workspace, &record.receiver, (uri, position))?
-                    .into_iter()
-                    .map(|field| {
-                        let mut item = from_lsp_completion(field);
-                        // Unlike a member after '.', a field argument stands
-                        // alone. Use rename's reserved-word rules here.
-                        if item.insert_text.is_none() && super::rename::needs_quoting(&item.label) {
-                            item.insert_text = Some(format!("\"{}\"", item.label));
-                        }
-                        item
-                    })
-                    .collect()
+                field_designators(site, &record, member)?
             } else {
                 let Some(ty) = record.bind_field(site, &call)? else {
                     return site.signature_values(&call, &record.overloads, scope, &values);
                 };
-                let Some(mut field_values) = values(&ty, ConversionContext::Argument)? else {
+                let owner = if al_syntax::type_resolver::option_keyword(&ty).is_some() {
+                    field_owner(site, &record, &call)?
+                } else {
+                    None
+                };
+                let Some(mut field_values) =
+                    values(&ty, ConversionContext::Argument, owner.as_deref())?
+                else {
                     return Ok(None);
                 };
                 if method.is_identifier("TestField") {
                     field_values.extend(
-                        values("ErrorInfo", ConversionContext::Argument)?.unwrap_or_default(),
+                        values("ErrorInfo", ConversionContext::Argument, None)?.unwrap_or_default(),
                     );
                 }
                 field_values
@@ -291,7 +450,7 @@ fn value_items(
         }
     }
     let builtins = match scope {
-        Scope::Workspace => Some(signature::builtin_types(workspace)?),
+        Scope::Workspace => Some(signature::builtin_types(site.workspace)?),
         Scope::Document => None,
     };
     let Some(help) = signature::help_at(site, &call, builtins.as_ref().map(|b| b.as_slice()))
@@ -302,12 +461,81 @@ fn value_items(
 }
 
 impl CallContext<'_> {
+    /// Bind each bare name before testing the type of any overload. A
+    /// variable hidden by a field is unsafe both as a value and as the
+    /// qualifier of a generated Option expression.
+    fn visible_variables(
+        &self,
+        anchor: Option<tree_sitter::Node<'_>>,
+        scope: Scope,
+    ) -> Result<Option<Vec<al_syntax::VariableDecl>>, WorkspaceStateError> {
+        use al_syntax::VariableScope::Global;
+        use std::collections::HashSet;
+
+        let mut variables = self.resolver.variables_at(self.position.into());
+        let mut seen = HashSet::with_capacity(variables.len());
+        variables.retain(|var| seen.insert(var.name.identifier_key()));
+        let Some(node) = anchor else {
+            return Ok(Some(variables));
+        };
+        let has_globals = variables.iter().any(|var| var.scope == Global);
+        let mut hide = |receiver: &resolution::ResolvedType,
+                        globals_only: bool|
+         -> Result<(), WorkspaceStateError> {
+            let fields = resolution::completion::field_items(
+                self.workspace,
+                receiver,
+                (self.uri, self.position),
+            )?
+            .into_iter()
+            .map(|field| field.label.identifier_key())
+            .collect::<HashSet<_>>();
+            variables.retain(|var| {
+                (globals_only && var.scope != Global)
+                    || !fields.contains(&var.name.identifier_key())
+            });
+            Ok(())
+        };
+        // An explicit WITH hides even local variables. Implicit page and
+        // report records only hide globals, and respect NoImplicitWith.
+        for value in al_syntax::binding::with_records(node) {
+            if scope == Scope::Document {
+                return Ok(None);
+            }
+            if let Ok(expr) = value.utf8_text(self.text.as_bytes()) {
+                if let Some(receiver) = self
+                    .resolve_text(expr)?
+                    .filter(|ty| ty.type_name.is_identifier("Record"))
+                {
+                    hide(&receiver, false)?;
+                }
+            }
+        }
+        if has_globals {
+            if scope == Scope::Document {
+                if !self.resolver.implicit_records(node).is_empty() {
+                    return Ok(None);
+                }
+            } else {
+                for table in resolution::members::implicit_tables(
+                    self.workspace,
+                    self.uri,
+                    &self.resolver,
+                    node,
+                ) {
+                    hide(&resolution::members::record_type(table), true)?;
+                }
+            }
+        }
+        Ok(Some(variables))
+    }
+
     fn signature_values(
         &self,
         call: &al_syntax::context::CallSite<'_>,
         signatures: &[signature::SignatureInfo],
         scope: Scope,
-        values: &impl Fn(&str, ConversionContext) -> Items,
+        values: &impl Fn(&str, ConversionContext, Option<&str>) -> Items,
     ) -> Items {
         let mut seen = std::collections::HashSet::new();
         let mut items = Vec::new();
@@ -316,24 +544,7 @@ impl CallContext<'_> {
             else {
                 continue;
             };
-            // The menu for a scalar parameter only needs local declarations
-            // and the bundled AL functions. Enum members and options can be
-            // supplied by other files or packages, even late in startup.
-            if scope == Scope::Document
-                && !matches!(
-                    TypeShape::parse(&arg.type_name).keyword(),
-                    "Boolean"
-                        | "Date"
-                        | "DateTime"
-                        | "Time"
-                        | "Integer"
-                        | "BigInteger"
-                        | "Decimal"
-                        | "Text"
-                        | "Code"
-                        | "Guid"
-                )
-            {
+            if !scope.can_list_values(&arg.type_name) {
                 return Ok(None);
             }
             if !seen.insert((arg.type_name.identifier_key(), arg.is_var)) {
@@ -360,7 +571,7 @@ impl CallContext<'_> {
                     &[]
                 };
             for expected in std::iter::once(ty).chain(extra.iter().copied()) {
-                let Some(entries) = values(expected, context)? else {
+                let Some(entries) = values(expected, context, None)? else {
                     return Ok(None);
                 };
                 items.extend(entries);
@@ -369,7 +580,13 @@ impl CallContext<'_> {
         Ok((!seen.is_empty()).then_some(items))
     }
 
-    fn values(&self, ty: &str, context: ConversionContext) -> Items {
+    fn values(
+        &self,
+        ty: &str,
+        context: ConversionContext,
+        variables: &[al_syntax::VariableDecl],
+        owner: Option<&str>,
+    ) -> Items {
         let mut expected = TypeShape::parse(ty);
         self.qualify_subject(&mut expected);
         let array = resolution::type_text::split_array_element(ty).is_some();
@@ -378,11 +595,13 @@ impl CallContext<'_> {
             return Ok(None);
         }
         let boolean = !array && expected.keyword().eq_ignore_ascii_case("Boolean");
+        let option = !array && !expected.option_members.is_empty();
         let is_enum =
             !array && expected.keyword().eq_ignore_ascii_case("Enum") && expected.subject.is_some();
         let system_option = !array
             && !boolean
             && !is_enum
+            && !option
             && self
                 .workspace
                 .semantic_cache
@@ -392,7 +611,7 @@ impl CallContext<'_> {
                 })?
                 .get_type(ty)
                 .is_some_and(|t| !t.enum_values.is_empty());
-        let finite = boolean || is_enum || system_option;
+        let finite = boolean || is_enum || system_option || option;
         if !array && !finite && expected.accepts_value(&expected, context) != Some(true) {
             // Variant, Joker and incomplete declarations have no closed set.
             return Ok(None);
@@ -410,6 +629,9 @@ impl CallContext<'_> {
             if array {
                 return accepts_array(&expected, &candidate);
             }
+            if option {
+                return same_option(&expected, &candidate);
+            }
             if finite {
                 // Only the named enum's own members are useful suggestions,
                 // even when the compiler can convert arbitrary integers.
@@ -422,33 +644,69 @@ impl CallContext<'_> {
         let mut items = Vec::new();
         if !by_ref && boolean {
             items = property_completions::booleans();
-        } else if !by_ref && (is_enum || system_option) {
+        } else if !by_ref && (is_enum || system_option || option) {
             let resolved = resolution::type_text::parse_type_expr(ty);
-            let scope = if let Some(name) = resolved.type_subtype.as_deref() {
-                format!("Enum::{}", quoted_name(name))
+            let scope = if option {
+                // AL uses a variable or field as the qualifier, never
+                // Option::Value. Do not duplicate a call or an array index
+                // to manufacture a second evaluation of the receiver.
+                if let Some(owner) = owner.filter(|owner| self.can_repeat_option_owner(owner)) {
+                    Some(owner.to_owned())
+                } else {
+                    variables
+                        .iter()
+                        .find(|var| compatible(&var.type_name))
+                        .map(|var| quoted_name(&var.name))
+                }
+            } else if let Some(name) = resolved.type_subtype.as_deref() {
+                let path = if name.contains('.') {
+                    name.to_owned()
+                } else {
+                    quoted_name(name)
+                };
+                Some(format!("Enum::{path}"))
             } else {
-                ty.to_owned()
+                Some(ty.to_owned())
             };
-            for candidate in resolution::enum_completion_items(
-                self.workspace,
-                &resolved,
-                Some((self.uri, self.position)),
-            )? {
-                let mut item = from_lsp_completion(candidate);
-                item.insert_text = Some(format!("{scope}::{}", quoted_name(&item.label)));
-                items.push(item);
+            if let Some(scope) = scope {
+                for candidate in resolution::enum_completion_items(
+                    self.workspace,
+                    &resolved,
+                    Some((self.uri, self.position)),
+                )? {
+                    let mut item = from_lsp_completion(candidate);
+                    let member = item.insert_text.as_deref().unwrap_or(&item.label);
+                    item.insert_text = Some(format!("{scope}::{member}"));
+                    items.push(item);
+                }
+            } else {
+                // An inline Option parameter can have no qualifier in the
+                // caller. AL accepts the ordinal by value. Count gaps before
+                // dropping unnamed members, and show the number in the menu.
+                for (ordinal, name) in expected.option_members.iter().enumerate() {
+                    if !name.is_empty() {
+                        items.push(CompletionEntry {
+                            label: name.clone(),
+                            kind: CompletionKind::EnumMember,
+                            detail: Some(format!("Option {ordinal}")),
+                            documentation: None,
+                            insert_text: Some(ordinal.to_string()),
+                            sort_text: None,
+                        });
+                    }
+                }
             }
         }
-        for variable in self.resolver.variables_at(self.position.into()) {
+        for variable in variables {
             if by_ref && variable.scope == al_syntax::type_resolver::VariableScope::SelfImplicit {
                 continue;
             }
-            let candidate = resolution::type_text::variable_type_detail(&variable);
+            let candidate = resolution::type_text::variable_type_detail(variable);
             if compatible(&candidate) {
                 items.push(CompletionEntry {
                     insert_text: needs_quoting(&variable.name).then(|| quoted_name(&variable.name)),
                     sort_text: Some(format!("0_{}", variable.name)),
-                    label: variable.name,
+                    label: variable.name.clone(),
                     kind: CompletionKind::Variable,
                     detail: Some(candidate),
                     documentation: None,
@@ -478,6 +736,40 @@ impl CallContext<'_> {
             }
         }
         Ok(Some(items))
+    }
+
+    fn can_repeat_option_owner(&self, owner: &str) -> bool {
+        // Even a bare index can evaluate a function. Avoid copying comments
+        // and line breaks into the new expression as well.
+        if owner.ends_with(']')
+            || owner.contains('\n')
+            || owner.contains("/*")
+            || owner.contains("//")
+        {
+            return false;
+        }
+        let Some((lhs, _)) = resolution::type_text::split_last(owner, ".") else {
+            return true;
+        };
+        let lhs = lhs.trim();
+        let name = lhs.unquote_identifier();
+        if name.is_identifier("Rec") || name.is_identifier("xRec") || name.is_identifier("this") {
+            return true;
+        }
+        if let Some((prefix, field)) = resolution::type_text::split_last(lhs, ".") {
+            return prefix.trim().is_identifier("this")
+                && self
+                    .resolver
+                    .variables_at(self.position.into())
+                    .iter()
+                    .any(|var| {
+                        var.scope == al_syntax::VariableScope::Global
+                            && var.name.is_identifier(&field.trim().unquote_identifier())
+                    });
+        }
+        self.resolver
+            .resolve_type(&name, self.position.into())
+            .is_some()
     }
 }
 
@@ -794,6 +1086,8 @@ codeunit 50111 Queue
     local procedure Route(Account: Record Customer; Planned: Date; Allowed: Boolean) begin end;"#;
         for (call, expected) in [
             ("Route(|, Due)", "Enabled"),
+            ("Route(En|abled, Due + 1)", "Enabled"),
+            ("Route(|, NextDue() - /* days */ 2 * Amount)", "Enabled"),
             ("Route(E|, NextDue())", "Enabled"),
             ("Route(Ena|bled, NextDue())", "Enabled"),
             ("Route(|Enabled /* keep */, 'No, thanks')", "Amount"),
@@ -825,6 +1119,271 @@ codeunit 50111 Queue
             for name in ["Enabled", "Amount", "Cust"] {
                 assert!(names.contains(&name), "missing {name} in {call}: {names:?}");
             }
+        }
+    }
+
+    #[test]
+    fn temporal_arguments_select_the_same_overload_in_both_declaration_orders() {
+        let ws = Workspace::new();
+        let date = "local procedure Slot(Flag: Boolean; Planned: Date) begin end;";
+        let time = "local procedure Slot(CountArg: Integer; Planned: Time) begin end;";
+        let datetime =
+            "local procedure Slot(Account: Record Customer; Planned: DateTime) begin end;";
+        for order in [[date, time, datetime], [datetime, time, date]] {
+            let declarations = order.join("\n");
+            for (value, expected) in [
+                ("Due + 1", &["Enabled"][..]),
+                ("Due + - /* days */ Amount", &["Enabled"][..]),
+                ("StartAt + Span", &["Amount"][..]),
+                ("StartAt + (/* seconds */ Span)", &["Amount"][..]),
+                ("Time", &["Amount"][..]),
+                ("TIME()", &["Amount"][..]),
+                ("Stamp + (Stamp - Stamp)", &["Cust"][..]),
+                ("NextDue() - 2 * Amount", &["Enabled"][..]),
+                ("Due + Due", &["Amount", "Cust", "Enabled"][..]),
+                ("1 + Due", &["Amount", "Cust", "Enabled"][..]),
+                ("Missing + 1", &["Amount", "Cust", "Enabled"][..]),
+            ] {
+                let items = complete_with_variables(
+                    &ws,
+                    &format!("Slot(|, {value})"),
+                    &declarations,
+                    "StartAt: Time; Stamp: DateTime; Span: Duration;",
+                );
+                let mut names: Vec<_> = labels(&items)
+                    .into_iter()
+                    .filter(|name| matches!(*name, "Enabled" | "Amount" | "Cust"))
+                    .collect();
+                names.sort_unstable();
+                assert_eq!(names, expected, "{value} with {declarations}");
+            }
+        }
+    }
+
+    #[test]
+    fn temporal_keyword_can_be_a_variable_or_a_call() {
+        let ws = Workspace::new();
+        // System.Time is a static member. Load the same SystemClass as an
+        // offline editor. The test above also exercises unqualified Time
+        // before the member catalogue is ready.
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
+        let overloads = "local procedure Slot(Flag: Boolean; Planned: Date) begin end;
+                         local procedure Slot(CountArg: Integer; Planned: Time) begin end;";
+        // alc 18 accepts all three spellings. A local named Time hides the
+        // implicit call, but Time() still calls the function.
+        for (vars, proc, expr, expected) in [
+            ("Time: Date;", "", "Time", "Enabled"),
+            ("Time: Date;", "", "Time()", "Amount"),
+            ("Time: Date;", "", "System.Time", "Amount"),
+            (
+                "",
+                "local procedure Time(): Date begin exit(0D); end;",
+                "Time",
+                "Enabled",
+            ),
+            (
+                "",
+                "local procedure Time(): Date begin exit(0D); end;",
+                "Time()",
+                "Enabled",
+            ),
+            (
+                "",
+                "local procedure Time(): Date begin exit(0D); end;",
+                "System.Time()",
+                "Amount",
+            ),
+            ("Integer: Date;", "", "Integer", "Enabled"),
+        ] {
+            let items = complete_with_variables(
+                &ws,
+                &format!("Slot(|, {expr})"),
+                &format!("{overloads}\n{proc}"),
+                vars,
+            );
+            let names: Vec<_> = labels(&items)
+                .into_iter()
+                .filter(|name| matches!(*name, "Enabled" | "Amount"))
+                .collect();
+            assert_eq!(names, [expected], "{vars} {proc} {expr}");
+        }
+        let items = complete_with_variables(
+            &ws,
+            "Slot(|, Time)",
+            "local procedure Slot(Flag: Boolean; var Planned: Date) begin end;
+             local procedure Slot(CountArg: Integer; Planned: Time) begin end;",
+            "Time: Date;",
+        );
+        let names = labels(&items);
+        assert!(
+            names.contains(&"Enabled") && !names.contains(&"Amount"),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn bare_calls_are_not_replaced_by_objects_with_the_same_name() {
+        let ws = Workspace::new();
+        for (n, name) in ["Today", "NextDue"].iter().enumerate() {
+            ws.file_index.add_file(
+                format!("/test/{name}.Codeunit.al").into(),
+                format!("codeunit {} {name} {{}}", 50110 + n),
+            );
+        }
+        // alc 18 resolves the implicit calls even in a project containing
+        // both codeunits. A local variable only wins without parentheses.
+        let declarations = "local procedure Route(CountArg: Integer; Planned: Time) begin end;
+                            local procedure Route(Flag: Boolean; Planned: Date) begin end;";
+        for (vars, expr, expected) in [
+            ("", "Today", "Enabled"),
+            ("", "NextDue", "Enabled"),
+            ("", "Today + 1", "Enabled"),
+            ("Today: Time;", "Today", "Amount"),
+            ("Today: Time;", "Today()", "Enabled"),
+            ("NextDue: Time;", "NextDue", "Amount"),
+            ("NextDue: Time;", "NextDue()", "Enabled"),
+            ("NextDue: Time;", "this.NextDue()", "Enabled"),
+            ("NextDue: Time;", "this.NextDue", "Enabled"),
+        ] {
+            let items =
+                complete_with_variables(&ws, &format!("Route(|, {expr})"), declarations, vars);
+            let names: Vec<_> = labels(&items)
+                .into_iter()
+                .filter(|name| matches!(*name, "Enabled" | "Amount"))
+                .collect();
+            assert_eq!(names, [expected], "{vars} {expr}");
+        }
+        // Globals are not methods of this codeunit.
+        let items = complete_with(&ws, "Route(|, this.Today())", declarations);
+        let names = labels(&items);
+        assert!(
+            names.contains(&"Enabled") && names.contains(&"Amount"),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn unqualified_choices_use_the_nearest_declaration_before_filtering_by_type() {
+        let ws = Workspace::new();
+        let source = r#"codeunit 50100 Pricing
+{
+    procedure Collect(DeliveryAllowed: Date; "Delivery Confirmed": Text) DeliveryActive: Date
+    var
+        DeliveryEnabled: Date;
+        DeliveryShown: Boolean;
+    begin
+        TARGET;
+    end;
+
+    local procedure SetFlag(Value: Boolean) begin end;
+    local procedure ReadFlag(var Value: Boolean) begin end;
+    local procedure PickDate(Value: Date) begin end;
+
+    var
+        DeliveryAllowed: Boolean;
+        "Delivery Confirmed": Boolean;
+        DeliveryActive: Boolean;
+        deliveryenabled: Boolean;
+        DeliveryShown: Date;
+}"#;
+
+        for (edit, expected) in [
+            ("SetFlag(Del|)", &["DeliveryShown"][..]),
+            ("ReadFlag(|)", &["DeliveryShown"]),
+            ("DeliveryShown := Del|", &["DeliveryShown"]),
+            (
+                "PickDate(Del|)",
+                &["DeliveryActive", "DeliveryAllowed", "DeliveryEnabled"],
+            ),
+        ] {
+            // alc binds an unqualified name to the local, parameter or
+            // return value even if only the global meets the requested type.
+            let items = complete_source(&ws, &source.replace("TARGET", edit));
+            let variables = labels(&items)
+                .into_iter()
+                .filter(|label| label.to_ascii_lowercase().starts_with("delivery"))
+                .collect::<Vec<_>>();
+            assert_eq!(variables, expected, "{edit}");
+        }
+    }
+
+    #[test]
+    fn a_missing_required_argument_does_not_select_an_outer_overload() {
+        let ws = Workspace::new();
+        let declarations = "local procedure Route(CountArg: Integer; Size: Integer) begin end;
+                            local procedure Route(Flag: Boolean; Planned: Date) begin end;";
+        // alc 18 reports AL0126 and AL0135 for these zero-argument
+        // calls, both with and without the optional parentheses.
+        for (expr, expected) in [
+            ("CalcDate", (true, true)),
+            ("CalcDate()", (true, true)),
+            ("StrLen", (true, true)),
+            ("StrLen(/* pending */)", (true, true)),
+            ("StrLen('AL')", (true, false)),
+            ("StrLen('AL', 'extra')", (true, true)),
+            ("Today", (false, true)),
+            ("WorkDate()", (false, true)),
+        ] {
+            let items = complete_with(&ws, &format!("Route(|, {expr})"), declarations);
+            let names = labels(&items);
+            assert_eq!(
+                (names.contains(&"Amount"), names.contains(&"Enabled")),
+                expected,
+                "{expr} {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_globals_check_optional_arguments_and_pick_a_unique_return_type() {
+        use crate::resolution::test_support::builtin_method;
+        let ws = Workspace::new();
+        let method = |name, parameter: &str, optional, result| {
+            let mut method = builtin_method(name, result);
+            method.is_static = true;
+            method.parameters.push(al_semantic::MethodParameter {
+                name: "Value".into(),
+                type_name: parameter.into(),
+                is_optional: optional,
+                ..Default::default()
+            });
+            method
+        };
+        al_workspace::set_builtins(
+            &ws,
+            vec![al_semantic::BuiltinType {
+                name: "SystemClass".into(),
+                methods: vec![
+                    method("ReadSlot", "Date", true, "Date"),
+                    method("ReadSlot", "Integer", false, "Integer"),
+                    method("NeedsInput", "Integer", false, "Integer"),
+                    method("Ambiguous", "Integer", true, "Integer"),
+                    method("Ambiguous", "Date", true, "Date"),
+                ],
+                enum_values: vec![],
+            }],
+            "18.0",
+        );
+        let declarations = "local procedure Route(CountArg: Integer; Size: Integer) begin end;
+                            local procedure Route(Flag: Boolean; Planned: Date) begin end;";
+        for (expr, expected) in [
+            ("ReadSlot", (false, true)),
+            ("ReadSlot()", (false, true)),
+            ("ReadSlot(Amount)", (true, false)),
+            ("ReadSlot(Due)", (false, true)),
+            ("ReadSlot(Missing)", (true, true)),
+            ("NeedsInput()", (true, true)),
+            ("NeedsInput(1)", (true, false)),
+            ("Ambiguous", (true, true)),
+        ] {
+            let items = complete_with(&ws, &format!("Route(|, {expr})"), declarations);
+            let names = labels(&items);
+            assert_eq!(
+                (names.contains(&"Amount"), names.contains(&"Enabled")),
+                expected,
+                "{expr} {names:?}"
+            );
         }
     }
 
@@ -1110,6 +1669,52 @@ codeunit 50111 Queue
     }
 
     #[test]
+    fn optional_call_parentheses_do_not_make_a_method_result_writable() {
+        let ws = member_workspace();
+        // The table fixture supplies IsLate. IsEmpty and GuiAllowed come
+        // from the editor's offline Record and System method catalogues.
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
+        let declarations = r#"
+    local procedure CanPost(): Boolean begin exit(true); end;
+    local procedure Plan(var Flag: Boolean; DueDate: Date) begin end;
+    local procedure Plan(Flag: Boolean; Ready: Boolean) begin end;
+    local procedure Pick(DueDate: Date; var Flag: Boolean) begin end;
+    local procedure Pick(Ready: Boolean; Flag: Boolean) begin end;"#;
+        // Check both sides of the caret. A writable source leaves both
+        // overloads available. A function result rules out the Date choice.
+        for (expression, writable) in [
+            ("this.CanPost", false),
+            ("this. /* comment */ CanPost", false),
+            ("this.CanPost()", false),
+            ("Cust.IsLate", false),
+            ("Cust.IsLate()", false),
+            ("Cust.IsEmpty", false),
+            ("System.GuiAllowed", false),
+            ("(Enabled)", false),
+            ("not Enabled", false),
+            ("Enabled", true),
+            ("Flags[1]", true),
+            (r#"Cust."On Hold""#, true),
+        ] {
+            for call in [
+                format!("Plan({expression}, |)"),
+                format!("Pick(|, {expression})"),
+            ] {
+                let items = complete_with_variables(
+                    &ws,
+                    &call,
+                    declarations,
+                    "Flags: array[2] of Boolean;",
+                );
+                let names = labels(&items);
+                assert!(names.contains(&"Enabled"), "{call}: {names:?}");
+                assert_eq!(names.contains(&"Due"), writable, "{call}: {names:?}");
+            }
+        }
+    }
+
+    #[test]
     fn codeunit_and_interface_results_match_the_argument_even_before_existing_parentheses() {
         use crate::resolution::test_support::workspace_with;
         use al_symbols::{MethodSymbol, ObjectKind, SymbolEntry};
@@ -1320,28 +1925,96 @@ codeunit 50111 Queue
 
     #[test]
     fn record_member_assignment_preserves_qualified_enum_field_types() {
-        use crate::resolution::test_support::{field, table_entry, workspace_with};
-        let ws = workspace_with(vec![table_entry(
-            18,
-            "Customer",
-            vec![
-                field(1, "Stage", "Enum Warehouse.StageKind"),
-                field(2, "PreviousStage", "Enum Warehouse.StageKind"),
-                field(3, "Other", "Enum Warehouse.OtherKind"),
-                field(4, "LocalStage", r#"Enum "Warehouse.StageKind""#),
-            ],
-        )]);
-        for (call, qualified) in [
-            ("Cust.Stage := Cust.|", true),
-            ("Cust.LocalStage := Cust.|", false),
+        use crate::resolution::test_support::{
+            enum_entry, enum_value, field, table_entry, workspace_with,
+        };
+        let mut namespaced = enum_entry(50145, "StageKind", vec![enum_value("Draft", 0)]);
+        namespaced.namespace = "Warehouse".into();
+        let literal = enum_entry(
+            50146,
+            "Warehouse.StageKind",
+            vec![enum_value("Requested", 0)],
+        );
+        let ws = workspace_with(vec![
+            namespaced,
+            literal,
+            table_entry(
+                18,
+                "Customer",
+                vec![
+                    field(1, "Stage", "Enum Warehouse.StageKind"),
+                    field(2, "PreviousStage", "Enum Warehouse.StageKind"),
+                    field(3, "Other", "Enum Warehouse.OtherKind"),
+                    field(4, "LocalStage", r#"Enum "Warehouse.StageKind""#),
+                    field(5, "RowCount", "Integer"),
+                ],
+            ),
+        ]);
+        let menu = |call: &str| {
+            complete_with_variables(
+                &ws,
+                call,
+                "local procedure Take(Mode: Enum Warehouse.StageKind) begin end;",
+                r#"Rows: array[2] of Record Customer;
+               Current: Enum Warehouse.StageKind;
+               Literal: Enum "Warehouse.StageKind";"#,
+            )
+        };
+        for (target, qualified) in [
+            ("Cust.Stage", true),
+            ("Cust.LocalStage", false),
+            ("Rows[1]. /* trace */ Stage", true),
+            ("Rows[1].LocalStage", false),
+            ("Current", true),
+            ("Literal", false),
         ] {
-            let items = complete(&ws, call);
+            let call = format!("{target} := Cust.|");
+            let items = menu(&call);
             let names = labels(&items);
             assert_eq!(names.contains(&"Stage"), qualified, "{call}");
             assert_eq!(names.contains(&"PreviousStage"), qualified, "{call}");
             assert_eq!(names.contains(&"LocalStage"), !qualified, "{call}");
             assert!(!names.contains(&"Other"), "{call}");
+            assert!(!names.contains(&"RowCount"), "{call}");
+            assert!(!names.contains(&"SystemRowVersion"), "{call}");
+            let (name, insert) = if qualified {
+                ("Draft", r#"Enum::Warehouse."StageKind"::Draft"#)
+            } else {
+                ("Requested", r#"Enum::"Warehouse.StageKind"::Requested"#)
+            };
+            let items = menu(&format!("{target} := |"));
+            let values = items
+                .iter()
+                .filter(|i| i.kind == CompletionKind::EnumMember)
+                .map(|i| (i.label.as_str(), i.insert_text.as_deref()))
+                .collect::<Vec<_>>();
+            assert_eq!(values, [(name, Some(insert))], "{target}");
+            assert_eq!(labels(&items).contains(&"Current"), qualified, "{target}");
+            assert_eq!(labels(&items).contains(&"Literal"), !qualified, "{target}");
+            assert_eq!(
+                labels(&menu(&format!("Message('%1', {target}::|)"))),
+                [name],
+                "{target}"
+            );
         }
+        for expr in [
+            "Enum::Warehouse.StageKind",
+            "Warehouse.StageKind",
+            r#"Enum::Warehouse."StageKind""#,
+        ] {
+            assert_eq!(
+                labels(&menu(&format!("Take({expr}::|)"))),
+                ["Draft"],
+                "{expr}"
+            );
+        }
+        assert_eq!(
+            labels(&menu(r#"Take(Enum::"Warehouse.StageKind"::|)"#)),
+            ["Requested"]
+        );
+        let items = menu("Take(Cust.|)");
+        assert!(labels(&items).contains(&"Stage"));
+        assert!(!labels(&items).contains(&"SystemRowVersion"));
     }
 
     #[test]
@@ -1390,10 +2063,559 @@ codeunit 50111 Queue
             "SetFlag(Unknown(Cust.|))",
             "Enabled := Cust.| = Due",
             "Enabled := Amount < Cust.|",
-            "Cust.Validate(Cust.|, Enabled)",
         ] {
             assert_eq!(labels(&complete(&ws, call)), labels(&all), "{call}");
         }
+    }
+
+    #[test]
+    fn qualified_field_arguments_keep_only_the_calling_records_fields() {
+        let ws = member_workspace();
+        let fields = complete(&ws, "Cust.Validate(|, Enabled)");
+        assert!(labels(&fields).contains(&"On Hold"));
+        for call in [
+            "Cust.Validate(Cust.|, Enabled)",
+            r#"Cust.TestField("cust".|)"#,
+            "Cust.SetCurrentKey(Units, Cust.|)",
+            "with Cust do SetRange(Cust.|)",
+        ] {
+            let items = complete(&ws, call);
+            assert_eq!(labels(&items), labels(&fields), "{call}");
+            assert!(items.iter().all(|i| i.kind == CompletionKind::Field));
+        }
+        for call in [
+            "TempCust.Validate(Cust.|, Enabled)",
+            "Cust.SetCurrentKey(Units, TempCust.|)",
+            "with Cust do SetRange(TempCust.|)",
+        ] {
+            assert!(complete(&ws, call).is_empty(), "{call}");
+        }
+    }
+
+    #[test]
+    fn option_field_values_are_scoped_to_the_record_and_field() {
+        use crate::resolution::test_support::{field, table_entry};
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[
+            table_entry(
+                18,
+                "Customer",
+                vec![field(
+                    1,
+                    "Route Kind",
+                    r#"Option " ",Courier,"Post Box","A ""B""""#,
+                )],
+            ),
+            table_entry(
+                27,
+                "Item",
+                vec![field(2, "Route Kind", "Option Default,No,Yes")],
+            ),
+        ]);
+        for call in [
+            r#"Cust.Validate("Route Kind", |)"#,
+            r#"Cust.TestField(/* key */ "Route Kind" /* , */, |)"#,
+            r#"Cust.SetRange("Route Kind", Cust."Route Kind"::Courier, |)"#,
+            r#"Cust.ModifyAll("Route Kind", Po|, true)"#,
+            r#"Cust.SetFilter("Route Kind", '%1', |)"#,
+            r#"Cust."Route Kind" := |"#,
+        ] {
+            let items = complete(&ws, call);
+            assert_eq!(
+                labels(&items),
+                [" ", "A \"B\"", "Courier", "Post Box"],
+                "{call}"
+            );
+            for item in items {
+                assert_eq!(item.kind, CompletionKind::EnumMember);
+                assert_eq!(
+                    item.insert_text.unwrap(),
+                    format!(r#"Cust."Route Kind"::{}"#, quoted_name(&item.label)),
+                    "{call}"
+                );
+            }
+        }
+        let items = complete(&ws, r#"Inventory.Validate("Route Kind", |)"#);
+        assert_eq!(labels(&items), ["Default", "No", "Yes"]);
+        let items = complete(&ws, r#"Cust."Route Kind" := Cust."Route Kind"::|"#);
+        assert_eq!(labels(&items), [" ", "A \"B\"", "Courier", "Post Box"]);
+        let item = items.iter().find(|it| it.label == "Post Box").unwrap();
+        assert_eq!(item.insert_text.as_deref(), Some(r#""Post Box""#));
+    }
+
+    #[test]
+    fn assigning_through_a_chain_and_typing_scope_keep_the_selected_field() {
+        use crate::resolution::test_support::{field, table_entry};
+        let ws = Workspace::new();
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
+        ws.symbols.add_entries(&[table_entry(
+            18,
+            "Customer",
+            vec![
+                field(1, "Status", r#"Option Auto,,"In Transit","begin""#),
+                field(2, "Blocked", "Boolean"),
+            ],
+        )]);
+        let menu = |expr: &str| {
+            let text = format!(
+                r#"codeunit 50101 "Route Test" {{
+                    local procedure ReadRow(): Record Customer begin exit(RecForTest); end;
+                    local procedure Choose(): Integer begin exit(1); end;
+                    procedure Check()
+                    var
+                        Cust: Record Customer;
+                        Status: Option LocalOnly,Other;
+                        Rows: array[3] of Record Customer;
+                        Index: Integer;
+                        Enabled: Boolean;
+                    begin
+                        {expr};
+                    end;
+                    var RecForTest: Record Customer;
+                }}"#
+            );
+            ws.file_index
+                .add_file("/test/calls.al".into(), text.replace('|', ""));
+            complete_source(&ws, &text)
+        };
+        for owner in [
+            "Rows[Index]",
+            "Rows[Choose()]",
+            "ReadRow()",
+            "ReadRow",
+            "ReadRow /* call */ ()",
+            "(Cust)",
+            "this.ReadRow()",
+        ] {
+            let expr = format!("{owner}.Status := |");
+            let items = menu(&expr);
+            assert_eq!(labels(&items), ["Auto", "In Transit", "begin"], "{expr}");
+            for (name, value) in [("Auto", "0"), ("In Transit", "2"), ("begin", "3")] {
+                let member = items.iter().find(|i| i.label == name).unwrap();
+                assert_eq!(member.insert_text.as_deref(), Some(value), "{expr}");
+            }
+            for expr in [
+                format!("Status := {owner}.Status::|"),
+                format!(r#"Message('%1', {owner}.Status::"In|")"#),
+                format!("{owner} . /* 🧾 */ Status := |"),
+                format!("{owner} .\n            Status := |"),
+            ] {
+                let items = menu(&expr);
+                assert_eq!(labels(&items), ["Auto", "In Transit", "begin"], "{expr}");
+                if expr.ends_with("::|") {
+                    let member = items.iter().find(|i| i.label == "In Transit").unwrap();
+                    assert_eq!(member.insert_text.as_deref(), Some(r#""In Transit""#));
+                }
+            }
+            let expr = format!("{owner}.Blocked := |");
+            assert_eq!(labels(&menu(&expr)), ["Enabled", "false", "true"], "{expr}");
+            let expr = format!("{owner}.Blocked := Cust.|");
+            let items = menu(&expr);
+            let names = labels(&items);
+            assert!(
+                names.contains(&"IsEmpty") && !names.contains(&"DeleteAll"),
+                "{expr} {names:?}"
+            );
+            let fields: Vec<_> = items
+                .iter()
+                .filter(|i| i.kind == CompletionKind::Field)
+                .map(|i| i.label.as_str())
+                .collect();
+            assert_eq!(fields, ["Blocked"], "{expr}");
+        }
+        assert_eq!(labels(&menu("Status := Status::|")), ["LocalOnly", "Other"]);
+    }
+
+    #[test]
+    fn option_field_values_follow_edited_workspace_properties() {
+        let ws = Workspace::new();
+        let path = std::path::PathBuf::from("/test/Customer.Table.al");
+        for (members, expected) in [
+            (
+                r#"Active, /* not a choice */ "In Transit""#,
+                ["Active", "In Transit"],
+            ),
+            ("Open,Released", ["Open", "Released"]),
+        ] {
+            ws.file_index.add_file(
+                path.clone(),
+                format!(
+                    r#"table 50100 Customer {{ fields {{
+                        field(1; State; Option) {{ OptionMembers = {members}; }}
+                        field(2; Other; Option) {{ OptionMembers = Unused,Hidden; }}
+                    }} }}"#
+                ),
+            );
+            for call in [
+                "Cust.Validate(State, |)",
+                "Cust.State := |",
+                "Cust.State := Cust.State::|",
+            ] {
+                assert_eq!(labels(&complete(&ws, call)), expected, "{call}");
+            }
+        }
+    }
+
+    #[test]
+    fn option_field_lookup_distinguishes_a_table_a_local_and_an_explicit_with() {
+        let ws = Workspace::new();
+        let menu = |locals: &str, call: &str| {
+            let source = format!(
+                r#"table 50100 Customer {{
+                    fields {{
+                        field(1; Status; Option) {{ OptionMembers = Open,"In Transit"; }}
+                        field(2; "Ship. Kind"; Option) {{ OptionMembers = Direct,Delivery; }}
+                    }}
+                    procedure Check()
+                    var Cust: Record Customer; {locals}
+                    begin
+                        {call};
+                    end;
+                }}"#
+            );
+            ws.file_index
+                .add_file("/test/calls.al".into(), source.replace('|', ""));
+            complete_source(&ws, &source)
+        };
+        let local = "Status: Option Draft,Published;";
+        for (locals, call) in [
+            ("", "Status := |"),
+            ("", "Status := Status::|"),
+            (local, "with Cust do Status := |"),
+            (local, "with Cust do Status := Status::|"),
+            (local, "Validate(Rec.Status, |)"),
+            (local, "Rec.SetRange(Rec.Status, |)"),
+        ] {
+            let items = menu(locals, call);
+            assert_eq!(labels(&items), ["In Transit", "Open"], "{call}");
+            if call.contains("Rec.Status") {
+                assert!(items.iter().all(|i| i
+                    .insert_text
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("Rec.Status::")));
+            }
+        }
+        assert_eq!(
+            labels(&menu(local, "Status := Status::|")),
+            ["Draft", "Published"]
+        );
+        assert_eq!(
+            labels(&menu(local, r#""Ship. Kind" := |"#)),
+            ["Delivery", "Direct"]
+        );
+    }
+
+    #[test]
+    fn with_fields_hide_variables_before_matching_an_argument_or_an_option_owner() {
+        let ws = Workspace::new();
+        let menu = |locals: bool, call: &str| {
+            let vars = "Status: Option Standard,Deferred; Code: Boolean;";
+            let (local, global) = if locals { (vars, "") } else { ("", vars) };
+            let text = format!(
+                r#"table 50102 "Route Plan" {{
+                    fields {{
+                        field(1; Code; Code[20]) {{ }}
+                        field(2; Status; Option) {{ OptionMembers = Auto,"In Transit"; }}
+                    }}
+                    local procedure Pack(Method: Option Standard,Deferred) begin end;
+                    local procedure Enabled(Ok: Boolean) begin end;
+                    procedure Check()
+                    var Row: Record "Route Plan"; Flag: Boolean; {local}
+                    begin
+                        {call};
+                    end;
+                    var Spare: Integer; {global}
+                }}"#
+            );
+            ws.file_index
+                .add_file("/test/calls.al".into(), text.replace('|', ""));
+            complete_source(&ws, &text)
+        };
+        for local in [true, false] {
+            assert_eq!(
+                labels(&menu(local, "Pack(Status::|)")),
+                ["Deferred", "Standard"]
+            );
+            assert_eq!(
+                labels(&menu(local, "with Row do Pack(Status::|)")),
+                ["Auto", "In Transit"]
+            );
+            assert_eq!(
+                labels(&menu(local, "Pack(Row.Status::|)")),
+                ["Auto", "In Transit"]
+            );
+            let plain = menu(local, "Pack(|)");
+            assert!(labels(&plain).contains(&"Status"));
+            let scoped = menu(local, "with Row do Pack(|)");
+            assert_eq!(labels(&scoped), ["Deferred", "Standard"]);
+            assert!(scoped
+                .iter()
+                .all(|item| matches!(item.insert_text.as_deref(), Some("0" | "1"))));
+            for expr in ["Enabled(|)", "Flag := |"] {
+                assert!(labels(&menu(local, expr)).contains(&"Code"));
+                let filtered = menu(local, &format!("with Row do {expr}"));
+                assert_eq!(labels(&filtered), ["Flag", "false", "true"], "{expr}");
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_with_hides_a_global_but_preserves_a_local_and_honours_the_pragma() {
+        use crate::resolution::test_support::{field, table_entry};
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[table_entry(
+            18,
+            "Customer",
+            vec![field(1, "Code", "Code[20]")],
+        )]);
+        for (pragma, local, visible) in [
+            ("enable", "", false),
+            ("enable", "var Code: Boolean;", true),
+            ("disable", "", true),
+        ] {
+            let text = format!(
+                r#"#pragma implicitwith {pragma}
+page 50100 "Customer Card" {{
+    SourceTable = Customer;
+    local procedure Enabled(Ok: Boolean) begin end;
+    procedure Check()
+    {local}
+    begin
+        Enabled(|);
+    end;
+    var Code: Boolean;
+}}"#
+            );
+            let items = complete_source(&ws, &text);
+            assert_eq!(labels(&items).contains(&"Code"), visible, "{text}");
+            assert!(labels(&items).contains(&"true"));
+        }
+    }
+
+    #[test]
+    fn only_this_can_reach_globals_and_local_procedures_on_the_same_object() {
+        let ws = Workspace::new();
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
+        let menu = |call: &str| {
+            let text = format!(
+                r#"table 50102 "Route Plan" {{
+                    fields {{
+                        field(1; Code; Code[20]) {{ }}
+                        field(2; Status; Option) {{ OptionMembers = Auto,"In Transit"; }}
+                    }}
+                    local procedure IsPending(): Boolean begin exit(false); end;
+                    internal procedure IsInHouse(): Boolean begin exit(true); end;
+                    procedure IsAvailable(): Boolean begin exit(true); end;
+                    local procedure ReadRow(): Record "Route Plan" begin exit(Rec); end;
+                    local procedure Enabled(Ok: Boolean) begin end;
+                    procedure Check()
+                    var Other: Record "Route Plan"; Flag: Boolean;
+                    begin
+                        {call};
+                    end;
+                    var AllowEdit: Boolean; Code: Boolean; Status: Option Standard,Deferred;
+                        GlobalPhase: Option First,Second;
+                }}"#
+            );
+            ws.file_index
+                .add_file("/test/calls.al".into(), text.replace('|', ""));
+            complete_source(&ws, &text)
+        };
+        // The platform also supplies valid Boolean methods such as IsEmpty.
+        let table_values = |expr: &str| {
+            let mut items = menu(expr);
+            items.retain(|item| {
+                item.kind != CompletionKind::Method
+                    || !al_syntax::language_data::is_record_method(&item.label)
+            });
+            items
+        };
+        for owner in ["Rec", "xRec", "Other", "ReadRow()", "this.ReadRow()"] {
+            let menu_items = menu(&format!("{owner}.|"));
+            let all = labels(&menu_items);
+            for name in ["IsAvailable", "IsInHouse", "Status", "Code"] {
+                assert!(all.contains(&name), "{owner} missing {name}");
+            }
+            for name in ["IsPending", "Enabled", "ReadRow", "AllowEdit"] {
+                assert!(!all.contains(&name), "{owner} leaked {name}");
+            }
+            for expr in [format!("Enabled({owner}.|)"), format!("Flag := {owner}.|")] {
+                let values = menu(&expr);
+                let names = labels(&values);
+                assert!(names.contains(&"IsEmpty"), "{expr}");
+                assert!(!names.contains(&"DeleteAll"), "{expr}");
+                assert_eq!(
+                    labels(&table_values(&expr)),
+                    ["IsAvailable", "IsInHouse"],
+                    "{expr}"
+                );
+            }
+        }
+        for call in ["Enabled(this.|)", "Flag := THIS.|"] {
+            assert_eq!(
+                labels(&table_values(call)),
+                ["AllowEdit", "IsAvailable", "IsInHouse", "IsPending"],
+                "{call}"
+            );
+        }
+        let items = menu("this.|");
+        // The compiler reports AL0275 when this. names both a global and a field.
+        assert!(!labels(&items).contains(&"Code"));
+        assert!(!labels(&items).contains(&"Status"));
+        assert!(labels(&items).contains(&"Enabled"));
+
+        // A user can type the entire member even when the dot menu hides it.
+        for owner in ["Rec", "xRec", "Other", "ReadRow()", "(this)", "(Rec)"] {
+            let name = format!("{owner}.GlobalPhase");
+            assert!(
+                menu(&format!("Message('%1', {name}::|)")).is_empty(),
+                "{name}"
+            );
+            let items = menu(&format!("{name} := |"));
+            assert!(items.is_empty(), "{name}");
+            assert_eq!(
+                labels(&menu(&format!("Message('%1', {owner}.Status::|)"))),
+                ["Auto", "In Transit"],
+                "{owner}"
+            );
+        }
+        assert!(menu("Message('%1', this.Status::|)").is_empty());
+        assert!(menu("this.Status := |").is_empty());
+        assert_eq!(
+            labels(&menu("Message('%1', this.GlobalPhase::|)")),
+            ["First", "Second"]
+        );
+    }
+
+    #[test]
+    fn page_field_values_respect_implicit_with_and_local_shadowing() {
+        use crate::resolution::test_support::{enum_entry, enum_value, field, table_entry};
+        let ws = Workspace::new();
+        let mut unrelated = enum_entry(-1, "Status", vec![enum_value("Canceled", 0)]);
+        unrelated.synthetic = true;
+        ws.symbols.add_entries(&[
+            table_entry(
+                18,
+                "Customer",
+                vec![field(1, "Status", "Option Active,Frozen")],
+            ),
+            unrelated,
+        ]);
+        let menu = |pragma, local, call| {
+            complete_source(
+                &ws,
+                &format!(
+                    r#"#pragma implicitwith {pragma}
+page 50100 "Customer Card" {{
+    SourceTable = Customer;
+    procedure Check()
+    {local}
+    begin
+        {call};
+    end;
+}}"#
+                ),
+            )
+        };
+        let local = "var Status: Option Draft,Published;";
+        let items = menu("enable", local, "Validate(Status, |)");
+        assert_eq!(labels(&items), ["Active", "Frozen"]);
+        for item in &items {
+            assert_eq!(
+                item.insert_text.as_deref(),
+                Some(format!("Rec.Status::{}", item.label).as_str())
+            );
+        }
+        assert_eq!(
+            labels(&menu("enable", local, "Status := Status::|")),
+            ["Draft", "Published"]
+        );
+        assert_eq!(
+            labels(&menu("enable", "", "Status := Status::|")),
+            ["Active", "Frozen"]
+        );
+        assert_eq!(
+            labels(&menu("disable", "", "Rec.Status := Rec.Status::|")),
+            ["Active", "Frozen"]
+        );
+        assert!(menu("disable", "", "Rec.Status := Status::|").is_empty());
+        assert!(menu("disable", "", "Rec.Status := Enum::Status::|").is_empty());
+    }
+
+    #[test]
+    fn option_fields_beat_a_package_enum_of_the_same_name_in_the_current_record() {
+        use crate::resolution::test_support::{enum_entry, enum_value, field, table_entry};
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[
+            table_entry(
+                18,
+                "Customer",
+                vec![field(1, "Status", "Option Active,Frozen")],
+            ),
+            enum_entry(
+                50100,
+                "Status",
+                vec![enum_value("Active", 0), enum_value("Other", 1)],
+            ),
+        ]);
+        let items = complete(&ws, "with Cust do Status := |");
+        assert_eq!(labels(&items), ["Active", "Frozen"]);
+        assert!(items
+            .iter()
+            .all(|i| i.insert_text.as_deref().unwrap().starts_with("Status::")));
+        assert_eq!(
+            labels(&complete(&ws, "with Cust do Status := Enum::Status::|")),
+            ["Active", "Other"]
+        );
+    }
+
+    #[test]
+    fn options_without_a_safe_qualifier_keep_their_original_ordinals() {
+        let ws = Workspace::new();
+        let menu = |call| {
+            complete_with_variables(
+                &ws,
+                call,
+                r#"local procedure SelectMode(Mode: Option Auto,,"Manual Mode"," ") begin end;
+               local procedure EditMode(var Mode: Option Auto,,"Manual Mode"," ") begin end;"#,
+                "",
+            )
+        };
+        let items = menu("SelectMode(|)");
+        assert_eq!(labels(&items), [" ", "Auto", "Manual Mode"]);
+        for (name, value) in [("Auto", "0"), ("Manual Mode", "2"), (" ", "3")] {
+            let item = items.iter().find(|i| i.label == name).unwrap();
+            assert_eq!(item.insert_text.as_deref(), Some(value));
+            assert_eq!(item.detail.as_ref().unwrap(), &format!("Option {value}"));
+        }
+        assert!(menu("EditMode(|)").is_empty());
+    }
+
+    #[test]
+    fn option_variables_use_the_destination_members_and_compatible_values() {
+        let ws = Workspace::new();
+        let complete = |call| {
+            complete_with_variables(
+                &ws,
+                call,
+                "",
+                r#"Target: Option Red,Blue,"Dark Green";
+                   Matching: Option Red,Blue,"Dark Green";
+                   Unrelated: Option Active,Inactive;"#,
+            )
+        };
+        let items = complete("Target := |");
+        assert_eq!(
+            labels(&items),
+            ["Blue", "Dark Green", "Matching", "Red", "Target"]
+        );
+        let item = items.iter().find(|it| it.label == "Dark Green").unwrap();
+        assert_eq!(item.insert_text.as_deref(), Some(r#"Target::"Dark Green""#));
+        let items = complete("Target := Target::|");
+        assert_eq!(labels(&items), ["Blue", "Dark Green", "Red"]);
     }
 
     #[test]
@@ -1496,6 +2718,25 @@ codeunit 50111 Queue
     }
 
     #[test]
+    fn reserved_values_keep_their_quotes_when_inserted_after_a_qualifier() {
+        let ws = Workspace::new();
+        ws.file_index.add_file(
+            "/test/status.al".into(),
+            r#"enum 50100 "Test Status" { value(0; "begin") { } }"#.into(),
+        );
+        for (input, expected) in [
+            ("Choose(|)", r#"Enum::"Test Status"::"begin""#),
+            ("Choose(State::|)", r#""begin""#),
+            ("Mode := |", r#"Mode::"begin""#),
+            ("Mode := Mode::|", r#""begin""#),
+        ] {
+            let items = complete_with_variables(&ws, input, "", r#"Mode: Option Auto,"begin";"#);
+            let item = items.iter().find(|i| i.label == "begin").unwrap();
+            assert_eq!(item.insert_text.as_deref(), Some(expected), "{input}");
+        }
+    }
+
+    #[test]
     fn enum_arguments_insert_a_qualified_value_or_a_compatible_variable() {
         let ws = Workspace::new();
         ws.file_index.add_file(
@@ -1540,7 +2781,11 @@ codeunit 50111 Queue
         let mut table = table_entry(
             18,
             "Customer",
-            vec![field(1, "EnD", "Boolean"), field(2, "True", "Boolean")],
+            vec![
+                field(1, "EnD", "Boolean"),
+                field(2, "True", "Boolean"),
+                field(3, "DueDate", "Date"),
+            ],
         );
         table.methods.push(al_symbols::MethodSymbol {
             name: "SetCurrentKey".into(),
@@ -1555,8 +2800,17 @@ codeunit 50111 Queue
             is_internal: false,
         });
         let ws = workspace_with(vec![table]);
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
         let fields = complete(&ws, "Cust.SetRange(|)");
         let first = complete(&ws, "Cust.SetCurrentKey(|)");
+        // The declared Boolean overload still accepts another record's
+        // Boolean fields, but it cannot take the two-argument form.
+        let other = complete(&ws, "Cust.SetCurrentKey(TempCust.|)");
+        let names = labels(&other);
+        assert!(names.contains(&"EnD") && names.contains(&"True") && names.contains(&"IsEmpty"));
+        assert!(!names.contains(&"DueDate") && !names.contains(&"SetRange"));
+        assert!(complete(&ws, "Cust.SetCurrentKey(TempCust.|, EnD)").is_empty());
         let mut expected = labels(&fields);
         expected.extend(["Enabled", "false", "true"]);
         expected.sort_unstable();

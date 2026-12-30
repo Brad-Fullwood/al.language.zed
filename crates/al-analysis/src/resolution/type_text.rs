@@ -11,10 +11,21 @@ pub(crate) fn variable_type_detail(variable: &al_syntax::VariableDecl) -> String
     if let (true, Some(qualified)) = (variable.subtype_is_qualified, &variable.type_subtype) {
         return format!("{} {qualified}", variable.type_name);
     }
-    format_type_detail(&variable.type_name, variable.type_subtype.as_deref())
+    unqualified_type_detail(&variable.type_name, variable.type_subtype.as_deref())
 }
 
 pub(crate) fn format_type_detail(type_name: &str, subtype: Option<&str>) -> String {
+    // Dotted object types from parse_type_expr retain their source spelling.
+    // A declaration such as Enum Sales."Stage" must round trip without the
+    // whole path turning into a single identifier. VariableDecl, by contrast,
+    // has a separate qualification flag and stores decoded literal names.
+    if let Some(subtype) = subtype.filter(|s| s.contains('.') && s.ends_with('"')) {
+        return format!("{type_name} {subtype}");
+    }
+    unqualified_type_detail(type_name, subtype)
+}
+
+fn unqualified_type_detail(type_name: &str, subtype: Option<&str>) -> String {
     match subtype {
         Some(subtype) if subtype.contains('"') => format!(
             "{type_name} \"{}\"",
@@ -52,7 +63,7 @@ pub(crate) fn split_last<'a>(value: &'a str, needle: &str) -> Option<(&'a str, &
 
 /// Preserve the last namespace separator through lookup, which also
 /// accepts decoded literal names from the workspace index.
-pub(super) fn source_object_name(raw: &str) -> String {
+pub(crate) fn source_object_name(raw: &str) -> String {
     match split_last(raw, ".") {
         Some((ns, name)) => format!(
             r#"{}."{}""#,
@@ -71,7 +82,11 @@ pub(crate) fn parse_type_expr(value: &str) -> ResolvedType {
     if let Some((_, element)) = split_array_element(trimmed) {
         return parse_type_expr(element);
     }
-    if collection_arguments(trimmed).is_some() {
+    // An inline Option has a list of values, not an object name. In
+    // particular, stripping a single pair of quotes would merge members.
+    if al_syntax::type_resolver::option_keyword(trimmed).is_some()
+        || collection_arguments(trimmed).is_some()
+    {
         return ResolvedType {
             type_name: trimmed.to_string(),
             type_subtype: None,
@@ -82,7 +97,9 @@ pub(crate) fn parse_type_expr(value: &str) -> ResolvedType {
         // Decode an individual quoted identifier once. A qualified name
         // must keep the quotes around its final component until lookup.
         let clean_subtype = if subtype.contains('.')
-            && (name.is_identifier("Record") || name.is_identifier("Codeunit"))
+            && (name.is_identifier("Record")
+                || name.is_identifier("Codeunit")
+                || name.is_identifier("Enum"))
         {
             std::borrow::Cow::Owned(source_object_name(subtype))
         } else if subtype.contains('.') && split_last(subtype, ".").is_some() {
@@ -234,6 +251,30 @@ mod tests {
             assert_eq!(
                 parse_type_expr(input).type_subtype.as_deref(),
                 Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn enum_qualification_survives_the_round_trip_through_a_resolved_type() {
+        for (declaration, display) in [
+            ("Enum Warehouse.StageKind", r#"Enum Warehouse."StageKind""#),
+            (
+                r#"Enum "Warehouse.StageKind""#,
+                r#"Enum "Warehouse.StageKind""#,
+            ),
+            (r#"Enum "First. ""Step""""#, r#"Enum "First. ""Step""""#),
+            (
+                r#"Enum Sales.Core."My ""Name""""#,
+                r#"Enum Sales.Core."My ""Name""""#,
+            ),
+            (r#"Enum "My ""Name""""#, r#"Enum "My ""Name""""#),
+        ] {
+            let ty = parse_type_expr(declaration);
+            assert_eq!(
+                format_type_detail(&ty.type_name, ty.type_subtype.as_deref()),
+                display,
+                "{declaration}"
             );
         }
     }
