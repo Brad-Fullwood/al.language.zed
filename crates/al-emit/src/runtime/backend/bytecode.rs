@@ -44,6 +44,7 @@ use Op::*;
 
 const MAX_SLOTS: usize = 64;
 const MAX_INSTRUCTIONS: usize = 512;
+const MAX_PREDICATES: usize = 8;
 const MAX_EXPRESSION_DEPTH: usize = 48;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -642,11 +643,26 @@ impl<'a> Program<'a> {
         Some(Jump)
     }
 
-    // The caller emits the final false branch followed by the true arm.
-    // An AND also needs the first comparison patched to the same false arm.
-    fn predicate_test(&mut self, value: Node<'_>) -> Option<(Op, Option<usize>)> {
-        // The grammar flattens infix operators. Only join two complete,
-        // parenthesised comparisons so no precedence needs to be inferred.
+    // Emit every false branch, leaving the true arm at the next instruction.
+    // The caller patches the false destinations once it knows the arm length.
+    fn predicate_test(&mut self, value: Node<'_>) -> Option<Vec<usize>> {
+        let parts = children(value);
+        let connector = parts.get(1).map(|op| self.text(*op)).unwrap_or("");
+        let is_or = connector.eq_ignore_ascii_case("or");
+        if !self.predicate || (!is_or && !connector.eq_ignore_ascii_case("and")) {
+            let test = self.comparison(value)?;
+            self.code.push((test, 0));
+            return Some(vec![self.code.len() - 1]);
+        }
+
+        // The grammar flattens infix operators. Require alternating grouped
+        // comparisons and identical connectors so precedence is unambiguous.
+        let (pairs, [last]) = parts.as_chunks::<2>() else {
+            return None;
+        };
+        if pairs.len() >= MAX_PREDICATES {
+            return None;
+        }
         let grouped = |operand| {
             let group = only(only(only(operand)?)?)?;
             let inner = only(group)?;
@@ -655,37 +671,35 @@ impl<'a> Program<'a> {
                 && inner.named_child_count() == 3)
                 .then_some(operand)
         };
-        let parts = children(value);
-        if let [lhs, op, rhs] = parts.as_slice() {
-            let is_or = self.text(*op).eq_ignore_ascii_case("or");
-            if is_or || self.text(*op).eq_ignore_ascii_case("and") {
-                let left = self.comparison(grouped(*lhs)?)?;
-                let branch = self.code.len();
-                if is_or {
-                    // A miss evaluates the right test. A hit skips it.
-                    self.code.extend([(left, branch as i32 + 3), (Jump, 0)]);
-                } else {
-                    self.code.push((left, 0));
-                }
-                let right = self.comparison(grouped(*rhs)?)?;
-                if is_or {
-                    self.code[branch + 1].1 = self.code.len() as i32 + 2;
-                }
-                return Some((right, (!is_or).then_some(branch)));
+        let mut branches = Vec::with_capacity(pairs.len() + 1);
+        for &[operand, op] in pairs {
+            if !self.text(op).eq_ignore_ascii_case(connector) {
+                return None;
             }
+            let test = self.comparison(grouped(operand)?)?;
+            if is_or {
+                // A miss skips the shortcut and evaluates the next test.
+                self.code.push((test, self.code.len() as i32 + 3));
+                self.code.push((Jump, 0));
+            } else {
+                self.code.push((test, 0));
+            }
+            branches.push(self.code.len() - 1);
         }
-        Some((self.comparison(value)?, None))
+        let test = self.comparison(grouped(*last)?)?;
+        self.code.push((test, 0));
+        if is_or {
+            self.patch_here(&branches);
+            branches.clear();
+        }
+        branches.push(self.code.len() - 1);
+        Some(branches)
     }
 
-    fn predicate_exit(&mut self, value: Node<'_>) -> Option<()> {
-        let (test, on_false) = self.predicate_test(value)?;
-        let target = self.code.len() as i32 + 3;
-        if let Some(branch) = on_false {
-            self.code[branch].1 = target;
+    fn patch_here(&mut self, branches: &[usize]) {
+        for &branch in branches {
+            self.code[branch].1 = self.code.len() as i32 + 1;
         }
-        self.code
-            .extend([(test, target), (ReturnTrue, 0), (ReturnFalse, 0)]);
-        Some(())
     }
 
     fn comparison(&mut self, mut expr: Node<'_>) -> Option<Op> {
@@ -804,7 +818,10 @@ impl<'a> Program<'a> {
                         self.code.push((ReturnFalse, 0));
                         return Some(());
                     }
-                    self.predicate_exit(value)?;
+                    let on_false = self.predicate_test(value)?;
+                    self.code.push((ReturnTrue, 0));
+                    self.patch_here(&on_false);
+                    self.code.push((ReturnFalse, 0));
                 } else {
                     self.expression(&[value], 0)?;
                     self.code.push((Return, 0));
@@ -847,36 +864,29 @@ impl<'a> Program<'a> {
                     }
                 }
                 let condition = field("condition")?;
-                let (test, on_false) = if self.predicate {
-                    self.predicate_test(condition)?
-                } else {
-                    (self.comparison(condition)?, None)
-                };
-                // Comparisons consume both operands and jump on false.
-                if n.kind() == "repeat_statement" {
-                    self.code.push((test, start as i32 + 1));
-                    return Some(());
-                }
-                let branch = self.code.len();
-                self.code.push((test, 0));
-                if n.kind() == "while_statement" {
-                    self.statement(field("body")?, depth + 1)?;
-                    self.code.push((Jump, start as i32 + 1));
-                    self.code[branch].1 = self.code.len() as i32 + 1;
-                } else {
+                if n.kind() == "if_statement" {
+                    let on_false = self.predicate_test(condition)?;
                     self.statement(field("consequence")?, depth + 1)?;
                     if let Some(other) = field("alternative") {
                         let join = self.code.len();
                         self.code.push((Jump, 0));
-                        self.code[branch].1 = self.code.len() as i32 + 1;
+                        self.patch_here(&on_false);
                         self.statement(other, depth + 1)?;
                         self.code[join].1 = self.code.len() as i32 + 1;
                     } else {
-                        self.code[branch].1 = self.code.len() as i32 + 1;
+                        self.patch_here(&on_false);
                     }
-                    if let Some(first) = on_false {
-                        self.code[first].1 = self.code[branch].1;
+                } else {
+                    let test = self.comparison(condition)?;
+                    if n.kind() == "repeat_statement" {
+                        self.code.push((test, start as i32 + 1));
+                        return Some(());
                     }
+                    let branch = self.code.len();
+                    self.code.push((test, 0));
+                    self.statement(field("body")?, depth + 1)?;
+                    self.code.push((Jump, start as i32 + 1));
+                    self.code[branch].1 = self.code.len() as i32 + 1;
                 }
             }
             _ => return None,
@@ -1365,7 +1375,7 @@ mod tests {
                         verify(ty, inputs, body, expected);
                     }
                 }
-                let membership = |inputs, body, expected| verify_modes("Integer", inputs, body, expected, true);
+                let membership = |inputs, body: &str, expected| verify_modes("Integer", inputs, body, expected, true);
                 // Both truth tables, including the zero and stock boundaries.
                 let stock = "exit((Quantity > 0) AnD (Quantity <= Minimum))";
                 verify("Integer", ["0", "1", "2"], stock, [false, true, false]);
@@ -1386,6 +1396,28 @@ mod tests {
                 membership(["1", "2", "3"], allowed_guard, [true, false, true]);
                 membership(["4", "5", "6"], allowed_guard, [true, true, false]);
                 membership(["1", "0", "5"], allowed_guard, [false, false, false]);
+                // Move the only term that can fail an AND or satisfy an OR
+                // through every position, testing both sides of the set gap.
+                for len in 3..=8 {
+                    for position in 0..len {
+                        for (op, neutral) in [("and", "(Quantity >= 0)"), ("or", "(Quantity < 0)")] {
+                            let expected = [true, false, true];
+                            let mut terms = vec![neutral; len];
+                            terms[position] = "(Quantity in [1,3..5])";
+                            let condition = terms.join(&format!(" {op} "));
+                            membership(["1", "2", "3"], &format!("exit({condition})"), expected);
+                            membership(["1", "2", "3"],
+                                &format!("if {condition} then exit(true) else exit(false)"), expected);
+                        }
+                    }
+                }
+                let decimals = ["-0.011", "-0.010", "-0.009"];
+                verify("Decimal", decimals,
+                    "exit((Quantity >= -0.010) AnD (Quantity <= Minimum) and (Minimum < 0))",
+                    [false, true, false]);
+                verify("Decimal", decimals,
+                    "if (Quantity < Minimum) OR (Quantity > -0.010) or (Minimum = 0) then exit(false); exit(true)",
+                    [false, true, false]);
                 let order = "exit(Quantity in [2..5, 10])";
                 membership(["1", "2", "3"], order, [false, true, true]);
                 membership(["4", "5", "6"], order, [true, true, false]);
@@ -1595,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_compound_predicates_require_two_grouped_total_tests() {
+    fn strict_compound_predicates_require_bounded_grouped_total_tests() {
         let accepts = |body: &str| {
             let unit = format!(
                 "codeunit 50100 Probe {{
@@ -1610,6 +1642,19 @@ mod tests {
             "A > 0 or (B > 0)",
             "(A > 0) xor (B > 0)",
             "(A > 0) and (B > 0) or (A = B)",
+            "(A > 0) or (B > 0) or (A = B) and (B = 1)",
+            "(A > 0) and ((B > 0) and (A = B))",
+            "(A > 0) and (B > 0) and ((A = B))",
+            "(A > 0) and (B > 0) and A = B",
+            "(A > 0) or (B > 0) or (Check(A) = 1)",
+            "(A > 0) and (B > 0) and (A := 1)",
+            "(A > 0) and (B > 0) and (Unknown = 1)",
+            "(A > 0) or (B > 0) or (A div B = 1)",
+            "(A > 0) or (B > 0) or (A = 2147483648)",
+            "(A > 0) or (B > 0) or (A in [1..2147483648])",
+            "(A > 0) and (B > 0) and (A = 1.5)",
+            &["(A > 0)"; 9].join(" and "),
+            &["(A > 0)"; 9].join(" or "),
             "((A > 0) and (B > 0)) or (A = B)",
             "(A > 0) and (not (B > 0))",
             "(A > 0) or (B div A > 0)",
@@ -1625,6 +1670,21 @@ mod tests {
                 !accepts(&format!("if {condition} then exit(true)")),
                 "{condition}"
             );
+        }
+        // Eight membership misses and two returns leave room for 167
+        // singletons with AND, or 165 with the seven extra OR shortcuts.
+        for (op, limit) in [("and", 167), ("or", 165)] {
+            for count in [limit, limit + 1] {
+                let list = (0..count - 7)
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let tail = format!(" {op} (B in [1])").repeat(7);
+                assert_eq!(
+                    accepts(&format!("exit((A in [{list}]){tail})")),
+                    count == limit
+                );
+            }
         }
         // 169 singletons, two miss jumps, a shortcut and two returns fill
         // all 512 instructions for OR. AND saves one jump.
