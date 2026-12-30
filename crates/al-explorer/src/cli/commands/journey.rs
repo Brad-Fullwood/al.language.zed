@@ -46,16 +46,15 @@ pub fn run(
             Ok(document) => document,
             Err(error) => return report_error(error, false),
         };
-        let text = terminal_lines(&document.text);
         if let Some(path) = document.destination {
-            if let Err(error) = save_report(&path, &text) {
+            if let Err(error) = save_report(&path, &document.text) {
                 return report_error(
                     &format!("Cannot save --output {}: {error}", path.display()),
                     false,
                 );
             }
         } else {
-            println!("{text}");
+            println!("{}", terminal_lines(&document.text));
         }
     } else if json {
         match json_text(&result) {
@@ -114,8 +113,25 @@ pub fn run(
 // File::create_new would expose a partial report if writing failed.
 fn save_report(path: &Path, text: &str) -> std::io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    writeln!(file, "{text}")?;
+    writeln!(file, "{}", terminal_lines(text))?;
     file.as_file().sync_all()?;
     file.persist_noclobber(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::save_report;
+
+    #[test]
+    fn saved_report_escapes_controls_and_keeps_line_breaks_and_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.md");
+        save_report(&path, "one\tcell\r\ntwo\x1b[31m").unwrap();
+        assert!(save_report(&path, "replacement").is_err());
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "one\tcell\r\ntwo\\u{1b}[31m\n"
+        );
+    }
 }

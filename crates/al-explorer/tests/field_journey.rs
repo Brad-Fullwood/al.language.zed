@@ -1135,13 +1135,19 @@ fn output_from_use_rebases_every_link_and_preserves_stdout() {
             ("First #1/A & B.al", 4, 3),
             ("Second/Book.al", 4, 12),
         ] {
-            let target = root.join(file);
+            let target = root.join(file).canonicalize().unwrap();
             let fragment = format!("L{line}C{col}");
+            // File URLs omit the verbatim prefix of canonical Windows paths.
+            let expected = url::Url::from_file_path(&target)
+                .unwrap()
+                .to_file_path()
+                .unwrap();
             assert!(
                 links.iter().any(|link| {
                     let url = base.join(link).unwrap();
                     url.fragment() == Some(fragment.as_str())
-                        && url.to_file_path().unwrap() == target
+                        && url.to_file_path().unwrap() == expected
+                        && expected.canonicalize().unwrap() == target
                 }),
                 "{file} {fragment}: {links:?}"
             );
@@ -1208,6 +1214,44 @@ fn output_accepts_normalised_parents_but_requires_a_report_filename() {
                 .contains("./../Table.al#L8C18")
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn output_accepts_windows_case_normalisation_but_rejects_junction_ancestors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(r"Reports\Detail")).unwrap();
+    std::fs::copy(DEMO, root.join("Table.al")).unwrap();
+    let run = |path: &str| {
+        journey_in(
+            root,
+            &["Table.al", "8", "18"],
+            &["--markdown", "--output", path],
+        )
+    };
+    let saved = run(r"reports\Detail\first.md");
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(
+        std::fs::read_to_string(root.join(r"Reports\Detail\first.md"))
+            .unwrap()
+            .contains("./../../Table.al#L8C18")
+    );
+
+    // A junction needs no symlink privilege and exercises a non-symlink reparse point.
+    let junction = Command::new("cmd.exe")
+        .current_dir(root)
+        .args(["/D", "/C", "mklink", "/J", "Alias", "Reports"])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let refused = run(r"Alias\Detail\second.md");
+    assert!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "{refused:?}"
+    );
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("symlink aliases"));
+    assert!(!root.join(r"Reports\Detail\second.md").exists());
 }
 
 #[test]

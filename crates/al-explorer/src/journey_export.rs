@@ -137,6 +137,24 @@ fn escape(text: &str, markdown: bool) -> String {
     out
 }
 
+// Windows canonicalisation expands short names, restores case and adds a
+// verbatim prefix. Check each directory itself for junctions and other
+// reparse points instead of treating those spelling changes as symlinks.
+#[cfg(windows)]
+fn check_report_ancestors(entered: &Path) -> Result<(), &'static str> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    for dir in entered.ancestors() {
+        let metadata = dir
+            .symlink_metadata()
+            .map_err(|_| "Invalid --output directory")?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Use the real directory path for --output, without symlink aliases");
+        }
+    }
+    Ok(())
+}
+
 // Derive the boundary only from the declaration. Starting a fresh project
 // search at the report could admit sources above the original boundary.
 fn report_path(output: &Path, boundary: &Url) -> Result<(PathBuf, Vec<Url>), &'static str> {
@@ -173,9 +191,17 @@ fn report_path(output: &Path, boundary: &Url) -> Result<(PathBuf, Vec<Url>), &'s
     // directory URL and the physical one to agree for a saved report.
     let entered = std::path::absolute(parent).map_err(|_| "Invalid --output directory")?;
     let invalid = "Invalid --output directory";
+    #[cfg(windows)]
+    check_report_ancestors(&entered)?;
     let url = Url::from_directory_path(entered).map_err(|_| invalid)?;
+    let viewer = Url::parse(url.as_str()).map_err(|_| invalid)?;
+    #[cfg(windows)]
+    let viewer = {
+        let path = viewer.to_file_path().map_err(|_| invalid)?;
+        Url::from_directory_path(path.canonicalize().map_err(|_| invalid)?).map_err(|_| invalid)?
+    };
     let physical = Url::from_directory_path(&directory).map_err(|_| invalid)?;
-    if Url::parse(url.as_str()).map_err(|_| invalid)? != physical {
+    if viewer != physical {
         return Err("Use the real directory path for --output, without symlink aliases");
     }
     let outside = "Choose an --output directory inside the declaration project";
