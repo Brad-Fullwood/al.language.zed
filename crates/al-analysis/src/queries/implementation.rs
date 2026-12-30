@@ -991,6 +991,138 @@ tableextension 50104 Foreign extends Purchasing.Demo { fields { field(50104; "Co
         assert_eq!(query(), [(subscriber, range(4, 19))]);
     }
 
+    fn usage_hits(ws: &Workspace, uri: &Url, line: u32, character: u32) -> Vec<u32> {
+        find_implementations(ws, uri, Position { line, character })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| l.range.start.line)
+            .collect()
+    }
+
+    #[test]
+    fn overloaded_record_calls_bind_field_arguments_by_argument_type() {
+        let ws = Workspace::new();
+        let demo = open(
+            &ws,
+            "Demo",
+            "table 50100 Demo { fields { field(1; Hook; Integer) {} } }",
+        );
+        let other = open(
+            &ws,
+            "Other",
+            "table 50101 Other { fields { field(1; Hook; Integer) {} } }",
+        );
+        let reader = open(
+            &ws,
+            "Reader",
+            r#"codeunit 50102 Reader {
+    procedure RunIt(F: Codeunit Factory; T: Text; D: Record Demo; O: Record Other)
+    begin
+        D.Hook := 1;
+        O.Hook := 2;
+        F.Pick(T).SetRange(Hook, 1);
+        F.Pick(T).Validate(Hook, 1);
+        F.Pick(Missing).Validate(Hook, 1);
+    end;
+}"#,
+        );
+        let a = "procedure Pick(I: Integer): Record Demo begin end;";
+        let b = "procedure Pick(T: Text): Record Other begin end;";
+        for (first, second) in [(a, b), (b, a)] {
+            open(
+                &ws,
+                "Factory",
+                &format!("codeunit 50103 Factory {{ {first} {second} }}"),
+            );
+            assert_eq!(usage_hits(&ws, &reader, 5, 28), [4, 6]);
+            assert_eq!(usage_hits(&ws, &reader, 6, 28), [4, 6]);
+            assert!(usage_hits(&ws, &reader, 7, 34).is_empty());
+            assert_eq!(usage_hits(&ws, &demo, 0, 38), [3]);
+            assert_eq!(usage_hits(&ws, &other, 0, 39), [4, 6]);
+        }
+    }
+
+    #[test]
+    fn only_declared_unambiguous_receivers_can_read_or_write() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Demo",
+            r#"table 50100 Demo {
+    fields { field(1; Hook; Integer) {} }
+    procedure Bad(R: RecordRef)
+    begin
+        Missing.Hook := 9;
+        R.Field(1).Hook := 9;
+        Rec.Hook := 1;
+    end;
+}"#,
+        );
+        let reader = open(
+            &ws,
+            "Reader",
+            r#"codeunit 50102 Reader {
+    procedure Bad(D: Record Demo; d: Record Other)
+    begin
+        D.Hook := 3;
+        Demo.Hook := 4;
+    end;
+    procedure Good(D: Record Demo)
+    begin
+        Message(Format(D.Hook));
+    end;
+}"#,
+        );
+        open(
+            &ws,
+            "Other",
+            "table 50101 Other { fields { field(1; Hook; Integer) {} } }",
+        );
+        assert_eq!(usage_hits(&ws, &reader, 8, 26), [6]);
+        assert_eq!(usage_hits(&ws, &table, 1, 23), [6]);
+        assert!(usage_hits(&ws, &reader, 3, 11).is_empty());
+        assert!(usage_hits(&ws, &reader, 4, 14).is_empty());
+    }
+
+    #[test]
+    fn page_source_keywords_bind_but_custom_calls_do_not() {
+        for field in ["Code", "Type", "Value", "Date"] {
+            let ws = Workspace::new();
+            open(
+                &ws,
+                "Demo",
+                &format!("table 50100 Demo {{ fields {{ field(1; {field}; Integer) {{}} }} }}"),
+            );
+            let page = open(
+                &ws,
+                "Page",
+                &format!(
+                    r#"page 50101 DemoPage {{
+    SourceTable = Demo;
+    layout {{ area(Content) {{
+        field(MyControl; Rec.{field}) {{}}
+    }} }}
+    procedure Validate(A: Integer; B: Integer; C: Integer) begin end;
+    procedure RunIt()
+    var
+        {field}: Integer;
+    begin
+        Rec.{field} := 1;
+        Validate({field}, 1, 2);
+        Rec.Validate({field}, 1, 2);
+        SetRange({field}, 1);
+    end;
+    procedure SetRange(A: Integer; B: Integer) begin end;
+}}"#
+                ),
+            );
+            assert_eq!(usage_hits(&ws, &page, 3, 30), [10], "{field}");
+            assert!(usage_hits(&ws, &page, 11, 18).is_empty());
+            assert!(usage_hits(&ws, &page, 12, 22).is_empty());
+            assert!(usage_hits(&ws, &page, 13, 18).is_empty());
+        }
+    }
+
     #[test]
     fn usage_selects_only_its_record_and_follows_unsaved_edits() {
         let ws = Workspace::new();
