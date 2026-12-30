@@ -89,22 +89,23 @@ pub(super) fn argument_items(
         return Ok(None);
     }
     let site = CallContext::new(workspace, uri, &source, &tree, position);
-    // variables_at is in lookup order and also includes globals reachable
-    // through this. Bind each bare name once, before any overload's type
-    // filter can remove a local and expose an incompatible spelling.
-    let variables = std::cell::LazyCell::new(|| {
-        let mut variables = site.resolver.variables_at(position.into());
-        let mut seen = std::collections::HashSet::with_capacity(variables.len());
-        variables.retain(|var| seen.insert(var.name.identifier_key()));
-        variables
-    });
+    let anchor = assignment
+        .and_then(|(name, start)| {
+            tree.root_node()
+                .descendant_for_byte_range(start, start + name.len())
+        })
+        .or_else(|| call.as_ref().and_then(|call| site.call_node(call)));
+    let variables = std::cell::LazyCell::new(|| site.visible_variables(anchor, scope));
     let mut items = value_items(
         &site,
         assignment,
         call,
         scope,
         None,
-        |ty, context, owner| site.values(ty, context, &variables, owner),
+        |ty, context, owner| match variables.as_ref().map_err(|err| *err)? {
+            Some(vars) => site.values(ty, context, vars, owner),
+            None => Ok(None),
+        },
     )?;
     if edit.called {
         if let Some(items) = &mut items {
@@ -465,6 +466,75 @@ fn value_items(
 }
 
 impl CallContext<'_> {
+    /// Bind each bare name before testing the type of any overload. A
+    /// variable hidden by a field is unsafe both as a value and as the
+    /// qualifier of a generated Option expression.
+    fn visible_variables(
+        &self,
+        anchor: Option<tree_sitter::Node<'_>>,
+        scope: Scope,
+    ) -> Result<Option<Vec<al_syntax::VariableDecl>>, WorkspaceStateError> {
+        use al_syntax::VariableScope::Global;
+        use std::collections::HashSet;
+
+        let mut variables = self.resolver.variables_at(self.position.into());
+        let mut seen = HashSet::with_capacity(variables.len());
+        variables.retain(|var| seen.insert(var.name.identifier_key()));
+        let Some(node) = anchor else {
+            return Ok(Some(variables));
+        };
+        let has_globals = variables.iter().any(|var| var.scope == Global);
+        let mut hide = |receiver: &resolution::ResolvedType,
+                        globals_only: bool|
+         -> Result<(), WorkspaceStateError> {
+            let fields = resolution::completion::field_items(
+                self.workspace,
+                receiver,
+                (self.uri, self.position),
+            )?
+            .into_iter()
+            .map(|field| field.label.identifier_key())
+            .collect::<HashSet<_>>();
+            variables.retain(|var| {
+                (globals_only && var.scope != Global)
+                    || !fields.contains(&var.name.identifier_key())
+            });
+            Ok(())
+        };
+        // An explicit WITH hides even local variables. Implicit page and
+        // report records only hide globals, and respect NoImplicitWith.
+        for value in al_syntax::binding::with_records(node) {
+            if scope == Scope::Document {
+                return Ok(None);
+            }
+            if let Ok(expr) = value.utf8_text(self.text.as_bytes()) {
+                if let Some(receiver) = self
+                    .resolve_text(expr)?
+                    .filter(|ty| ty.type_name.is_identifier("Record"))
+                {
+                    hide(&receiver, false)?;
+                }
+            }
+        }
+        if has_globals {
+            if scope == Scope::Document {
+                if !self.resolver.implicit_records(node).is_empty() {
+                    return Ok(None);
+                }
+            } else {
+                for table in resolution::members::implicit_tables(
+                    self.workspace,
+                    self.uri,
+                    &self.resolver,
+                    node,
+                ) {
+                    hide(&resolution::members::record_type(table), true)?;
+                }
+            }
+        }
+        Ok(Some(variables))
+    }
+
     fn signature_values(
         &self,
         call: &al_syntax::context::CallSite<'_>,
@@ -2074,6 +2144,93 @@ codeunit 50111 Queue
             labels(&menu(local, r#""Ship. Kind" := |"#)),
             ["Delivery", "Direct"]
         );
+    }
+
+    #[test]
+    fn with_fields_hide_variables_before_matching_an_argument_or_an_option_owner() {
+        let ws = Workspace::new();
+        let menu = |locals: bool, call: &str| {
+            let vars = "Status: Option Standard,Deferred; Code: Boolean;";
+            let (local, global) = if locals { (vars, "") } else { ("", vars) };
+            let text = format!(
+                r#"table 50102 "Route Plan" {{
+                    fields {{
+                        field(1; Code; Code[20]) {{ }}
+                        field(2; Status; Option) {{ OptionMembers = Auto,"In Transit"; }}
+                    }}
+                    local procedure Pack(Method: Option Standard,Deferred) begin end;
+                    local procedure Enabled(Ok: Boolean) begin end;
+                    procedure Check()
+                    var Row: Record "Route Plan"; Flag: Boolean; {local}
+                    begin
+                        {call};
+                    end;
+                    var Spare: Integer; {global}
+                }}"#
+            );
+            ws.file_index
+                .add_file("/test/calls.al".into(), text.replace('|', ""));
+            complete_source(&ws, &text)
+        };
+        for local in [true, false] {
+            assert_eq!(
+                labels(&menu(local, "Pack(Status::|)")),
+                ["Deferred", "Standard"]
+            );
+            assert_eq!(
+                labels(&menu(local, "with Row do Pack(Status::|)")),
+                ["Auto", "In Transit"]
+            );
+            assert_eq!(
+                labels(&menu(local, "Pack(Row.Status::|)")),
+                ["Auto", "In Transit"]
+            );
+            let plain = menu(local, "Pack(|)");
+            assert!(labels(&plain).contains(&"Status"));
+            let scoped = menu(local, "with Row do Pack(|)");
+            assert_eq!(labels(&scoped), ["Deferred", "Standard"]);
+            assert!(scoped
+                .iter()
+                .all(|item| matches!(item.insert_text.as_deref(), Some("0" | "1"))));
+            for expr in ["Enabled(|)", "Flag := |"] {
+                assert!(labels(&menu(local, expr)).contains(&"Code"));
+                let filtered = menu(local, &format!("with Row do {expr}"));
+                assert_eq!(labels(&filtered), ["Flag", "false", "true"], "{expr}");
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_with_hides_a_global_but_preserves_a_local_and_honours_the_pragma() {
+        use crate::resolution::test_support::{field, table_entry};
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[table_entry(
+            18,
+            "Customer",
+            vec![field(1, "Code", "Code[20]")],
+        )]);
+        for (pragma, local, visible) in [
+            ("enable", "", false),
+            ("enable", "var Code: Boolean;", true),
+            ("disable", "", true),
+        ] {
+            let text = format!(
+                r#"#pragma implicitwith {pragma}
+page 50100 "Customer Card" {{
+    SourceTable = Customer;
+    local procedure Enabled(Ok: Boolean) begin end;
+    procedure Check()
+    {local}
+    begin
+        Enabled(|);
+    end;
+    var Code: Boolean;
+}}"#
+            );
+            let items = complete_source(&ws, &text);
+            assert_eq!(labels(&items).contains(&"Code"), visible, "{text}");
+            assert!(labels(&items).contains(&"true"));
+        }
     }
 
     #[test]

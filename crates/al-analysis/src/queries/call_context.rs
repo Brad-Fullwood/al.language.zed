@@ -141,6 +141,15 @@ impl<'a> CallContext<'a> {
         super::local_procedures(self.symbols(), self.position)
     }
 
+    /// Missing arguments or a closing paren can put the caret outside the
+    /// recovered WITH body. The call name still belongs to the right scope.
+    pub(super) fn call_node(&self, call: &CallSite<'_>) -> Option<Node<'_>> {
+        let start = self.text.len() - self.text[call.before_name.len()..].trim_start().len();
+        self.tree
+            .root_node()
+            .descendant_for_byte_range(start, start + call.name.len())
+    }
+
     /// TypeShape keeps short and qualified names distinct without an index.
     /// Expand the short name only when the source makes its owner clear.
     pub fn qualify_subject(&self, ty: &mut TypeShape) {

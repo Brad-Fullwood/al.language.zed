@@ -561,14 +561,7 @@ fn record_for_target<'a>(
         CallTarget::Local => {}
     }
     let explicit = call.before_name.ends_with('.');
-    // Anchor at the name. The cursor may already be past the end of a
-    // recoverable call node, particularly with a missing close paren.
-    let start = site.text.len() - site.text[call.before_name.len()..].trim_start().len();
-    let Some(node) = site
-        .tree
-        .root_node()
-        .descendant_for_byte_range(start, start + call.name.len())
-    else {
+    let Some(node) = site.call_node(call) else {
         return Ok(None);
     };
     if !explicit {

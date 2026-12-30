@@ -732,6 +732,27 @@ pub(super) fn workspace_member(
         }));
     }
 
+    // A record receiver (including WITH) binds the field even when
+    // the table also declares a global with the same name.
+    let field = tree
+        .root_node()
+        .named_descendant_for_byte_range(range.start_byte, range.end_byte)
+        .filter(|node| node.range() == range)
+        .and_then(|object| find_field_under(content, object, member_name))
+        .map(|(field_type, field_range)| ResolvedMember {
+            name: member_name.to_string(),
+            type_info: Some(field_type),
+            uri: Url::from_file_path(path).ok(),
+            kind: ResolvedMemberKind::Field {
+                range: Some(field_range),
+            },
+        });
+
+    if let Some(field) = field {
+        tracing::debug!(member = %member_name, "workspace_member: found field");
+        return Ok(Some(field));
+    }
+
     let resolver = al_syntax::TypeResolver::new(tree, content);
     for var in resolver.variables_at(symbol.selection_range.start) {
         if var.scope == al_syntax::VariableScope::Global && var.name.is_identifier(member_name) {
@@ -761,34 +782,8 @@ pub(super) fn workspace_member(
         }
     }
 
-    let result = tree
-        .root_node()
-        .named_descendant_for_byte_range(range.start_byte, range.end_byte)
-        .filter(|node| node.range() == range)
-        .and_then(|object| find_field_under(content, object, member_name))
-        .map(|(field_type, field_range)| ResolvedMember {
-            name: member_name.to_string(),
-            type_info: Some(field_type),
-            uri: Url::from_file_path(path).ok(),
-            kind: ResolvedMemberKind::Field {
-                range: Some(field_range),
-            },
-        });
-
-    match &result {
-        Some(member) => tracing::debug!(
-            member = %member_name,
-            found = "field",
-            name = %member.name,
-            "workspace_member: found field"
-        ),
-        None => tracing::debug!(
-            member = %member_name,
-            path = %path.display(),
-            "workspace_member: nothing found"
-        ),
-    }
-    Ok(result)
+    tracing::debug!(member = %member_name, path = %path.display(), "workspace_member: nothing found");
+    Ok(None)
 }
 
 #[cfg(test)]
