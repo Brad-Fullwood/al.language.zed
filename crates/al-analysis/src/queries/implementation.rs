@@ -13,7 +13,7 @@ use url::Url;
 use super::{Location, Position, Range};
 use al_workspace::Workspace;
 
-/// On a declared table field, return direct writers from the indexed workspace.
+/// On a table field declaration or a bound record field use, return direct writers from the indexed workspace.
 /// Otherwise find all codeunits implementing the interface at `position`.
 ///
 /// `None` means the document is not loaded or `position` is not on a name;
@@ -32,9 +32,10 @@ pub fn find_implementations(
     let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
     let node = al_syntax::find_node_at_position(&tree, &text, position.into())?;
     if let Some(mut writers) =
-        super::references::journey::field_writers(workspace, uri, &text, node, position)
+        super::references::journey::field_writers(workspace, uri, &text, &tree, node, position)
     {
         sort_locations(&mut writers);
+        writers.dedup_by(|a, b| a.uri == b.uri && a.range == b.range);
         return Some(writers);
     }
     let interface_name = super::node_clean_name(node, text.as_bytes())?;
@@ -988,6 +989,374 @@ tableextension 50104 Foreign extends Purchasing.Demo { fields { field(50104; "Co
         // Re-index an unsaved edit. None of these files exists on disk.
         open(&ws, "Writer", "codeunit 50102 Writer {}");
         assert_eq!(query(), [(subscriber, range(4, 19))]);
+    }
+
+    fn usage_hits(ws: &Workspace, uri: &Url, line: u32, character: u32) -> Vec<u32> {
+        find_implementations(ws, uri, Position { line, character })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| l.range.start.line)
+            .collect()
+    }
+
+    #[test]
+    fn page_extension_rec_uses_the_extended_pages_source_table() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Demo",
+            "table 50100 Demo { fields { field(1; Hook; Integer) {} } }",
+        );
+        open(&ws, "Base", "page 50101 BasePage { SourceTable = Demo; }");
+        let ext = open(
+            &ws,
+            "Ext",
+            r#"pageextension 50102 Extra extends BasePage {
+    trigger OnOpenPage()
+    begin
+        Rec.Hook := 1;
+        Rec.Validate(Hook, 2);
+    end;
+}"#,
+        );
+        assert_eq!(usage_hits(&ws, &table, 0, 38), [3, 4]);
+        assert_eq!(usage_hits(&ws, &ext, 3, 13), [3, 4]);
+        assert_eq!(usage_hits(&ws, &ext, 4, 22), [3, 4]);
+    }
+
+    #[test]
+    fn bare_table_and_with_fields_require_a_unique_binding() {
+        let ws = Workspace::new();
+        open(&ws, "Interface", "interface Hook {}");
+        open(&ws, "Impl", "codeunit 50103 Impl implements Hook {}");
+        let table = open(
+            &ws,
+            "Demo",
+            r#"table 50100 Demo {
+    fields { field(1; Hook; Integer) {} }
+    procedure RunIt()
+    begin
+        Hook := 1;
+        Message(Format(Hook));
+        Validate(Hook, 2);
+    end;
+}"#,
+        );
+        open(
+            &ws,
+            "Other",
+            "table 50101 Other { fields { field(1; Hook; Integer) {} } }",
+        );
+        let reader = open(
+            &ws,
+            "Reader",
+            r#"codeunit 50102 Reader {
+    procedure Bad(D: Record Demo; d: Record Other)
+    begin
+        with D do Hook := 2;
+        with Demo do Hook := 3;
+    end;
+    procedure Good(D: Record Demo)
+    begin
+        with D do Hook := 4;
+    end;
+}"#,
+        );
+        assert_eq!(usage_hits(&ws, &table, 1, 23), [4, 6, 8]);
+        assert_eq!(usage_hits(&ws, &table, 5, 24), [4, 6, 8]);
+        assert_eq!(usage_hits(&ws, &table, 6, 18), [4, 6, 8]);
+        assert_eq!(usage_hits(&ws, &reader, 8, 19), [4, 6, 8]);
+        assert!(usage_hits(&ws, &reader, 3, 19).is_empty());
+        assert!(usage_hits(&ws, &reader, 4, 22).is_empty());
+    }
+
+    #[test]
+    fn extension_field_requires_one_declaration_across_the_table() {
+        let ws = Workspace::new();
+        open(&ws, "Base", "table 50100 Demo {}");
+        let ext = open(&ws, "Extra", "tableextension 50101 Extra extends Demo { fields {\nfield(50101; Hook; Integer) {} } }");
+        let reader = open(&ws, "Reader", "codeunit 50102 Reader { procedure RunIt(D: Record Demo) begin\nD.Hook := 1;\nMessage(Format(D.Hook)); end; }");
+        assert_eq!(usage_hits(&ws, &ext, 1, 14), [1]);
+        assert_eq!(usage_hits(&ws, &reader, 2, 18), [1]);
+        open(
+            &ws,
+            "Second",
+            "tableextension 50103 More extends Demo { fields { field(50103; Hook; Integer) {} } }",
+        );
+        assert!(usage_hits(&ws, &ext, 1, 14).is_empty());
+        assert!(usage_hits(&ws, &reader, 2, 18).is_empty());
+        open(&ws, "Second", "tableextension 50103 More extends Demo {}");
+        open(
+            &ws,
+            "Base",
+            "table 50100 Demo { fields { field(1; Hook; Integer) {} } }",
+        );
+        assert!(usage_hits(&ws, &ext, 1, 14).is_empty());
+        assert!(usage_hits(&ws, &reader, 2, 18).is_empty());
+    }
+
+    #[test]
+    fn overloaded_record_calls_bind_field_arguments_by_argument_type() {
+        let ws = Workspace::new();
+        let demo = open(
+            &ws,
+            "Demo",
+            "table 50100 Demo { fields { field(1; Hook; Integer) {} } }",
+        );
+        let other = open(
+            &ws,
+            "Other",
+            "table 50101 Other { fields { field(1; Hook; Integer) {} } }",
+        );
+        let reader = open(
+            &ws,
+            "Reader",
+            r#"codeunit 50102 Reader {
+    procedure RunIt(F: Codeunit Factory; T: Text; D: Record Demo; O: Record Other)
+    begin
+        D.Hook := 1;
+        O.Hook := 2;
+        F.Pick(T).SetRange(Hook, 1);
+        F.Pick(T).Validate(Hook, 1);
+        F.Pick(Missing).Validate(Hook, 1);
+        F.Pick(T).ModifyAll(Hook, 2);
+    end;
+}"#,
+        );
+        let a = "procedure Pick(I: Integer): Record Demo begin end;";
+        let b = "procedure Pick(T: Text): Record Other begin end;";
+        let c = "procedure Pick(I: Integer): Integer begin end;";
+        for (first, second) in [(c, b), (b, c), (a, b), (b, a)] {
+            open(
+                &ws,
+                "Factory",
+                &format!("codeunit 50103 Factory {{ {first} {second} }}"),
+            );
+            assert_eq!(usage_hits(&ws, &reader, 5, 28), [4, 6, 8]);
+            assert_eq!(usage_hits(&ws, &reader, 6, 28), [4, 6, 8]);
+            assert!(usage_hits(&ws, &reader, 7, 34).is_empty());
+            assert_eq!(usage_hits(&ws, &demo, 0, 38), [3]);
+            assert_eq!(usage_hits(&ws, &other, 0, 39), [4, 6, 8]);
+        }
+    }
+
+    #[test]
+    fn only_declared_unambiguous_receivers_can_read_or_write() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Demo",
+            r#"table 50100 Demo {
+    fields { field(1; Hook; Integer) {} }
+    procedure Bad(R: RecordRef)
+    begin
+        Missing.Hook := 9;
+        R.Field(1).Hook := 9;
+        Rec.Hook := 1;
+    end;
+}"#,
+        );
+        let reader = open(
+            &ws,
+            "Reader",
+            r#"codeunit 50102 Reader {
+    procedure Bad(D: Record Demo; d: Record Other)
+    begin
+        D.Hook := 3;
+        Demo.Hook := 4;
+    end;
+    procedure Good(D: Record Demo)
+    begin
+        Message(Format(D.Hook));
+    end;
+}"#,
+        );
+        open(
+            &ws,
+            "Other",
+            "table 50101 Other { fields { field(1; Hook; Integer) {} } }",
+        );
+        assert_eq!(usage_hits(&ws, &reader, 8, 26), [6]);
+        assert_eq!(usage_hits(&ws, &table, 1, 23), [6]);
+        assert!(usage_hits(&ws, &reader, 3, 11).is_empty());
+        assert!(usage_hits(&ws, &reader, 4, 14).is_empty());
+    }
+
+    #[test]
+    fn page_source_keywords_bind_but_custom_calls_do_not() {
+        for field in ["Code", "Type", "Value", "Date"] {
+            let ws = Workspace::new();
+            open(
+                &ws,
+                "Demo",
+                &format!("table 50100 Demo {{ fields {{ field(1; {field}; Integer) {{}} }} }}"),
+            );
+            let page = open(
+                &ws,
+                "Page",
+                &format!(
+                    r#"page 50101 DemoPage {{
+    SourceTable = Demo;
+    layout {{ area(Content) {{
+        field(MyControl; Rec.{field}) {{}}
+    }} }}
+    procedure Validate(A: Integer; B: Integer; C: Integer) begin end;
+    procedure RunIt()
+    var
+        {field}: Integer;
+    begin
+        Rec.{field} := 1;
+        Validate({field}, 1, 2);
+        Rec.Validate({field}, 1, 2);
+        SetRange({field}, 1);
+    end;
+    procedure SetRange(A: Integer; B: Integer) begin end;
+}}"#
+                ),
+            );
+            assert_eq!(usage_hits(&ws, &page, 3, 30), [10], "{field}");
+            assert!(usage_hits(&ws, &page, 11, 18).is_empty());
+            assert!(usage_hits(&ws, &page, 12, 22).is_empty());
+            assert!(usage_hits(&ws, &page, 13, 18).is_empty());
+        }
+    }
+
+    #[test]
+    fn usage_selects_only_its_record_and_follows_unsaved_edits() {
+        let ws = Workspace::new();
+        let source = |table: &str| {
+            format!(
+                r#"codeunit 50102 Reader {{
+    procedure ReadIt()
+    var
+        D: Record {table};
+    begin
+        Message('🚚'); Message(D."Route Code");
+        D.SetRange("Route Code", 'AIR');
+    end;
+}}"#
+            )
+        };
+        let reader = open(&ws, "Reader", &source("Demo"));
+        let query = |line, character| {
+            find_implementations(&ws, &reader, Position { line, character })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|l| (l.uri, l.range))
+                .collect::<Vec<_>>()
+        };
+        for (id, name) in [(50100, "Demo"), (50101, "Other")] {
+            ws.file_index.add_file(
+                format!("/proj/{name}.al").into(),
+                format!(
+                    r#"table {id} {name} {{ fields {{ field(1; "Route Code"; Code[20]) {{}} }} }}"#
+                ),
+            );
+        }
+        let writer = open(
+            &ws,
+            "Writer",
+            r#"codeunit 50103 Writer {
+    procedure WriteIt(D: Record Demo; O: Record Other)
+    begin
+        Message('🚚'); D."Route Code" := 'A';
+        O."Route Code" := 'B';
+        D.Validate("Route Code", 'C');
+    end;
+}"#,
+        );
+        let hit = |line, character| {
+            (
+                writer.clone(),
+                Range {
+                    start: Position { line, character },
+                    end: Position {
+                        line,
+                        character: character + 12,
+                    },
+                },
+            )
+        };
+        let demo = [hit(3, 25), hit(5, 19)];
+        for col in [33, 39, 44] {
+            assert_eq!(query(5, col), demo);
+        }
+        assert_eq!(query(6, 23), demo);
+        for col in [31, 32, 45, 46] {
+            assert!(query(5, col).is_empty(), "column {col}");
+        }
+        open(&ws, "Reader", &source("Other"));
+        assert_eq!(query(5, 39), [hit(4, 10)]);
+        open(&ws, "Writer", "codeunit 50103 Writer {}");
+        assert!(query(5, 39).is_empty());
+    }
+
+    #[test]
+    fn record_usage_requires_a_unique_field_even_with_a_matching_interface() {
+        let ws = Workspace::new();
+        let table = open(
+            &ws,
+            "Table",
+            r#"table 50100 Demo {
+    fields { field(1; Hook; Integer) {} }
+    procedure CheckIt()
+    begin
+        Message(Format(Rec.Hook));
+        Rec.Hook := 1;
+    end;
+}"#,
+        );
+        open(&ws, "Hook", "interface Hook {}");
+        open(&ws, "Impl", "codeunit 50103 Impl implements Hook {}");
+        let reader = open(
+            &ws,
+            "Reader",
+            r#"codeunit 50104 Reader {
+    procedure CheckIt(R: RecordRef; D: Record Demo)
+    begin
+        Missing.Hook := 1;
+        R.Field(1).Hook := 2;
+        D.Hook(); // D.Hook
+        D.Hook := 3;
+    end;
+}"#,
+        );
+        let hits = |uri: &Url, line, character| {
+            find_implementations(&ws, uri, Position { line, character }).unwrap_or_default()
+        };
+        for (line, col) in [(3, 17), (4, 20), (5, 11), (5, 24)] {
+            assert!(hits(&reader, line, col).is_empty(), "line {line}");
+        }
+        let rec = || hits(&table, 4, 29);
+        let direct = || hits(&reader, 6, 11);
+        let page = open(
+            &ws,
+            "Page",
+            r#"page 50106 DemoPage {
+    SourceTable = Demo;
+    trigger OnOpenPage()
+    begin
+        Missing.Validate(Hook, 1);
+        Message(Format(Rec.Hook));
+    end;
+}"#,
+        );
+        assert!(hits(&page, 4, 26).is_empty());
+        for result in [rec(), direct(), hits(&page, 5, 29)] {
+            assert_eq!(result.len(), 2);
+            assert_eq!(result[0].uri, reader);
+            assert_eq!(result[0].range.start.line, 6);
+            assert_eq!(result[1].uri, table);
+            assert_eq!(result[1].range.start.line, 5);
+        }
+        for conflict in [
+            "tableextension 50105 Extra extends Demo { fields { field(50105; Hook; Integer) {} } }",
+            "table 50105 Demo { fields { field(1; Hook; Integer) {} } }",
+        ] {
+            open(&ws, "Conflict", conflict);
+            assert!(rec().is_empty());
+            assert!(direct().is_empty());
+        }
     }
 
     #[test]

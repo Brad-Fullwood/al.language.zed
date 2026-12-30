@@ -223,16 +223,18 @@ predicates in typed AL and rejects predicates using `in`.
 
 In strict mode, an Integer parameter can use `in` with non-overlapping literal values
 and ascending ranges, as in `exit(Quantity in [2..5, 10]);`. A Boolean
-procedure can join two tests with `and` or `or` in an `exit` or an `if` condition
-when each test has its own parentheses. For example, with Integer parameters:
+procedure can join two to eight tests in an `exit` or an `if` condition.
+Put each test in parentheses and use either `and` throughout or `or`
+throughout. Strict mode rejects nested groups and mixed connectors.
+For example, with Integer parameters:
 
 ```al
-exit((Qty > 0) and (Qty <= Available));
+exit((Qty > 0) and (Qty <= Available) and (Status in [1,3..5]));
 exit((Status in [1,3..5]) or (Status = Override));
 ```
 
-Use one expression per procedure exit. Strict mode rejects ungrouped
-operands and chains of three or more tests.
+With Decimal parameters, use comparisons such as
+`if (Price < 0.01) or (Price > Limit) or (Limit <= 0) then exit(false);`.
 
 Strict mode also compiles explicit calls to unique `local` numeric procedures
 in the same codeunit. For example, `Round(Net(Amount, Discount) + Tax(Net(Amount, Discount)), 0.01)`
