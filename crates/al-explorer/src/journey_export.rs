@@ -143,12 +143,20 @@ fn report_path(output: &Path, boundary: &Url) -> Result<(PathBuf, Vec<Url>), &'s
     let invalid = "--output needs a new report filename";
     let name = output.file_name().ok_or(invalid)?;
     let parent = output.parent().ok_or(invalid)?;
-    if output.as_os_str() != parent.join(name).as_os_str()
+    // Path::file_name normalises trailing separators and "/.". Check only
+    // the final spelling so platform separators and interior "." still work.
+    if !output
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(name.as_encoded_bytes())
+        || name.eq_ignore_ascii_case("app.json")
         || output
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("al"))
     {
-        return Err("Choose a report filename for --output, not a directory or AL source");
+        return Err(
+            "Choose a report filename for --output, not a directory, app.json or AL source",
+        );
     }
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")

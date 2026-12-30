@@ -1166,6 +1166,51 @@ fn output_from_use_rebases_every_link_and_preserves_stdout() {
 }
 
 #[test]
+fn output_accepts_normalised_parents_but_requires_a_report_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reports = root.join("Reports");
+    std::fs::create_dir(&reports).unwrap();
+    std::fs::copy(DEMO, root.join("Table.al")).unwrap();
+    let run = |path: &str| {
+        journey_in(
+            root,
+            &["Table.al", "8", "18"],
+            &["--markdown", "--output", path],
+        )
+    };
+    for path in [
+        "Reports/app.json",
+        "Reports/App.JSON",
+        "Reports/new.md/",
+        "Reports/new.md/.",
+    ] {
+        let result = run(path);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{path}: {result:?}"
+        );
+        assert_eq!(std::fs::read_dir(&reports).unwrap().count(), 0);
+    }
+    for path in [
+        "Reports//first.md",
+        "Reports/./second.md",
+        "Reports/third.md",
+    ] {
+        let result = run(path);
+        assert!(
+            result.status.success() && result.stdout.is_empty(),
+            "{path}: {result:?}"
+        );
+        assert!(
+            std::fs::read_to_string(root.join(path))
+                .unwrap()
+                .contains("./../Table.al#L8C18")
+        );
+    }
+}
+
+#[test]
 fn output_requires_a_document_and_a_new_in_project_destination() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

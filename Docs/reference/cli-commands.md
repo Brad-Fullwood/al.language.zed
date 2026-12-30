@@ -357,8 +357,8 @@ Choose one export format. Use `--output PATH` to create a new report in an
 existing directory in the declaration project. Relative paths start at the
 working directory. The CLI links sources from the report directory and leaves
 stdout empty on success. It refuses existing files, symlinks at the destination,
-AL filenames, nested app projects and ambiguous directory aliases. Use the
-real directory path. JSON and compact output cannot be saved this way.
+AL filenames, `app.json` in any letter case, nested app projects and ambiguous
+directory aliases. Use the real directory path. JSON and compact output cannot be saved this way.
 
 ```sh
 al-explorer field-journey src/Writer.al 5 11 --source-dir src --html --output "Reports/Route #1.html"
