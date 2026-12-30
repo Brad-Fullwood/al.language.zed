@@ -1092,6 +1092,67 @@ async fn reindex_rechecks_closed_callers_against_disk_then_dirty_text() {
     client.shutdown().await;
 }
 
+/// Zed can restore an unsaved buffer at version zero after other tabs and
+/// their diagnostics are already visible. No didChange or didSave follows.
+#[tokio::test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
+async fn restoring_and_discarding_a_dirty_tab_rechecks_unopened_callers() {
+    let root = project();
+    replace(root.path(), SOURCE, CLEAN);
+    replace(
+        root.path(),
+        OTHER,
+        "codeunit 50110 Totals\n{
+    procedure Total(): Integer
+    var
+        Api: Codeunit Main;
+    begin
+        MissingMethod();
+        exit(Api.Amount());
+    end;
+}\n",
+    );
+    let mut client = compiler_client(root.path(), "continuous").await;
+    let mut problems = Problems::default();
+    let caller = client.file_uri(OTHER);
+    problems
+        .until(&mut client, "disk", Duration::from_secs(90), |p| {
+            p.compiler_reports(&caller, 0)
+        })
+        .await;
+
+    let restored = CLEAN.replace("Amount()", "Price()");
+    assert_eq!(client.open_file_no_wait(SOURCE, &restored).await, 0);
+    let tab = client.file_uri(SOURCE);
+    problems
+        .until(&mut client, "restore", Duration::from_secs(15), |p| {
+            assert!(p.has(&caller, None, "AL0118", 1), "{p:?}");
+            p.has(&tab, Some(0), "syntax", 0) && p.compiler_reports(&caller, 1)
+        })
+        .await;
+    assert!(
+        problems.0[&caller].1.iter().any(|d| {
+            d["code"] == "AL0132"
+                && d["message"].as_str().unwrap().contains("Amount")
+                && d["range"]
+                    == json!({
+                        "start": {"line": 7, "character": 17},
+                        "end": {"line": 7, "character": 23}
+                    })
+        }),
+        "{problems:?}"
+    );
+    client.close_file(SOURCE).await;
+    problems
+        .until(&mut client, "discard", Duration::from_secs(15), |p| {
+            assert!(p.has(&caller, None, "AL0118", 1), "{p:?}");
+            p.compiler_reports(&caller, 0)
+        })
+        .await;
+    assert_eq!(fs::read_to_string(root.path().join(SOURCE)).unwrap(), CLEAN);
+    client.shutdown().await;
+}
+
 /// A renamed public procedure must invalidate its callers before the developer
 /// saves or opens those files. Keep an independent error visible throughout.
 #[tokio::test]

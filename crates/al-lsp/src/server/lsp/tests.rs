@@ -679,6 +679,77 @@ mod project_semantic_schedule_tests {
     use super::*;
     use std::time::Duration;
 
+    #[tokio::test(start_paused = true)]
+    async fn only_changed_tabs_after_startup_queue_a_continuous_project_check() {
+        use al_project::config::{DiagnosticsScope::*, DiagnosticsTrigger::*};
+        let compiler = if cfg!(feature = "semantic") {
+            ProjectPass::Idle
+        } else {
+            ProjectPass::Native
+        };
+        for (ready, dirty, scope, trigger, enabled, expected) in [
+            (true, true, Project, Continuous, true, Some(compiler)),
+            (true, false, Project, Continuous, true, None),
+            (false, true, Project, Continuous, true, None),
+            (true, true, Project, OnSave, true, None),
+            (true, true, OpenFiles, Continuous, true, None),
+            (
+                true,
+                true,
+                Project,
+                Continuous,
+                false,
+                Some(ProjectPass::Native),
+            ),
+        ] {
+            let (service, _socket) = LspService::new(AlLsp::new);
+            let server = service.inner();
+            let _running = server.project_semantic_running.lock().await;
+            let uri = Url::parse("file:///project/Api.Codeunit.al").unwrap();
+            let source = "codeunit 50100 Api { procedure Amount() begin end; }";
+            server
+                .workspace
+                .file_index
+                .add_file(uri.to_file_path().unwrap(), source.to_owned());
+            if ready {
+                server
+                    .workspace_init_state
+                    .send_replace(WorkspaceInitState::Ready);
+            }
+            {
+                let mut config = server.workspace.config.write().await;
+                config.diagnostics_scope = scope;
+                config.diagnostics_trigger = trigger;
+                config.enable_code_analysis = enabled;
+                config.background_code_analysis = enabled;
+            }
+            let text = if dirty {
+                source.replace("Amount", "Price")
+            } else {
+                source.to_owned()
+            };
+            server
+                .did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem::new(uri, "al".into(), 0, text),
+                })
+                .await;
+            let pass = server
+                .project_semantic_task
+                .lock()
+                .await
+                .take()
+                .map(|task| {
+                    task.handle.abort();
+                    task.pass
+                });
+            assert_eq!(
+                pass, expected,
+                "ready={ready}, dirty={dirty}, {scope:?}, {trigger:?}, enabled={enabled}"
+            );
+            server.session.cancel();
+        }
+    }
+
     #[tokio::test]
     async fn save_all_can_accept_more_files_than_transport_slots_while_lint_is_blocked() {
         let (service, _socket) = LspService::new(AlLsp::new);

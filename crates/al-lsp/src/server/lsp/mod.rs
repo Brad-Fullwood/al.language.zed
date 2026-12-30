@@ -306,6 +306,29 @@ enum ProjectChange {
     Save(Url, Arc<String>, i32),
 }
 
+fn project_edit(
+    config: &al_project::config::AlConfig,
+    uri: &Url,
+    scope: al_syntax::parser::EditScope,
+) -> Option<ProjectChange> {
+    if config.diagnostics_trigger != al_project::config::DiagnosticsTrigger::Continuous
+        || config.diagnostics_scope != al_project::config::DiagnosticsScope::Project
+    {
+        return None;
+    }
+    // The Microsoft analyzers have a document pass. Custom analyzers may
+    // also report a changed call in another file when declarations are stable.
+    let compiler = cfg!(feature = "semantic")
+        && diagnostics::project_analysis_enabled(config)
+        && (scope == al_syntax::parser::EditScope::Declarations
+            || config
+                .code_analyzers
+                .iter()
+                .any(|analyzer| !al_project::analyzers::is_builtin_analyzer(analyzer)))
+        && is_project_source(uri);
+    Some(ProjectChange::Edit { compiler })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProjectPass {
     Native,
@@ -2120,12 +2143,28 @@ impl LanguageServer for AlLsp {
             // A saved tab normally has an exact parse in the file index.
             // The disk can change before the watcher batch reaches us, and
             // a client may also restore an unsaved buffer on first open.
-            let reused = uri.to_file_path().is_ok_and(|path| {
-                let index = &self.workspace.file_index;
-                !al_workspace::is_virtual_package_file(&path)
-                    && index.holds_text(&path, &text)
-                    && al_workspace::reuse_indexed_parse(&self.workspace, index, &uri, &path)
+            let index = &self.workspace.file_index;
+            let indexed = uri.to_file_path().ok().filter(|path| {
+                !al_workspace::is_virtual_package_file(path) && index.holds_text(path, &text)
             });
+            let reused = indexed.as_deref().is_some_and(|path| {
+                al_workspace::reuse_indexed_parse(&self.workspace, index, &uri, path)
+            });
+            // Restoring a dirty tab can be the only notification for a
+            // changed declaration. Before Ready the startup pass already
+            // reads that buffer. A missing cached tree alone is not an edit.
+            let project = if indexed.is_none()
+                && matches!(
+                    *self.workspace_init_state.borrow(),
+                    WorkspaceInitState::Ready
+                )
+                && is_project_source(&uri)
+            {
+                let config = self.workspace.config.read().await;
+                project_edit(&config, &uri, al_syntax::parser::EditScope::Declarations)
+            } else {
+                None
+            };
             {
                 let mut opened = self
                     .opened_unlike_index
@@ -2133,7 +2172,7 @@ impl LanguageServer for AlLsp {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // A superseded close can leave a matching unsaved overlay in
                 // the index. It is not evidence of the last saved content.
-                if reused && !superseded_close {
+                if indexed.is_some() && !superseded_close {
                     opened.remove(&uri);
                 } else {
                     opened.insert(uri.clone());
@@ -2151,6 +2190,10 @@ impl LanguageServer for AlLsp {
             self.queue_diagnostics(uri, Some((text, version, diagnostics::FileTrigger::Open)))
                 .await;
             drop(generation);
+            if let Some(change) = project {
+                self.queue_project_check(PROJECT_EDIT_DEBOUNCE, change)
+                    .await;
+            }
         } else {
             drop(generation);
             tracing::error!(uri = %uri, "did_open document disappeared before diagnostics snapshot");
@@ -2250,32 +2293,19 @@ impl LanguageServer for AlLsp {
                 };
                 // Only schedule per-keystroke diagnostics when trigger is Continuous.
                 // In OnSave mode, diagnostics are deferred to did_save to avoid per-keystroke work.
-                let (trigger, scope, batch) = {
+                let (trigger, project) = {
                     let config = self.workspace.config.read().await;
                     (
                         config.diagnostics_trigger,
-                        config.diagnostics_scope,
-                        // The Microsoft analyzers have a document pass.
-                        // Custom analyzers may also report a changed call
-                        // in another file when declarations are stable.
-                        diagnostics::project_analysis_enabled(&config)
-                            && (edit_scope == al_syntax::parser::EditScope::Declarations
-                                || config.code_analyzers.iter().any(|analyzer| {
-                                    !al_project::analyzers::is_builtin_analyzer(analyzer)
-                                })),
+                        project_edit(&config, &uri, edit_scope),
                     )
                 };
                 drop(generation);
                 if trigger == al_project::config::DiagnosticsTrigger::Continuous {
-                    self.schedule_diagnostics(uri.clone()).await;
-                    if scope == al_project::config::DiagnosticsScope::Project {
-                        let compiler =
-                            cfg!(feature = "semantic") && batch && is_project_source(&uri);
-                        self.queue_project_check(
-                            PROJECT_EDIT_DEBOUNCE,
-                            ProjectChange::Edit { compiler },
-                        )
-                        .await;
+                    self.schedule_diagnostics(uri).await;
+                    if let Some(change) = project {
+                        self.queue_project_check(PROJECT_EDIT_DEBOUNCE, change)
+                            .await;
                     }
                 } else {
                     // Cancel any lingering debounced task for THIS document from
