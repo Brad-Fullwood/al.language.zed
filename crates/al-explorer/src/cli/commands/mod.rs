@@ -376,6 +376,22 @@ pub fn collect_al_files(dir: &std::path::Path) -> Result<Vec<PathBuf>, String> {
     collect_al_files_for_extension(dir, "al")
 }
 
+fn should_visit_source_directory(
+    name: &std::ffi::OsStr,
+    path: &std::path::Path,
+) -> Result<bool, String> {
+    if name.as_encoded_bytes().starts_with(b".") || name == "target" || name == "node_modules" {
+        return Ok(false);
+    }
+    if name.to_str().is_none() {
+        return Err(format!(
+            "source directory has a non-Unicode name: {}",
+            path.display()
+        ));
+    }
+    Ok(true)
+}
+
 fn collect_al_files_for_extension(
     dir: &std::path::Path,
     extension: &str,
@@ -403,20 +419,9 @@ fn collect_al_files_for_extension(
             // Match the workspace file index. Following links can reformat a
             // file twice, leave this project or fail on a dangling shortcut.
             if file_type.is_dir() {
-                let name = entry.file_name();
-                if name.as_encoded_bytes().starts_with(b".")
-                    || name == "target"
-                    || name == "node_modules"
-                {
-                    continue;
+                if should_visit_source_directory(&entry.file_name(), &path)? {
+                    stack.push(path);
                 }
-                if name.to_str().is_none() {
-                    return Err(format!(
-                        "source directory has a non-Unicode name: {}",
-                        path.display()
-                    ));
-                }
-                stack.push(path);
             } else if file_type.is_file()
                 && path
                     .extension()
@@ -1143,6 +1148,27 @@ mod path_tests {
     use super::absolutize_path;
     use super::response_contract::validate;
 
+    #[test]
+    fn collect_al_files_skips_hidden_directories_but_includes_hidden_files() {
+        let root = tempfile::tempdir().unwrap();
+        let hidden = root.path().join(".old");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("Nested.al"), "").unwrap();
+        let source = root.path().join(".Included.al");
+        std::fs::write(&source, "").unwrap();
+        assert_eq!(
+            super::collect_al_files(root.path()).unwrap(),
+            std::slice::from_ref(&source)
+        );
+
+        let visible = root.path().join("old");
+        std::fs::rename(hidden, &visible).unwrap();
+        assert_eq!(
+            super::collect_al_files(root.path()).unwrap(),
+            [source, visible.join("Nested.al")]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn collect_al_files_skips_hidden_directories_before_unicode_validation() {
@@ -1150,22 +1176,36 @@ mod path_tests {
         use std::os::unix::ffi::OsStrExt;
 
         let root = tempfile::tempdir().unwrap();
-        let hidden = root.path().join(OsStr::from_bytes(b".\xfeold"));
-        std::fs::create_dir(&hidden).unwrap();
-        std::fs::write(hidden.join("Ignored.al"), "").unwrap();
-        let source = root.path().join(".Included.al");
-        std::fs::write(&source, "").unwrap();
-        assert_eq!(super::collect_al_files(root.path()).unwrap(), [source]);
-
-        let visible = root.path().join(OsStr::from_bytes(b"\xfeold"));
-        std::fs::rename(hidden, &visible).unwrap();
-        assert_eq!(
-            super::collect_al_files(root.path()).unwrap_err(),
-            format!(
-                "source directory has a non-Unicode name: {}",
-                visible.display()
-            )
+        let hidden_name = OsStr::from_bytes(b".\xfeold");
+        let visible_name = OsStr::from_bytes(b"\xfeold");
+        let hidden = root.path().join(hidden_name);
+        let visible = root.path().join(visible_name);
+        let error = format!(
+            "source directory has a non-Unicode name: {}",
+            visible.display()
         );
+        assert!(!super::should_visit_source_directory(hidden_name, &hidden).unwrap());
+        assert_eq!(
+            super::should_visit_source_directory(visible_name, &visible).unwrap_err(),
+            error
+        );
+
+        // Some filesystems (including APFS) reject these bytes before traversal.
+        // Try each name independently so one rejection cannot hide the other.
+        for path in [&hidden, &visible] {
+            match std::fs::create_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => continue,
+                Err(e) => panic!("Cannot create {}: {e}", path.display()),
+            }
+            std::fs::write(path.join("Nested.al"), "").unwrap();
+            let files = super::collect_al_files(root.path());
+            if path == &hidden {
+                assert!(files.unwrap().is_empty());
+            } else {
+                assert_eq!(files.unwrap_err(), error);
+            }
+        }
     }
 
     #[test]
