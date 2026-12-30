@@ -205,7 +205,8 @@ pub fn run(cli: Cli) -> ExitCode {
             line,
             col,
             sources,
-        } => commands::journey::run(&file, line, col, &sources, cli.json, export),
+            source_dirs,
+        } => commands::journey::run(&file, line, col, sources, &source_dirs, cli.json, export),
         Commands::References { file, line, col } => {
             lsp::cmd_position_query("references", &file, line, col, cli.json)
         }

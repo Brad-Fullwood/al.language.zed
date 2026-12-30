@@ -302,7 +302,7 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 | `graph` | `--format json\|dot\|summary` (summary, the default, prints node and edge counts), global `--scope workspace\|packages\|all` | Insight graph export. The daemon exports every loaded package by default, and an explicit scope over 50000 nodes plus edges is refused with an error that names the size and the cap. Without `--scope`, a graph over the cap falls back to scope workspace, prints one stderr line with the counts and exits 0. An explicit `--scope all` over the cap keeps the error and exit 1. `--scope workspace` keeps the workspace's objects and the nodes one edge away |
 | `insight-stats` | | Node/edge counts |
 | `impact <symbol>` | `--table` | Who consumes this symbol/table |
-| `field-journey <file> <line> <col> [sources]...` | `--json`, `--compact`, `--markdown`, `--svg`, `--html` | [Trace one declared table field](#field-journey) in the supplied files offline |
+| `field-journey <file> <line> <col> [sources]...` | `--source-dir DIR` (repeatable), `--json`, `--compact`, `--markdown`, `--svg`, `--html` | [Trace one declared table field](#field-journey) offline |
 | `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery. `--table` alone gives the events the table publishes and the events with a `var` record of it, and with `--object` it keeps only the events with such a record. `--field` keeps events with a `var` record whose table has the field: the `--table` when one is given (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
 | `metrics <file>` or `metrics --all` | `--threshold-cyclomatic N --threshold-cognitive N` | Complexity |
 | `dead-code` | | Unused procedures/fields/subscribers (with confidence). Exit 1 on a medium or high confidence finding, exit 0 when all findings are low |
@@ -323,15 +323,30 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 
 Select the field name in its table declaration or at an unambiguous use
 such as an assignment, a `Validate` argument or a `Rec` reference. Use a
-1-based line and 1-based UTF-16 column. Append the other AL files to search,
-including the declaration if it is in another file. The graph always starts
-at the declaration. From the repository
-root, trace `"Route Code"` in the [dispatch fixture](../../crates/al-explorer/tests/fixtures/Dispatch.al):
+1-based line and 1-based UTF-16 column. By default only the selected file
+is searched. Append individual files or repeat `--source-dir DIR` to search
+folders recursively. Include the declaration when starting from a use.
+The graph always starts at the declaration.
+
+From the repository root, trace `"Route Code"` in the [dispatch fixture](../../crates/al-explorer/tests/fixtures/Dispatch.al):
 
 ```sh
 al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18
 al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 29 31 --compact
 ```
+
+To include a local app and a shared folder, run this from the app root.
+Use `--source-dir .` on its own to search just the app tree.
+
+```sh
+al-explorer field-journey src/Dispatch.al 8 18 --source-dir . --source-dir ../Shared --json
+```
+
+The selected file and any listed files are included even outside those
+folders. Each folder adds sorted `.al` files (any letter case), skipping
+child symlinks, hidden directories, `target` and `node_modules`. Overlapping
+paths count once, with explicit files taking precedence for export links.
+A missing or unreadable folder stops the command.
 
 The scan runs without a daemon or tenant. It reports assignments, writes via
 `Validate` and `ModifyAll`, reads and uncertain uses. It omits unresolved

@@ -1,4 +1,4 @@
-use super::{json_text, report_error, terminal_lines, terminal_text};
+use super::{collect_al_files, json_text, report_error, terminal_lines, terminal_text};
 use crate::cli::JourneyExport;
 use crate::journey_export::{self, Format};
 use al_analysis::queries::references::journey::field_journey;
@@ -9,7 +9,8 @@ pub fn run(
     file: &Path,
     line: u32,
     col: u32,
-    sources: &[PathBuf],
+    mut sources: Vec<PathBuf>,
+    source_dirs: &[PathBuf],
     json: bool,
     export: JourneyExport,
 ) -> ExitCode {
@@ -28,7 +29,14 @@ pub fn run(
             true,
         );
     }
-    let result = match field_journey(file, line, col, sources) {
+    // field_journey keeps the first spelling of each path for export links.
+    for dir in source_dirs {
+        match collect_al_files(dir) {
+            Ok(files) => sources.extend(files),
+            Err(error) => return report_error(&error, json),
+        }
+    }
+    let result = match field_journey(file, line, col, &sources) {
         Ok(result) => result,
         Err(error) => return report_error(&error, json),
     };

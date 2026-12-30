@@ -42,6 +42,16 @@ fn dispatch_uses_match_the_declaration() {
     }
 }
 
+fn journey_in(root: &Path, args: &[&str], format: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .current_dir(root)
+        .arg("field-journey")
+        .args(args)
+        .args(format)
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn cross_file_use_keeps_declaration_spelling_and_export_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -65,21 +75,18 @@ fn cross_file_use_keeps_declaration_spelling_and_export_directory() {
     );
     std::fs::write(dir.path().join(usage), source).unwrap();
     let column = (prefix.encode_utf16().count() + 1).to_string();
-    let query = |args: &[&str], format: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_al-explorer"))
-            .current_dir(dir.path())
-            .arg("field-journey")
-            .args(args)
-            .args(format)
-            .output()
-            .unwrap()
-    };
+    let query = |args: &[&str], format: &[&str]| journey_in(dir.path(), args, format);
+    let missing = query(&[usage, "4", &column], &["--json"]);
+    assert!(!missing.status.success(), "{missing:?}");
     for format in FORMATS {
         let declaration = query(&[table, "2", "42", usage], format);
         assert!(declaration.status.success(), "{declaration:?}");
         let selected = query(&[usage, "4", &column, table], format);
         assert!(selected.status.success(), "{selected:?}");
         assert_eq!(selected.stdout, declaration.stdout, "{format:?}");
+        let discovered = query(&[usage, "4", &column, "--source-dir", "Tables"], format);
+        assert!(discovered.status.success(), "{discovered:?}");
+        assert_eq!(discovered.stdout, declaration.stdout, "{format:?}");
         if *format == ["--json"] {
             let json: Value = serde_json::from_slice(&selected.stdout).unwrap();
             assert_eq!(json["field"], "Qty");
@@ -651,6 +658,145 @@ fn write_extra_reference(extra: &Path) {
 }"#,
     )
     .unwrap();
+}
+
+#[test]
+fn source_dirs_match_explicit_files_across_overlapping_trees() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let table = "App/Tables/Dispatch.AL";
+    let writer = "Other/Nested/Extra #1.aL";
+    for name in [
+        "App/Tables",
+        "Other/Nested",
+        "Other/.cache",
+        "Other/target",
+        "Other/node_modules",
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::copy(DEMO, root.join(table)).unwrap();
+    write_extra_reference(&root.join(writer));
+    std::fs::write(
+        root.join("Card.al"),
+        r#"page 50213 Card {
+        SourceTable = "Demo Dispatch";
+        layout { area(Content) { field(Route; Rec."Route Code") {} } }
+    }"#,
+    )
+    .unwrap();
+    // Each accidental inclusion would make the declaration ambiguous.
+    for name in [
+        "Duplicate.al",
+        "Other/.cache/X.al",
+        "Other/target/X.al",
+        "Other/node_modules/X.al",
+        "Other/X.al.bak",
+    ] {
+        std::fs::copy(DEMO, root.join(name)).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../Duplicate.al", root.join("Other/Link.al")).unwrap();
+        std::fs::create_dir(root.join("Outside")).unwrap();
+        std::fs::copy(DEMO, root.join("Outside/Other.al")).unwrap();
+        std::os::unix::fs::symlink("../Outside", root.join("Other/Linked")).unwrap();
+    }
+    let explicit = [table, "8", "18", writer, "Card.al"];
+    let folders = [
+        writer,
+        "5",
+        "11",
+        "Card.al",
+        "--source-dir",
+        "App",
+        "--source-dir",
+        "Other",
+        "--source-dir",
+        "App/Tables",
+    ];
+    for format in FORMATS {
+        let expected = journey_in(root, &explicit, format);
+        assert!(expected.status.success(), "{expected:?}");
+        let actual = journey_in(root, &folders, format);
+        assert!(actual.status.success(), "{actual:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{format:?}");
+        if *format == ["--json"] {
+            let graph: Value = serde_json::from_slice(&actual.stdout).unwrap();
+            assert_eq!(graph["sites"].as_array().unwrap().len(), 8, "{graph}");
+        }
+        if *format == ["--html"] {
+            let html = String::from_utf8(actual.stdout).unwrap();
+            assert!(html.contains("Other/Nested/Extra%20%231.aL#L5C11"));
+        }
+    }
+    let declaration = journey_in(
+        root,
+        &[
+            table,
+            "8",
+            "18",
+            "--source-dir",
+            "App",
+            "--source-dir",
+            "Other",
+        ],
+        &["--json"],
+    );
+    let expected = journey_in(root, &[table, "8", "18", writer], &["--json"]);
+    assert!(declaration.status.success(), "{declaration:?}");
+    assert_eq!(declaration.stdout, expected.stdout);
+}
+
+#[test]
+fn source_dir_errors_preserve_offline_and_output_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::copy(DEMO, root.join("Dispatch.al")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let query = |path: &str, flags: &[&str]| {
+        journey_in(
+            root,
+            &["Dispatch.al", "8", "18", "--source-dir", path],
+            flags,
+        )
+    };
+    let error = |output: Output| {
+        assert!(!output.status.success(), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["error"].as_str().unwrap().to_owned()
+    };
+    for path in ["missing", "Dispatch.al"] {
+        let message = error(query(path, &["--compact"]));
+        assert!(
+            message.contains(&format!("cannot read source directory '{path}'")),
+            "{message}"
+        );
+        let plain = query(path, &["--markdown"]);
+        assert!(!plain.status.success() && plain.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&plain.stderr).contains(&message));
+    }
+    assert!(error(query("missing", &["--ask-tenant", "--json"])).contains("runs offline"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("src");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&path).is_err() {
+            assert!(
+                error(query("src", &["--json"])).contains("cannot read source directory 'src'")
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let bad = root.join("src/Bad.al");
+    std::fs::write(&bad, [0xff, 0x80, 0x80]).unwrap();
+    assert!(error(query("src", &["--json"])).contains("Bad.al"));
+    std::fs::copy(DEMO, bad).unwrap();
+    assert_eq!(
+        error(query("src", &["--json"])),
+        "Ambiguous or missing table Demo Dispatch"
+    );
 }
 
 #[test]
