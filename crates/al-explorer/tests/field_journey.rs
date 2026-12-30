@@ -1329,3 +1329,173 @@ fn output_refuses_symlink_destinations_and_resolves_source_aliases() {
     let svg = std::fs::read_to_string(root.join("Reports/new.svg")).unwrap();
     assert_eq!(svg.matches("./../Table.al#L").count(), 7);
 }
+
+#[test]
+fn dispatch_callers_are_separate_and_link_the_action() {
+    let default: Value = serde_json::from_slice(&run(&["8", "18", "--json"]).stdout).unwrap();
+    assert!(default.get("callers").is_none());
+    let mut graph: Value =
+        serde_json::from_slice(&run(&["17", "21", "--callers", "--compact"]).stdout).unwrap();
+    let calls = graph.as_object_mut().unwrap().remove("callers").unwrap();
+    assert_eq!(graph, default);
+    assert_eq!(calls.as_array().unwrap().len(), 1, "{calls}");
+    let edge = &calls[0];
+    assert_eq!(edge["object"], "page Demo Dispatch Card");
+    assert_eq!(edge["procedure"], "OnAction");
+    assert_eq!(edge["line"], 74);
+    assert_eq!(edge["column"], 29);
+    assert_eq!(edge["writer"]["object"], "codeunit Demo Routing");
+    assert_eq!(edge["writer"]["procedure"], "Book");
+    assert_eq!(edge["writer"]["line"], 15);
+    assert_eq!(edge["writer"]["column"], 15);
+    assert_eq!(reported_file(edge), Path::new(DEMO).canonicalize().unwrap());
+    assert_eq!(reported_file(&edge["writer"]), reported_file(edge));
+    for flag in ["--markdown", "--html", "--svg", ""] {
+        let mut args = vec!["8", "18", "--callers"];
+        if !flag.is_empty() {
+            args.push(flag);
+        }
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+        let doc = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            doc.contains("caller · page Demo Dispatch Card.OnAction → codeunit Demo Routing.Book"),
+            "{doc}"
+        );
+        if flag.is_empty() {
+            assert!(doc.contains("Dispatch.al:74:29"));
+        } else {
+            assert!(source_links(&doc, flag).contains(&"./Dispatch.al#L74C29"));
+        }
+    }
+}
+
+#[test]
+fn only_resolved_calls_to_the_writing_overload_are_included() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("reports")).unwrap();
+    std::fs::write(root.join("app.json"), "{}").unwrap();
+    std::fs::write(root.join("Dispatch.al"), std::fs::read(DEMO).unwrap()).unwrap();
+    std::fs::write(
+        root.join("src/Writers.al"),
+        r#"codeunit 50200 Routes {
+    procedure Save(D: Record "Demo Dispatch")
+    begin
+        D.Validate("Route Code", 'A');
+        D.Validate("Route Code", 'B');
+        Save(D);
+    end;
+    procedure Save() begin end;
+    procedure Batch(D: Record "Demo Dispatch")
+    begin D.ModifyAll("Route Code", 'C'); end;
+    procedure Ambiguous(D: Record "Demo Dispatch")
+    begin D."Route Code" := 'D'; end;
+    procedure Ambiguous(V: Integer) begin end;
+}
+codeunit 50201 Decoy {
+    procedure Save(D: Record "Demo Dispatch") begin end;
+    procedure LocalCall(D: Record "Demo Dispatch") begin Save(D); end;
+}"#,
+    )
+    .unwrap();
+    let prefix = "        /* 🚚 */ Alias.";
+    let source = format!(
+        r#"codeunit 50202 Client {{
+    procedure Go(D: Record "Demo Dispatch")
+    var Alias: Codeunit Routes; Other: Codeunit Decoy; Missing: Codeunit Absent;
+    begin
+{prefix}Save(D);
+        Alias.Batch(D);
+        Alias.Save();
+        Other.Save(D);
+        Missing.Save(D);
+        Alias.Ambiguous(D);
+        Alias.Batch();
+        Save(D);
+        // Alias.Save(D);
+        Message('Alias.Save(D)');
+    end;
+    procedure Wrapper(D: Record "Demo Dispatch") begin Go(D); end;
+    procedure Broken(D: Record "Demo Dispatch")
+    var R: Codeunit Routes; R: Codeunit Decoy;
+    begin R.Save(D); end;
+}}"#
+    );
+    std::fs::write(root.join("src/Call #1.al"), source).unwrap();
+    let args = [
+        "Dispatch.al",
+        "8",
+        "18",
+        "--source-dir",
+        "src",
+        "--callers",
+        "src/Writers.al",
+    ];
+    let output = journey_in(root, &args, &["--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let edges = graph["callers"].as_array().unwrap();
+    let actual: Vec<_> = edges
+        .iter()
+        .map(|e| {
+            (
+                e["procedure"].as_str().unwrap(),
+                e["line"].as_u64().unwrap(),
+                e["writer"]["procedure"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("OnAction", 74, "Book"),
+            ("Go", 5, "Save"),
+            ("Go", 6, "Batch"),
+            ("Save", 6, "Save")
+        ],
+        "{graph}"
+    );
+    let col = prefix.encode_utf16().count() + 1;
+    assert_eq!(edges[1]["column"], col);
+    assert_eq!(
+        reported_file(&edges[1]["writer"]),
+        root.join("src/Writers.al").canonicalize().unwrap()
+    );
+    for flag in ["--markdown", "--html", "--svg"] {
+        let path = format!("reports/test.{}", &flag[2..]);
+        let output = journey_in(root, &args, &[flag, "--output", &path]);
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        let doc = std::fs::read_to_string(root.join(path)).unwrap();
+        assert!(
+            source_links(&doc, flag)
+                .contains(&format!("./../src/Call%20%231.al#L5C{col}").as_str()),
+            "{doc}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_receiver_objects_do_not_choose_the_first_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Dispatch.al"), std::fs::read(DEMO).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("Other.al"),
+        r#"codeunit 50203 "Demo Routing" {
+        procedure Book(D: Record "Demo Dispatch") begin end;
+    }"#,
+    )
+    .unwrap();
+    let output = journey_in(
+        dir.path(),
+        &["Dispatch.al", "8", "18", "Other.al"],
+        &["--callers", "--json"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(graph["callers"], serde_json::json!([]));
+}

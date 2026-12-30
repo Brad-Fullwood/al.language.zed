@@ -302,7 +302,7 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 | `graph` | `--format json\|dot\|summary` (summary, the default, prints node and edge counts), global `--scope workspace\|packages\|all` | Insight graph export. The daemon exports every loaded package by default, and an explicit scope over 50000 nodes plus edges is refused with an error that names the size and the cap. Without `--scope`, a graph over the cap falls back to scope workspace, prints one stderr line with the counts and exits 0. An explicit `--scope all` over the cap keeps the error and exit 1. `--scope workspace` keeps the workspace's objects and the nodes one edge away |
 | `insight-stats` | | Node/edge counts |
 | `impact <symbol>` | `--table` | Who consumes this symbol/table |
-| `field-journey <file> <line> <col> [sources]...` | `--source-dir DIR` (repeatable), `--json`, `--compact`, `--markdown`, `--svg`, `--html`, `--output PATH` | [Trace one declared table field](#field-journey) offline |
+| `field-journey <file> <line> <col> [sources]...` | `--source-dir DIR` (repeatable), `--callers`, `--json`, `--compact`, `--markdown`, `--svg`, `--html`, `--output PATH` | [Trace one declared table field](#field-journey) offline |
 | `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery. `--table` alone gives the events the table publishes and the events with a `var` record of it, and with `--object` it keeps only the events with such a record. `--field` keeps events with a `var` record whose table has the field: the `--table` when one is given (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
 | `metrics <file>` or `metrics --all` | `--threshold-cyclomatic N --threshold-cognitive N` | Complexity |
 | `dead-code` | | Unused procedures/fields/subscribers (with confidence). Exit 1 on a medium or high confidence finding, exit 0 when all findings are low |
@@ -333,7 +333,17 @@ From the repository root, trace `"Route Code"` in the [dispatch fixture](../../c
 ```sh
 al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18
 al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 29 31 --compact
+al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18 --callers --html
 ```
+
+`--callers` adds direct calls to procedures containing a confirmed write.
+For example, the six field sites stay unchanged and the page trigger
+`OnAction` calls `Demo Routing.Book` at line 74, column 29. The link opens
+the call. The numbers beside the writer locate its declaration. JSON adds
+a separate `callers` array with a nested `writer` for each call. Positions
+are one-based with UTF-16 columns. The scan stops after one hop and skips
+ambiguous calls. It cannot establish which record was passed, whether a
+write ran or whether an event fired.
 
 To include a local app and a shared folder, run this from the app root.
 Use `--source-dir .` on its own to search just the app tree.

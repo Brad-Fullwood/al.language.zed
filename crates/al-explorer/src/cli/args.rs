@@ -62,6 +62,9 @@ pub struct LiveArgs {
 #[derive(clap::Args)]
 #[group(skip)]
 pub struct JourneyExport {
+    /// Include one hop of resolved calls to procedures that write the field
+    #[arg(long)]
+    pub callers: bool,
     /// Markdown with source links
     #[arg(long, group = "journey_format")]
     pub markdown: bool,

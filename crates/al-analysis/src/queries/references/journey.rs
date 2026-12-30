@@ -16,7 +16,7 @@ use al_syntax::{
     IdentifierText,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 use url::Url;
@@ -29,9 +29,37 @@ pub struct Journey {
     pub table: String,
     pub field: String,
     pub sites: Vec<Site>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callers: Option<Vec<Caller>>,
     pub dynamic_lookups: Vec<Lookup>,
     pub limits: &'static str,
 }
+
+#[derive(Serialize)]
+pub struct Caller {
+    pub file: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub object: String,
+    pub procedure: String,
+    pub writer: Writer,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Writer {
+    pub file: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub object: String,
+    pub procedure: String,
+    #[serde(skip)]
+    arity: std::ops::RangeInclusive<usize>,
+    #[serde(skip)]
+    local_owner: Option<usize>,
+}
+
+// A name only narrows the candidates. The resolved declaration is the key.
+type Writers = HashMap<String, HashMap<(Url, u32, u32), Writer>>;
 
 /// File-wide leads, deliberately separate from references to the selected field.
 #[derive(Serialize)]
@@ -61,6 +89,16 @@ pub fn field_journey(
     line: u32,
     column: u32,
     others: &[PathBuf],
+) -> Result<Journey, String> {
+    field_journey_with_callers(file, line, column, others, false)
+}
+
+pub fn field_journey_with_callers(
+    file: &Path,
+    line: u32,
+    column: u32,
+    others: &[PathBuf],
+    include_callers: bool,
 ) -> Result<Journey, String> {
     let position = Position {
         line: line.checked_sub(1).ok_or(SELECT)?,
@@ -114,8 +152,13 @@ pub fn field_journey(
         };
     let declaration_path = files.get(&uri).ok_or(SELECT)?.1.to_owned();
     let mut sites = Vec::new();
+    let mut writers = Writers::new();
+    let mut callers = include_callers.then(Vec::new);
     visit_field_sites(&ws, &uri, start, |site| {
         if let Some(row) = describe(&ws, &site, &files[site.uri].0) {
+            if include_callers && matches!(row.kind, "assignment" | "validate" | "modifyAll") {
+                remember_writer(&ws, &site, &row, (&uri, start), &mut writers);
+            }
             sites.push(row);
         }
     })?;
@@ -124,9 +167,15 @@ pub fn field_journey(
     for (uri, (path, _)) in files {
         let (text, tree) =
             al_source::parsing::get_or_parse(&ws.documents, &uri).ok_or("Missing source")?;
-        let resolver = al_syntax::TypeResolver::new(&tree, &text);
+        let mut ctx = CallContext::new(&ws, &uri, &text, &tree, Position::default());
+        let mut incoming = callers.as_mut().filter(|_| !writers.is_empty());
         al_syntax::walk_tree(tree.root_node(), &mut |node| {
-            if let Some(pos) = record_ref_lookup(node, text.as_bytes(), &resolver) {
+            if let Some(edges) = &mut incoming {
+                if let Some(edge) = caller(&mut ctx, node, &path, &writers) {
+                    edges.push(edge);
+                }
+            }
+            if let Some(pos) = record_ref_lookup(node, text.as_bytes(), &ctx.resolver) {
                 dynamic_lookups.push(Lookup {
                     file: path.clone(),
                     line: pos.line + 1,
@@ -140,8 +189,177 @@ pub fn field_journey(
         table,
         field,
         sites,
+        callers,
         dynamic_lookups,
         limits: "Static sites in supplied files only. RecordRef.Field lookups are file-wide leads with unknown targets. Unresolved references are omitted. Subscriber attributes do not prove execution or order.",
+    })
+}
+
+fn remember_writer(
+    ws: &Workspace,
+    site: &BoundOccurrence<'_>,
+    row: &Site,
+    target: (&Url, Position),
+    writers: &mut Writers,
+) -> Option<()> {
+    use crate::resolution::calls::{is_local, parameter_counts};
+    let node = site
+        .tree
+        .root_node()
+        .descendant_for_byte_range(site.span.start_byte, site.span.end_byte)?;
+    let proc = ancestors(node).find(|n| n.kind() == "procedure_declaration")?;
+    let bytes = site.text.as_bytes();
+    let name = proc.child_by_field_name("name")?;
+    let start = al_syntax::ts_range_to_syntax(&name.range(), bytes).start;
+    let key = (site.uri.clone(), start.line, start.character);
+    let procedure = al_syntax::node_text_clean(name, bytes)?;
+    let writers = writers.entry(procedure.identifier_key()).or_default();
+    if writers.contains_key(&key) {
+        return Some(());
+    }
+    // Find References can accept a first-match receiver. Apply the writer
+    // navigation checks before treating that site as a call target.
+    let ctx = CallContext::new(ws, site.uri, site.text, site.tree, site.range.start);
+    let field = outermost_name(node);
+    if al_syntax::binding::is_member_access(field) || field_argument(field, bytes).is_some() {
+        let (uri, pos) = record_field(&ctx, field, true)?;
+        if (&uri, pos) != target {
+            return None;
+        }
+    } else {
+        unique_with(&ctx, field)?;
+    }
+    let owner = ancestors(proc).find(|n| n.kind() == "object_declaration")?;
+    // Navigation can choose the first duplicate object in the same namespace.
+    // Only bare calls inside the declaring object remain unambiguous there.
+    let object = al_syntax::extract_object_name(owner, bytes)?;
+    let kind = owner.child_by_field_name("kind")?.utf8_text(bytes).ok()?;
+    let duplicates = crate::resolution::workspace_objects::duplicate_declarations(
+        ws,
+        &row.file,
+        &object,
+        &al_syntax::object_kind_to_al_type(kind),
+    );
+    let ambiguous = duplicates.len() != 1
+        || ws
+            .file_index
+            .object_infos_in(&row.file)
+            .iter()
+            .filter(|o| o.kind.eq_ignore_ascii_case(kind) && o.name.is_identifier(&object))
+            .count()
+            != 1;
+    writers.insert(
+        key,
+        Writer {
+            file: row.file.clone(),
+            line: start.line + 1,
+            column: start.character + 1,
+            object: row.object.clone(),
+            procedure,
+            arity: parameter_counts(proc)?,
+            local_owner: (ambiguous || is_local(proc)).then_some(owner.start_byte()),
+        },
+    );
+    Some(())
+}
+
+fn caller(
+    ctx: &mut CallContext<'_>,
+    node: Node<'_>,
+    path: &Path,
+    writers: &Writers,
+) -> Option<Caller> {
+    use crate::resolution::{access_target, calls::CallSyntax, AccessTarget, ResolvedMemberKind};
+    let bytes = ctx.text.as_bytes();
+    let member = match node.kind() {
+        "member_call_suffix" | "member_suffix" => node.child_by_field_name("member")?,
+        "primary_expression" => node.named_child(0)?,
+        _ => return None,
+    };
+    let syntax = CallSyntax::at(member);
+    let count = syntax.argument_count()?;
+    let name = al_syntax::node_text_clean(member, bytes)?;
+    let writers = writers.get(&name.identifier_key())?;
+    if !al_syntax::binding::in_code(member) || node.has_error() {
+        return None;
+    }
+    let start = al_syntax::ts_range_to_syntax(&member.range(), bytes).start;
+    ctx.position = start.into();
+    // Definition's final workspace-wide name fallback is unsafe for edges.
+    let target: (Url, Position) = if node.kind() == "primary_expression" {
+        if with_records(member).next().is_some()
+            || (!syntax.is_explicit() && ctx.resolver.resolve_type(&name, start).is_some())
+        {
+            return None;
+        }
+        let range = crate::queries::definition::find_same_file_procedure_decl(
+            ctx.tree,
+            bytes,
+            &name,
+            member,
+            Some(count),
+        )
+        .ok()??;
+        (
+            ctx.uri.clone(),
+            al_syntax::ts_range_to_syntax(&range, bytes).start.into(),
+        )
+    } else {
+        unique_receiver(ctx, member)?;
+        let AccessTarget::Member { receiver, via, .. } = access_target(
+            ctx.workspace,
+            ctx.uri,
+            ctx.text,
+            ctx.tree,
+            &ctx.resolver,
+            member,
+            ctx.position,
+        )
+        .ok()??
+        else {
+            return None;
+        };
+        let resolved = via
+            .resolve(
+                ctx.workspace,
+                ctx.uri,
+                &receiver,
+                &name,
+                Some(count),
+                ctx.position,
+            )
+            .ok()??;
+        let ResolvedMemberKind::Procedure {
+            range: Some(range), ..
+        } = resolved.kind
+        else {
+            return None;
+        };
+        (resolved.uri.unwrap_or_else(|| ctx.uri.clone()), range.start)
+    };
+    let writer = writers.get(&(target.0.clone(), target.1.line, target.1.character))?;
+    let owner = ancestors(node).find(|n| n.kind() == "object_declaration")?;
+    if !writer.arity.contains(&count)
+        || writer
+            .local_owner
+            .is_some_and(|offset| target.0 != *ctx.uri || offset != owner.start_byte())
+    {
+        return None;
+    }
+    let proc = ancestors(node).find(|n| {
+        matches!(
+            n.kind(),
+            "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
+        )
+    })?;
+    let kind = owner.child_by_field_name("kind")?.utf8_text(bytes).ok()?;
+    Some(Caller {
+        file: path.to_owned(),
+        line: start.line + 1,
+        column: start.character + 1,
+        object: format!("{kind} {}", al_syntax::extract_object_name(owner, bytes)?),
+        procedure: al_syntax::node_text_clean(proc.child_by_field_name("name")?, bytes)?,
+        writer: writer.clone(),
     })
 }
 

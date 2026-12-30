@@ -1,5 +1,5 @@
 //! Render the query's evidence without following calls or attributing dynamic targets.
-use al_analysis::queries::references::journey::Journey;
+use al_analysis::queries::references::journey::{Caller, Journey};
 use al_project::trust::escape_controls;
 use ratatui::text::Span;
 use std::fmt::Write;
@@ -228,6 +228,14 @@ pub(crate) fn render(
     Ok(Document { text, destination })
 }
 
+pub(crate) fn caller_label(edge: &Caller, location: &str) -> String {
+    let writer = &edge.writer;
+    format!(
+        "caller · {}.{} → {}.{} ({location})",
+        edge.object, edge.procedure, writer.object, writer.procedure
+    )
+}
+
 fn render_rows(
     journey: &Journey,
     format: Format,
@@ -260,6 +268,19 @@ fn render_rows(
         return Err("Missing field declaration");
     }
     let bound = rows.len();
+    for edge in journey.callers.iter().flatten() {
+        let w = &edge.writer;
+        let writer = row(base, ancestors, &w.file, w.line, w.column, String::new())?;
+        rows.push(row(
+            base,
+            ancestors,
+            &edge.file,
+            edge.line,
+            edge.column,
+            caller_label(edge, &writer.location),
+        )?);
+    }
+    let dynamic = rows.len();
     for lookup in &journey.dynamic_lookups {
         rows.push(row(
             base,
@@ -275,7 +296,10 @@ fn render_rows(
     if format == Format::Markdown {
         writeln!(out, "# {title}\n\n{limits}\n\n## Field references\n").unwrap();
         for (i, r) in rows.iter().enumerate() {
-            if i == bound {
+            if i == bound && i < dynamic {
+                out.push_str("\n## Direct callers of writers\n\n");
+            }
+            if i == dynamic {
                 out.push_str("\n## Unattributed dynamic lookups\n\n");
             }
             writeln!(
@@ -304,13 +328,16 @@ details:target{{background:#fff2c7}}a{{color:#075985}}a:hover text,a:focus text{
         &title,
         &limits,
         &rows,
-        bound,
+        bound..dynamic,
         format == Format::Html,
     );
     if format == Format::Html {
         out.push_str("<h2>Field references</h2>\n");
         for (i, r) in rows.iter().enumerate() {
-            if i == bound {
+            if i == bound && i < dynamic {
+                out.push_str("<h2>Direct callers of writers</h2>\n");
+            }
+            if i == dynamic {
                 out.push_str("<h2>Unattributed dynamic lookups</h2>\n");
             }
             writeln!(out, r##"<details id="site-{i}"><summary>{}</summary><a href="{}">{}</a> · <a href="#map">Back to map</a></details>"##,
@@ -321,7 +348,14 @@ details:target{{background:#fff2c7}}a{{color:#075985}}a:hover text,a:focus text{
     Ok(out)
 }
 
-fn diagram(out: &mut String, title: &str, limits: &str, rows: &[Row], bound: usize, html: bool) {
+fn diagram(
+    out: &mut String,
+    title: &str,
+    limits: &str,
+    rows: &[Row],
+    callers: std::ops::Range<usize>,
+    html: bool,
+) {
     let width = rows
         .iter()
         .flat_map(|r| [&r.label, &r.location])
@@ -336,12 +370,14 @@ fn diagram(out: &mut String, title: &str, limits: &str, rows: &[Row], bound: usi
 <title>{title}</title><desc>{limits}</desc>
 <rect width="100%" height="100%" rx="12" fill="#f2f7fa"/>
 <text x="18" y="30" fill="#17324a" font-weight="bold">{title}</text>
-<path d="M24 42 V{}" stroke="#548298"/>"##, 74 + (bound - 1) * 62).unwrap();
+<path d="M24 42 V{}" stroke="#548298"/>"##, 74 + (callers.start - 1) * 62).unwrap();
     for (i, r) in rows.iter().enumerate() {
         let y = 74 + i * 62;
-        let color = if i < bound {
+        let color = if i < callers.start {
             writeln!(out, r##"<path d="M24 {y} h22" stroke="#548298"/>"##).unwrap();
             "#075985"
+        } else if callers.contains(&i) {
+            "#17634e"
         } else {
             "#92400e"
         };

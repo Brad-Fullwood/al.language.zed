@@ -1,7 +1,7 @@
 use super::{collect_al_files, json_text, report_error, terminal_lines, terminal_text};
 use crate::cli::JourneyExport;
 use crate::journey_export::{self, Format};
-use al_analysis::queries::references::journey::field_journey;
+use al_analysis::queries::references::journey::field_journey_with_callers;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -37,7 +37,7 @@ pub fn run(
             Err(error) => return report_error(&error, json),
         }
     }
-    let result = match field_journey(file, line, col, &sources) {
+    let result = match field_journey_with_callers(file, line, col, &sources, export.callers) {
         Ok(result) => result,
         Err(error) => return report_error(&error, json),
     };
@@ -82,6 +82,18 @@ pub fn run(
                 site.file.display(),
                 site.line,
                 site.column
+            );
+            println!("{}", terminal_text(&row));
+        }
+        for edge in result.callers.iter().flatten() {
+            let w = &edge.writer;
+            let location = format!("{}:{}:{}", w.file.display(), w.line, w.column);
+            let row = format!(
+                "{}  {}:{}:{}",
+                journey_export::caller_label(edge, &location),
+                edge.file.display(),
+                edge.line,
+                edge.column
             );
             println!("{}", terminal_text(&row));
         }
