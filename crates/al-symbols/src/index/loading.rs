@@ -442,6 +442,7 @@ impl SymbolIndex {
                 permissions: Vec::new(),
                 variables: Vec::new(),
                 data_item_tables: Vec::new(),
+                external_types: Vec::new(),
             });
         }
 

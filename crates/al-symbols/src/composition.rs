@@ -84,28 +84,89 @@ pub fn get_composed_for_base(
         })
         .collect();
 
-    Some(compose(base, relevant_extensions))
+    Some(compose(index, base, relevant_extensions))
 }
 
 fn is_workspace_entry(entry: &SymbolEntry) -> bool {
     super::source_availability::is_workspace_package(&entry.package)
 }
 
+/// An app can publish two parameters named StageKind that come from different
+/// dependencies. Bind by module and enum ID when composing the loaded packages,
+/// before sorting fields or mixing in another extension's methods.
+fn qualify_member_types(
+    index: &SymbolIndex,
+    entry: &SymbolEntry,
+    fields: &mut [crate::model::FieldSymbol],
+    methods: &mut [crate::model::MethodSymbol],
+) {
+    use crate::model::{DeclaredType, MemberType, SubtypeJson};
+    let namespace_for = |sub: &SubtypeJson| {
+        let owner = match &sub.module_id {
+            Some(id) => {
+                super::index::package_identity_key(&al_types::app_json::normalized_guid(id)?, "")
+            }
+            None => index.package_key_of(entry)?,
+        };
+        let declaration = index
+            .get_by_id(ObjectKind::Enum, sub.id?)
+            .into_iter()
+            .find(|candidate| {
+                !candidate.synthetic
+                    && !candidate.namespace.is_empty()
+                    && candidate.name.is_identifier(&sub.name)
+                    && index
+                        .package_key_of(candidate)
+                        .is_some_and(|key| key == owner)
+            })?;
+        Some(std::borrow::Cow::Owned(declaration.namespace.clone()))
+    };
+    for external in &entry.external_types {
+        let dest = match external.member {
+            MemberType::Field(i) => fields.get_mut(i).map(|field| &mut field.type_name),
+            MemberType::Return(i) => methods
+                .get_mut(i)
+                .and_then(|method| method.return_type.as_mut()),
+            MemberType::Parameter(i, j) => methods
+                .get_mut(i)
+                .and_then(|method| method.parameters.get_mut(j))
+                .map(|param| &mut param.type_name),
+        };
+        if let Some(dest) = dest {
+            *dest = DeclaredType(&external.definition, &namespace_for).to_string();
+        }
+    }
+}
+
 /// Compose a base object with a set of extensions.
 ///
 /// Takes `Arc<SymbolEntry>` for both base and extensions so the composed
 /// struct can hold references without cloning the full symbol data.
-fn compose(base: Arc<SymbolEntry>, extensions: Vec<Arc<SymbolEntry>>) -> ComposedObject {
-    let mut all_fields = base.fields.clone();
-    let mut all_methods = base.methods.clone();
-    let mut all_controls = base.controls.clone();
-    let mut all_enum_values = base.enum_values.clone();
+fn compose(
+    index: &SymbolIndex,
+    base: Arc<SymbolEntry>,
+    extensions: Vec<Arc<SymbolEntry>>,
+) -> ComposedObject {
+    let mut all_fields = Vec::with_capacity(base.fields.len());
+    let mut all_methods = Vec::with_capacity(base.methods.len());
+    let mut all_controls = Vec::with_capacity(base.controls.len());
+    let mut all_enum_values = Vec::with_capacity(base.enum_values.len());
 
-    for ext in &extensions {
-        all_fields.extend(ext.fields.iter().cloned());
-        all_methods.extend(ext.methods.iter().cloned());
-        all_controls.extend(ext.controls.iter().cloned());
-        all_enum_values.extend(ext.enum_values.iter().cloned());
+    for entry in std::iter::once(&base).chain(&extensions) {
+        let start_field = all_fields.len();
+        let start_method = all_methods.len();
+        all_fields.extend(entry.fields.iter().cloned());
+        all_methods.extend(entry.methods.iter().cloned());
+        all_controls.extend(entry.controls.iter().cloned());
+        all_enum_values.extend(entry.enum_values.iter().cloned());
+        if !entry.external_types.is_empty() {
+            qualify_member_types(
+                index,
+                entry,
+                &mut all_fields[start_field..],
+                &mut all_methods[start_method..],
+            );
+        }
     }
 
     all_fields.sort_by_key(|f| f.id);
@@ -201,6 +262,7 @@ mod tests {
             permissions: Vec::new(),
             variables: Vec::new(),
             data_item_tables: Vec::new(),
+            external_types: Vec::new(),
         }
     }
 
@@ -230,6 +292,7 @@ mod tests {
             permissions: Vec::new(),
             variables: Vec::new(),
             data_item_tables: Vec::new(),
+            external_types: Vec::new(),
         }
     }
 
@@ -269,6 +332,7 @@ mod tests {
             permissions: Vec::new(),
             variables: Vec::new(),
             data_item_tables: Vec::new(),
+            external_types: Vec::new(),
         }
     }
 
@@ -604,6 +668,7 @@ mod tests {
 
         let with_dup = log_of(|| {
             let _ = compose(
+                &SymbolIndex::new(),
                 Arc::new(base.clone()),
                 vec![Arc::new(ext_a.clone()), Arc::new(ext_b)],
             );
@@ -614,7 +679,7 @@ mod tests {
         );
 
         let without_dup = log_of(|| {
-            let _ = compose(Arc::new(base), vec![Arc::new(ext_a)]);
+            let _ = compose(&SymbolIndex::new(), Arc::new(base), vec![Arc::new(ext_a)]);
         });
         assert!(
             without_dup.is_empty(),
@@ -652,7 +717,11 @@ mod tests {
         );
 
         let with_dup = log_of(|| {
-            let _ = compose(Arc::new(base.clone()), vec![Arc::new(dup_ext)]);
+            let _ = compose(
+                &SymbolIndex::new(),
+                Arc::new(base.clone()),
+                vec![Arc::new(dup_ext)],
+            );
         });
         assert!(
             with_dup.contains("WARN") && with_dup.contains("dropped enum value"),
@@ -660,7 +729,11 @@ mod tests {
         );
 
         let without_dup = log_of(|| {
-            let _ = compose(Arc::new(base), vec![Arc::new(clean_ext)]);
+            let _ = compose(
+                &SymbolIndex::new(),
+                Arc::new(base),
+                vec![Arc::new(clean_ext)],
+            );
         });
         assert!(
             without_dup.is_empty(),

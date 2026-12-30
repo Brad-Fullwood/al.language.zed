@@ -335,10 +335,21 @@ async fn an_import_in_the_caller_cannot_redirect_a_packaged_enum_field() {
     let packages = root.join(".alpackages");
     fs::create_dir(&packages).unwrap();
     let id = "ea744782-7408-413a-a63a-a6c93e2e4ca9";
+    let supply_id = "a2239a1b-ef09-44f5-95f1-3e3a6a0fb6cb";
     let mut manifest = super::manifest();
-    manifest["dependencies"] =
-        json!([{"id":id,"name":"Logistics","publisher":"Tests","version":"1.0.0.0"}]);
+    manifest["dependencies"] = json!([
+        {"id":id,"name":"Logistics","publisher":"Tests","version":"1.0.0.0"},
+        {"id":supply_id,"name":"Supply","publisher":"Tests","version":"1.0.0.0"}
+    ]);
     fs::write(root.join("app.json"), manifest.to_string()).unwrap();
+    let supply = json!({"Namespaces":[{"Name":"Supply","EnumTypes":[
+        {"Id":50173,"Name":"StageKind","Values":[{"Name":"Allocated","Ordinal":0}]}
+    ]}]});
+    let app =
+        super::super::symbol_package::symbol_package_with_source(supply_id, "Supply", supply, &[]);
+    fs::write(packages.join("Tests_Supply_1.0.0.0.app"), app).unwrap();
+    let allocation =
+        json!({"Name":"Enum","Subtype":{"Name":"StageKind","Id":50173,"ModuleId":supply_id}});
     let symbols = json!({"Namespaces":[
         {"Name":"Warehouse","EnumTypes":[{"Id":50156,"Name":"StageKind",
             "Values":[{"Name":"Draft","Ordinal":0},{"Name":"In Transit","Ordinal":1}]
@@ -346,8 +357,9 @@ async fn an_import_in_the_caller_cannot_redirect_a_packaged_enum_field() {
         {"Name":"Shipping","Tables":[{"Id":50158,"Name":"Stock Line","Fields":[
             {"Id":2,"Name":"Stage","TypeDefinition":{
                 "Name":"Enum","Subtype":{"Name":"StageKind","Id":50156}
-            }}
-        ]}]}
+            }},
+            {"Id":3,"Name":"Allocation","TypeDefinition":allocation}
+        ],"Methods":[{"Name":"Allocate","Parameters":[{"Name":"Needed","TypeDefinition":allocation}]}]}]}
     ]});
     let app =
         super::super::symbol_package::symbol_package_with_source(id, "Logistics", symbols, &[]);
@@ -366,6 +378,7 @@ codeunit 50164 "Review Stock"
     var
         Header: Record Shipping."Stock Line";
         Desired: Enum Warehouse.StageKind;
+        SupplyStage: Enum Supply.StageKind;
         Own: Enum StageKind;
     begin
         Header.Stage := Desired;
@@ -393,6 +406,23 @@ codeunit 50164 "Review Stock"
         let mut labels = completion_labels(&items);
         labels.sort_unstable();
         assert_eq!(labels, ["Desired", "Draft", "In Transit"], "{before}");
+    }
+    for before in [
+        "Header.Allocation := ",
+        "Header.Validate(Allocation, ",
+        "Header.Allocate(",
+    ] {
+        let (items, _) = line
+            .accept_value(
+                before,
+                "All",
+                "Allocated",
+                r#"Enum::Supply."StageKind"::Allocated"#,
+            )
+            .await;
+        let mut labels = completion_labels(&items);
+        labels.sort_unstable();
+        assert_eq!(labels, ["Allocated", "SupplyStage"], "{before}");
     }
     let (items, _) = line
         .accept_value(

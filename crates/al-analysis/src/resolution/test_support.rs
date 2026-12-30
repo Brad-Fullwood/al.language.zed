@@ -90,6 +90,7 @@ pub(crate) fn table_ext_entry(
         permissions: Vec::new(),
         variables: Vec::new(),
         data_item_tables: Vec::new(),
+        external_types: Vec::new(),
     }
 }
 
@@ -138,6 +139,7 @@ pub(crate) fn enum_ext_entry(
         permissions: Vec::new(),
         variables: Vec::new(),
         data_item_tables: Vec::new(),
+        external_types: Vec::new(),
     }
 }
 

@@ -173,18 +173,25 @@ impl SymbolIndex {
         if self.composed_cache.is_empty() {
             return;
         }
-        let affected: std::collections::HashSet<String> = entries
-            .flat_map(|entry| {
-                [
-                    Some(entry.name.identifier_key()),
-                    entry.extends.as_deref().map(str::to_lowercase),
-                ]
-            })
-            .flatten()
-            .collect();
+        let mut affected = std::collections::HashSet::new();
+        let mut enums_added = false;
+        for entry in entries {
+            affected.insert(entry.name.identifier_key());
+            if let Some(base) = entry.extends.as_deref() {
+                affected.insert(base.to_lowercase());
+            }
+            enums_added |= entry.kind == ObjectKind::Enum && !entry.synthetic;
+        }
         if !affected.is_empty() {
-            self.composed_cache
-                .retain(|key, _| !affected.contains(&key.name));
+            self.composed_cache.retain(|key, view| {
+                // A later package batch may supply the enum used by a field
+                // of an already composed, differently named table.
+                !affected.contains(&key.name)
+                    && !(enums_added
+                        && std::iter::once(&view.base)
+                            .chain(&view.extensions)
+                            .any(|entry| !entry.external_types.is_empty()))
+            });
         }
     }
 
