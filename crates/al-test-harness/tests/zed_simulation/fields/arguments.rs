@@ -343,7 +343,9 @@ async fn an_import_in_the_caller_cannot_redirect_a_packaged_enum_field() {
     ]);
     fs::write(root.join("app.json"), manifest.to_string()).unwrap();
     let supply = json!({"Namespaces":[{"Name":"Supply","EnumTypes":[
-        {"Id":50173,"Name":"StageKind","Values":[{"Name":"Allocated","Ordinal":0}]}
+        {"Id":50173,"Name":"StageKind","Values":[
+            {"Name":"Allocated","Ordinal":0},{"Ordinal":1},{"Name":" ","Ordinal":2}
+        ]}
     ]}]});
     let app =
         super::super::symbol_package::symbol_package_with_source(supply_id, "Supply", supply, &[]);
@@ -422,8 +424,15 @@ codeunit 50164 "Review Stock"
             .await;
         let mut labels = completion_labels(&items);
         labels.sort_unstable();
-        assert_eq!(labels, ["Allocated", "SupplyStage"], "{before}");
+        assert_eq!(labels, [" ", "Allocated", "SupplyStage"], "{before}");
     }
+    line.accept_value(
+        "Header.Allocation := Header.Allocation::",
+        "",
+        " ",
+        r#"" ""#,
+    )
+    .await;
     let (items, _) = line
         .accept_value(
             "Header.Stage := Header.Stage::",

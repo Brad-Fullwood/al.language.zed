@@ -567,7 +567,7 @@ pub(crate) fn enum_completion_items(
     };
     visit_receiver_sources(workspace, &receiver, caller, |source| {
         for child in source.children() {
-            if AlSymbolKind::from(child.kind) != AlSymbolKind::EnumMember {
+            if AlSymbolKind::from(child.kind) != AlSymbolKind::EnumMember || child.name.is_empty() {
                 continue;
             }
             workspace_values += 1;
@@ -587,6 +587,9 @@ pub(crate) fn enum_completion_items(
     for value in composed_members_for(workspace, enum_name, "Enum", caller.map(|(uri, _)| uri))
         .into_iter()
         .flat_map(|members| members.enum_values)
+        // The compiler omits Name for gaps in published enums. A single
+        // space is a real quoted identifier.
+        .filter(|value| !value.name.is_empty())
     {
         index_values += 1;
         items.push(CompletionCandidate {
@@ -891,6 +894,31 @@ enumextension 51102 Wrong extends Shape {{ value(51102; Circle) {{ }} }}"#
             &ws, &uri, "Priority", "Enum", None
         )
         .is_none());
+    }
+
+    #[test]
+    fn unnamed_enum_ordinals_are_not_values_but_a_space_is() {
+        let ws = workspace_with(vec![
+            enum_entry(50000, "Phase", vec![enum_value("", 0), enum_value(" ", 1)]),
+            enum_ext_entry(
+                50001,
+                "Extra",
+                "Phase",
+                vec![enum_value("", 2), enum_value("Done", 3)],
+            ),
+        ]);
+        let items = enum_completion_items(
+            &ws,
+            &ResolvedType {
+                type_name: "Enum".into(),
+                type_subtype: Some("Phase".into()),
+            },
+        );
+        assert_eq!(items.len(), 2);
+        let space = items.iter().find(|item| item.label == " ").unwrap();
+        assert_eq!(space.insert_text.as_deref(), Some(r#"" ""#));
+        assert_eq!(space.detail.as_deref(), Some("value(1)"));
+        assert!(items.iter().any(|item| item.label == "Done"));
     }
 
     #[test]
