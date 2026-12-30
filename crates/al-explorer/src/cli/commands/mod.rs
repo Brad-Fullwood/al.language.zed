@@ -403,17 +403,18 @@ fn collect_al_files_for_extension(
             // Match the workspace file index. Following links can reformat a
             // file twice, leave this project or fail on a dangling shortcut.
             if file_type.is_dir() {
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| {
-                        format!(
-                            "source directory has a non-Unicode name: {}",
-                            path.display()
-                        )
-                    })?;
-                if name.starts_with('.') || name == "target" || name == "node_modules" {
+                let name = entry.file_name();
+                if name.as_encoded_bytes().starts_with(b".")
+                    || name == "target"
+                    || name == "node_modules"
+                {
                     continue;
+                }
+                if name.to_str().is_none() {
+                    return Err(format!(
+                        "source directory has a non-Unicode name: {}",
+                        path.display()
+                    ));
                 }
                 stack.push(path);
             } else if file_type.is_file()
@@ -1141,6 +1142,31 @@ mod path_refusal_tests {
 mod path_tests {
     use super::absolutize_path;
     use super::response_contract::validate;
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_al_files_skips_hidden_directories_before_unicode_validation() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let hidden = root.path().join(OsStr::from_bytes(b".\xfeold"));
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("Ignored.al"), "").unwrap();
+        let source = root.path().join(".Included.al");
+        std::fs::write(&source, "").unwrap();
+        assert_eq!(super::collect_al_files(root.path()).unwrap(), [source]);
+
+        let visible = root.path().join(OsStr::from_bytes(b"\xfeold"));
+        std::fs::rename(hidden, &visible).unwrap();
+        assert_eq!(
+            super::collect_al_files(root.path()).unwrap_err(),
+            format!(
+                "source directory has a non-Unicode name: {}",
+                visible.display()
+            )
+        );
+    }
 
     #[test]
     fn absolutize_path_passes_through_absolute_paths() {
