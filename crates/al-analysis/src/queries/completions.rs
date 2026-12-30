@@ -228,21 +228,20 @@ fn expression_items(
             if let Some((file_text, tree)) =
                 al_source::parsing::get_or_parse(&workspace.documents, uri)
             {
-                use resolution::access_path::{completion_operator, receiver_before_operator};
+                use resolution::access_path::{completion_operator, value_path};
                 let site = super::call_context::CallContext::new(
                     workspace, uri, &file_text, &tree, position,
                 );
-                if let Some((receiver_expr, end)) =
-                    completion_operator(&file_text, position, &site.resolver).and_then(|prefix| {
-                        let (expr, _) = receiver_before_operator(prefix.rsplit('\n').next()?)?;
-                        Some((expr, prefix.strip_suffix("::")?.trim_end().len()))
-                    })
+                if let Some(path) = completion_operator(&file_text, position, &site.resolver)
+                    .and_then(|prefix| value_path(&tree, prefix.strip_suffix("::")?))
                 {
                     use resolution::members::{AccessTarget, MemberAccess};
-                    let field = if resolution::type_text::split_last(&receiver_expr, ".").is_none()
-                        && resolution::type_text::split_last(&receiver_expr, "::").is_none()
+                    let receiver_expr = path.text;
+                    let field = if path.chain.is_none()
+                        && resolution::type_text::split_last(receiver_expr, ".").is_none()
+                        && resolution::type_text::split_last(receiver_expr, "::").is_none()
                     {
-                        site.value_field(&receiver_expr, end - receiver_expr.len())?
+                        site.value_field(receiver_expr, path.start)?
                     } else {
                         None
                     };
@@ -252,11 +251,14 @@ fn expression_items(
                             ..
                         }) => field.type_info,
                         Some(_) => return Ok(Some(Vec::new())),
-                        None => site.resolve_text(&receiver_expr)?,
+                        None => match path.chain {
+                            Some(chain) => site.resolve_chain(chain)?,
+                            None => site.resolve_text(receiver_expr)?,
+                        },
                     }
                     .unwrap_or_else(|| resolution::ResolvedType {
-                        type_name: receiver_expr.clone(),
-                        type_subtype: Some(receiver_expr.clone()),
+                        type_name: receiver_expr.to_owned(),
+                        type_subtype: Some(receiver_expr.to_owned()),
                     });
                     let mut lsp_items = resolution::enum_completion_items(
                         workspace,

@@ -65,6 +65,8 @@ src/RouteHeader.Table.al)
     replace_value local 'Status := ' 'Status::Standard' 'Ex' 'Status::Express' ';'
     replace_value scoped 'Rec.Status := Rec.Status::' 'Draft' '"On' '"On Hold"' ';'
     replace_value ordinal 'SendBy(' '0' '"Ne' '2'
+    replace_value indexed 'Rows[1].Status := ' '0' 'be' '2' ';'
+    replace_value returned 'Rec."Previous Status" := ReadRoute().Status::' 'Draft' '"On' '"On Hold"' ';'
     ;;
 src/Delivery.Codeunit.al)
 # The two globals have the opposite types to the locals of the same name.

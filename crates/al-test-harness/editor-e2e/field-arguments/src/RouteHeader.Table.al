@@ -19,6 +19,7 @@ table 50112 "Route Header"
 
     procedure CheckRoute()
     var
+        Rows: array[2] of Record "Route Header";
         Status: Option Standard,Express;
     begin
         SetRange("Previous Status", "Previous Status"::Draft);
@@ -26,6 +27,13 @@ table 50112 "Route Header"
         Status := Status::Standard;
         Rec.Status := Rec.Status::Draft;
         SendBy(0);
+        Rows[1].Status := 0;
+        Rec."Previous Status" := ReadRoute().Status::Draft;
+    end;
+
+    local procedure ReadRoute(): Record "Route Header"
+    begin
+        exit(Rec);
     end;
 
     local procedure SendBy(ShipMode: Option Post,,"Next Day")

@@ -131,7 +131,15 @@ impl<'tree> Receiver<'tree> {
         if token.start_byte() != dot || token.end_byte() != end || token.kind() != "." {
             return None;
         }
-        let mut before = text.get(..dot)?.trim_end();
+        Self::ending_at(tree, text.get(..dot)?).map(|(receiver, _)| receiver)
+    }
+
+    /// The same postfix may include the value being edited after a scope
+    /// operator, or end just before a stray dot or assignment. Stop at the
+    /// last *part* preceding the operator in all three cases.
+    fn ending_at(tree: &'tree Tree, prefix: &str) -> Option<(Self, tree_sitter::Node<'tree>)> {
+        let root = tree.root_node();
+        let mut before = prefix.trim_end();
         loop {
             let last = before.len();
             let node = root.named_descendant_for_byte_range(last.checked_sub(1)?, last)?;
@@ -139,10 +147,16 @@ impl<'tree> Receiver<'tree> {
                 before = before.get(..node.start_byte())?.trim_end();
                 continue;
             }
-            let postfix = std::iter::successors(Some(node), |n| n.parent())
+            let part = std::iter::successors(Some(node), |n| n.parent())
                 .take_while(|n| n.end_byte() == last)
-                .find(|n| n.kind() == "postfix_expression")?;
-            return Some(Self { postfix, end: last });
+                .find(|n| n.parent().is_some_and(|p| p.kind() == "postfix_expression"))?;
+            return Some((
+                Self {
+                    postfix: part.parent()?,
+                    end: last,
+                },
+                part,
+            ));
         }
     }
 }
@@ -203,21 +217,44 @@ pub(crate) fn receiver_before_operator(prefix: &str) -> Option<(String, AccessKi
     Some((receiver, kind))
 }
 
-/// Target of a simple assignment while the first value is still being
-/// entered. The syntax tree may not have an expression node yet. Reuse the
-/// access-path scanner so quoted fields and nested receivers work as usual.
-pub(crate) fn assignment_target(prefix: &str) -> Option<(&str, usize)> {
+/// Keep the file prefix so we can bind the target once the tree is available.
+pub(crate) fn before_assignment(prefix: &str) -> Option<&str> {
     let (before, value) = prefix.rsplit_once(":=")?;
-    if !al_syntax::context::is_partial_value(value) {
-        return None;
+    al_syntax::context::is_partial_value(value).then_some(before)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ValuePath<'a> {
+    pub text: &'a str,
+    pub start: usize,
+    pub chain: Option<Receiver<'a>>,
+}
+
+/// Left side of an assignment or scope operator. The text scanner alone would reduce
+/// Rows[Choose()].Status to Status, possibly a different local variable.
+pub(crate) fn value_path<'a>(tree: &'a Tree, prefix: &'a str) -> Option<ValuePath<'a>> {
+    let mut before = prefix.trim_end();
+    if let Some((receiver, part)) = Receiver::ending_at(tree, before) {
+        if matches!(part.kind(), "member_suffix" | "index_suffix") {
+            return Some(ValuePath {
+                text: receiver.text(before)?,
+                start: receiver.postfix.start_byte(),
+                chain: Some(receiver),
+            });
+        }
+        before = before.get(..receiver.end)?;
     }
-    let before = before.trim_end();
+    // A bare name, an enum qualifier or a flat recovery tree.
     let line = before.lines().next_back()?;
     let (mut start, end) = token_span_ending_at(line, line.len())?;
     while let Some((_, previous, _)) = previous_access_part(line, start) {
         start = previous;
     }
-    Some((&line[start..end], before.len() - line.len() + start))
+    Some(ValuePath {
+        text: &line[start..end],
+        start: before.len() - line.len() + start,
+        chain: None,
+    })
 }
 
 fn access_path_from_text(text: &str, position: Position) -> Option<AccessPath> {

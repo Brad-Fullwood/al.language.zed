@@ -101,12 +101,13 @@ The original and final projects must both compile. When the toolchain includes
 CodeCop, the saved project must also be free of AA0008. The output contains the menu
 screenshots, saved source, compiler output and `artifact-accept.log`.
 
-For the six field edits, run the same command with
+For the eight field edits, run the same command with
 `--proj-dir "$d/field-arguments" --file src/RouteHeader.Table.al` and
 `--out target/field-arguments/zed.png`. Zed first replaces a field hidden
 by a local variable, then completes the next argument on that saved line.
 The remaining edits cover a reserved word, the local and record option
-lists, and a choice whose ordinal skips a blank entry.
+lists, a choice whose ordinal skips a blank entry, and fields on both
+an array element and a record returned by a local procedure.
 
 To check project diagnostics during an unsaved edit, run the pricing fixture.
 

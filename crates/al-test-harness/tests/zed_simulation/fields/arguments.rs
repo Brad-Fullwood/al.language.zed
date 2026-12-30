@@ -101,11 +101,33 @@ async fn type_calls(client: &mut LspClient, source: &str, cases: &[(&str, Target
     }
 }
 
+fn accepted_edit(
+    item: &Value,
+    row: u32,
+    start: u32,
+    before: &str,
+    prefix: &str,
+) -> (Value, std::ops::Range<(u32, u32)>) {
+    use super::super::arguments::completion_edit;
+    use serde_json::json;
+
+    // After :: the auto-paired quotes enclose a single name. A qualifier
+    // or a numeric ordinal must replace both delimiters instead.
+    let quoted = prefix.starts_with('"');
+    let inset = u32::from(quoted && before.ends_with("::"));
+    let end = start + prefix.encode_utf16().count() as u32 - inset;
+    let start = start + inset;
+    if quoted || prefix == "%" {
+        assert!(item.get("textEdit").is_some(), "{before}{prefix} {item}");
+    }
+    let pos = |column| json!({"line":row, "character":column});
+    let edit = completion_edit(item, json!({"start":pos(start), "end":pos(end)}));
+    (edit, (row, start)..(row, end))
+}
+
 #[tokio::test]
 async fn accepting_option_values_replaces_the_typed_prefix_and_keeps_the_right_field() {
-    use super::super::arguments::completion_edit;
     use al_test_harness::apply_edits;
-    use serde_json::json;
 
     for packaged in [false, true] {
         let (_project, mut client) = start(packaged).await;
@@ -161,15 +183,7 @@ async fn accepting_option_values_replaces_the_typed_prefix_and_keeps_the_right_f
                 "{typed} package={packaged}"
             );
             let item = items.iter().find(|i| i["label"] == label).unwrap();
-            let pos = |column| json!({"line":row, "character":column});
-            // After :: the user's existing quotes enclose a single name.
-            // A qualified replacement must instead own both delimiters.
-            let inset = u32::from(quoted && before.ends_with("::"));
-            let range = json!({"start":pos(start + inset), "end":pos(stop - inset)});
-            if quoted || prefix == "%" {
-                assert!(item.get("textEdit").is_some(), "{typed} {item}");
-            }
-            let edit = completion_edit(item, range);
+            let (edit, range) = accepted_edit(item, row, start, before, prefix);
             let applied = apply_edits(
                 &source.replace(initial, &typed),
                 std::slice::from_ref(&edit),
@@ -177,11 +191,7 @@ async fn accepting_option_values_replaces_the_typed_prefix_and_keeps_the_right_f
             let accepted = format!("{before}{expected})");
             assert_eq!(applied, source.replace(initial, &accepted));
             client
-                .change_range_no_wait(
-                    FILE,
-                    (row, start + inset)..(row, stop - inset),
-                    edit["newText"].as_str().unwrap(),
-                )
+                .change_range_no_wait(FILE, range, edit["newText"].as_str().unwrap())
                 .await;
             end = col + accepted.encode_utf16().count() as u32;
         }
@@ -191,8 +201,7 @@ async fn accepting_option_values_replaces_the_typed_prefix_and_keeps_the_right_f
 
 #[tokio::test]
 async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_typed() {
-    use super::super::arguments::completion_edit;
-    use serde_json::json;
+    use al_test_harness::apply_edits;
 
     let (_project, mut client) = start(false).await;
     let table = SALES
@@ -201,11 +210,16 @@ async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_ty
     let method = METHOD
         .replace(
             "EntryDate: Date)",
-            "EntryDate: Date; Status: Date; Other: Record \"Other Ledger\")",
+            "EntryDate: Date; Status: Date; Other: Record \"Other Ledger\"; Rows: array[2] of Record \"Other Ledger\")",
         )
         .replace(
             "    local procedure Validate",
-            r#"    local procedure SelectMode(Mode: Option Manual,,"Post Now")
+            r#"    local procedure ReadRow(): Record "Other Ledger"
+    begin
+        exit(Rec);
+    end;
+
+    local procedure SelectMode(Mode: Option Manual,,"Post Now")
     begin
     end;
 
@@ -235,8 +249,16 @@ async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_ty
             "Other.Status::Amount",
         ),
         ("SelectMode(", r#""Po""#, "Post Now", "2"),
+        ("Rows[1].Status := ", r#""be""#, "begin", "3"),
+        (
+            "Rows[1].Status := ReadRow().Status::",
+            r#""A:""#,
+            "A::B",
+            r#""A::B""#,
+        ),
     ] {
-        let typed = format!("{before}{prefix})");
+        let after = if before.contains(":=") { "" } else { ")" };
+        let typed = format!("{before}{prefix}{after}");
         line.replace(&typed).await;
         let start = line.col + before.encode_utf16().count() as u32;
         let end = start + prefix.encode_utf16().count() as u32;
@@ -248,17 +270,21 @@ async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_ty
             .unwrap_or_else(|| {
                 panic!("{typed} missing {label} in {:?}", completion_labels(&items))
             });
-        let pos = |col| json!({"line":line.row, "character":col});
-        let edit = completion_edit(item, json!({"start":pos(start), "end":pos(end)}));
-        assert_eq!(edit["newText"], expected, "{typed} {item}");
+        let (edit, range) = accepted_edit(item, line.row, start, before, prefix);
+        let initial = "Rec.Validate(Blocked, Ready)";
+        let accepted = format!("{before}{expected}{after}");
+        assert_eq!(
+            apply_edits(
+                &source.replace(initial, &typed),
+                std::slice::from_ref(&edit)
+            ),
+            source.replace(initial, &accepted),
+            "{typed} {item}"
+        );
         line.client
-            .change_range_no_wait(
-                FILE,
-                (line.row, start)..(line.row, end),
-                edit["newText"].as_str().unwrap(),
-            )
+            .change_range_no_wait(FILE, range, edit["newText"].as_str().unwrap())
             .await;
-        line.len = (start - line.col) + expected.encode_utf16().count() as u32 + 1;
+        line.len = accepted.encode_utf16().count() as u32;
     }
     for call in [
         "Other.SetRange(Rec.St|)",

@@ -62,7 +62,7 @@ pub(super) fn argument_items(
     let Some(edit) = ValueEdit::at(text, prefix.len()) else {
         return Ok(None);
     };
-    let assignment = resolution::access_path::assignment_target(edit.before);
+    let assignment = resolution::access_path::before_assignment(edit.before);
     let cached = super::completions::cached_parse(workspace, uri, text);
     let call = if assignment.is_none() {
         let tree = cached.as_ref().map(|(_, tree)| tree);
@@ -89,10 +89,11 @@ pub(super) fn argument_items(
         return Ok(None);
     }
     let site = CallContext::new(workspace, uri, &source, &tree, position);
+    let assignment = assignment.and_then(|lhs| resolution::access_path::value_path(&tree, lhs));
     let anchor = assignment
-        .and_then(|(name, start)| {
+        .and_then(|target| {
             tree.root_node()
-                .descendant_for_byte_range(start, start + name.len())
+                .descendant_for_byte_range(target.start, target.start + target.text.len())
         })
         .or_else(|| call.as_ref().and_then(|call| site.call_node(call)));
     let variables = std::cell::LazyCell::new(|| site.visible_variables(anchor, scope));
@@ -153,7 +154,8 @@ pub(super) fn member_value_items(site: &CallContext<'_>, members: &[CompletionEn
         };
         (before, std::borrow::Cow::Owned(receiver))
     };
-    let assignment = resolution::access_path::assignment_target(before);
+    let assignment = resolution::access_path::before_assignment(before)
+        .and_then(|lhs| resolution::access_path::value_path(site.tree, lhs));
     let call = if assignment.is_none() {
         let Some(call) = al_syntax::context::call_site_with_tree(before, Some(site.tree)) else {
             return Ok(None);
@@ -310,17 +312,18 @@ fn field_owner(
 
 fn value_items(
     site: &CallContext<'_>,
-    assignment: Option<(&str, usize)>,
+    assignment: Option<resolution::access_path::ValuePath<'_>>,
     call: Option<al_syntax::context::CallSite<'_>>,
     scope: Scope,
     member: Option<(&str, &[CompletionEntry])>,
     values: impl Fn(&str, ConversionContext, Option<&str>) -> Items,
 ) -> Items {
     let (workspace, uri, position) = (site.workspace, site.uri, site.position);
-    if let Some((target, start)) = assignment {
+    if let Some(path) = assignment {
+        let (target, start) = (path.text, path.start);
         // Keep a bare variable's declared qualification. Formatting its
         // decoded subtype again would quote the namespace as part of the name.
-        if resolution::type_text::split_last(target, ".").is_none() {
+        if path.chain.is_none() && resolution::type_text::split_last(target, ".").is_none() {
             use resolution::members::{AccessTarget, MemberAccess};
             if scope == Scope::Workspace {
                 match site.value_field(target, start)? {
@@ -366,10 +369,14 @@ fn value_items(
         if scope == Scope::Document {
             return Ok(None);
         }
-        let Some(expected) = resolution::resolve_expression_type(
-            workspace, uri, site.text, site.tree, target, position,
-        )?
-        else {
+        let expected = match path.chain {
+            Some(chain) => site
+                .chain_value(chain)?
+                .filter(|(_, writable)| *writable)
+                .map(|(ty, _)| ty),
+            None => site.resolve_text(target)?,
+        };
+        let Some(expected) = expected else {
             return Ok(None);
         };
         // ResolvedType decodes both Namespace.Name and "Namespace.Name"
@@ -739,6 +746,15 @@ impl CallContext<'_> {
     }
 
     fn can_repeat_option_owner(&self, owner: &str) -> bool {
+        // Even a bare index can evaluate a function. Avoid copying comments
+        // and line breaks into the new expression as well.
+        if owner.ends_with(']')
+            || owner.contains('\n')
+            || owner.contains("/*")
+            || owner.contains("//")
+        {
+            return false;
+        }
         let Some((lhs, _)) = resolution::type_text::split_last(owner, ".") else {
             return true;
         };
@@ -2064,6 +2080,90 @@ codeunit 50111 Queue
         assert_eq!(labels(&items), [" ", "A \"B\"", "Courier", "Post Box"]);
         let item = items.iter().find(|it| it.label == "Post Box").unwrap();
         assert_eq!(item.insert_text.as_deref(), Some(r#""Post Box""#));
+    }
+
+    #[test]
+    fn assigning_through_a_chain_and_typing_scope_keep_the_selected_field() {
+        use crate::resolution::test_support::{field, table_entry};
+        let ws = Workspace::new();
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
+        ws.symbols.add_entries(&[table_entry(
+            18,
+            "Customer",
+            vec![
+                field(1, "Status", r#"Option Auto,,"In Transit","begin""#),
+                field(2, "Blocked", "Boolean"),
+            ],
+        )]);
+        let menu = |expr: &str| {
+            let text = format!(
+                r#"codeunit 50101 "Route Test" {{
+                    local procedure ReadRow(): Record Customer begin exit(RecForTest); end;
+                    local procedure Choose(): Integer begin exit(1); end;
+                    procedure Check()
+                    var
+                        Cust: Record Customer;
+                        Status: Option LocalOnly,Other;
+                        Rows: array[3] of Record Customer;
+                        Index: Integer;
+                        Enabled: Boolean;
+                    begin
+                        {expr};
+                    end;
+                    var RecForTest: Record Customer;
+                }}"#
+            );
+            ws.file_index
+                .add_file("/test/calls.al".into(), text.replace('|', ""));
+            complete_source(&ws, &text)
+        };
+        for owner in [
+            "Rows[Index]",
+            "Rows[Choose()]",
+            "ReadRow()",
+            "ReadRow",
+            "ReadRow /* call */ ()",
+            "(Cust)",
+            "this.ReadRow()",
+        ] {
+            let expr = format!("{owner}.Status := |");
+            let items = menu(&expr);
+            assert_eq!(labels(&items), ["Auto", "In Transit", "begin"], "{expr}");
+            for (name, value) in [("Auto", "0"), ("In Transit", "2"), ("begin", "3")] {
+                let member = items.iter().find(|i| i.label == name).unwrap();
+                assert_eq!(member.insert_text.as_deref(), Some(value), "{expr}");
+            }
+            for expr in [
+                format!("Status := {owner}.Status::|"),
+                format!(r#"Message('%1', {owner}.Status::"In|")"#),
+                format!("{owner} . /* 🧾 */ Status := |"),
+                format!("{owner} .\n            Status := |"),
+            ] {
+                let items = menu(&expr);
+                assert_eq!(labels(&items), ["Auto", "In Transit", "begin"], "{expr}");
+                if expr.ends_with("::|") {
+                    let member = items.iter().find(|i| i.label == "In Transit").unwrap();
+                    assert_eq!(member.insert_text.as_deref(), Some(r#""In Transit""#));
+                }
+            }
+            let expr = format!("{owner}.Blocked := |");
+            assert_eq!(labels(&menu(&expr)), ["Enabled", "false", "true"], "{expr}");
+            let expr = format!("{owner}.Blocked := Cust.|");
+            let items = menu(&expr);
+            let names = labels(&items);
+            assert!(
+                names.contains(&"IsEmpty") && !names.contains(&"DeleteAll"),
+                "{expr} {names:?}"
+            );
+            let fields: Vec<_> = items
+                .iter()
+                .filter(|i| i.kind == CompletionKind::Field)
+                .map(|i| i.label.as_str())
+                .collect();
+            assert_eq!(fields, ["Blocked"], "{expr}");
+        }
+        assert_eq!(labels(&menu("Status := Status::|")), ["LocalOnly", "Other"]);
     }
 
     #[test]
