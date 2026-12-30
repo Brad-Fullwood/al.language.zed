@@ -10,6 +10,8 @@ use tower_lsp::lsp_types::{
 };
 use tree_sitter::{Node, Tree};
 
+use super::edits::{advance, remap_untouched};
+
 /// Local evidence for a verified warning. Only the quiet-time graph pass
 /// can prove reachability, but a removed call or write disproves its old site.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -151,18 +153,6 @@ pub(super) fn is_transaction(d: &Diagnostic) -> bool {
     matches!(&d.code, Some(NumberOrString::String(code)) if matches!(code.as_str(), COMMIT_AFTER_DATABASE_CHANGE | DATABASE_WRITE_IN_TRY_STACK))
 }
 
-fn advance(mut pos: Position, text: &str) -> Position {
-    for ch in text.chars() {
-        if ch == '\n' {
-            pos.line += 1;
-            pos.character = 0;
-        } else {
-            pos.character += ch.len_utf16() as u32;
-        }
-    }
-    pos
-}
-
 impl CachedTransactions {
     pub(super) fn verified(
         text: &Arc<String>,
@@ -226,23 +216,11 @@ impl CachedTransactions {
     }
 
     fn remap_range(&mut self, range: Range, end: Position) {
-        let shift = |pos: Position| {
-            Position::new(
-                end.line + (pos.line - range.end.line),
-                if pos.line == range.end.line {
-                    end.character + (pos.character - range.end.character)
-                } else {
-                    pos.character
-                },
-            )
-        };
         let mut old = self.anchors.take();
         let mut moved = TransactionAnchors::new();
         self.diagnostics.retain_mut(|d| {
             let key = (d.range.start, d.range.end);
-            if d.range.start >= range.end {
-                d.range = Range::new(shift(d.range.start), shift(d.range.end));
-            } else if d.range.end > range.start {
+            if !remap_untouched(&mut d.range, range, end) {
                 return false;
             }
             if let Some(anchor) = old.as_mut().and_then(|map| map.remove(&key)) {

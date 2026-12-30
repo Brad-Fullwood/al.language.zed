@@ -821,6 +821,111 @@ async fn compiler_client(root: &Path, trigger: &str) -> LspClient {
 
 #[tokio::test]
 #[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
+async fn first_report_after_repair_keeps_only_the_unrelated_compiler_error() {
+    let root = project();
+    let clean = CLEAN
+        .replace("exit(43);", "MissingMethod();\n        /* 🐦 */ exit(43);")
+        .replace('\n', "\r\n");
+    replace(root.path(), SOURCE, &clean);
+    let mut client = compiler_client(root.path(), "continuous").await;
+    let uri = client.file_uri(SOURCE);
+    let mut problems = Problems::default();
+    let limit = Duration::from_secs(30);
+    let unchanged = |items: &[Value], line: u32, col: u32| {
+        let errors: Vec<_> = items.iter().filter(|d| d["severity"] == 1).collect();
+        assert_eq!(errors.len(), 1, "{items:#?}");
+        let d = errors[0];
+        assert_eq!(d["source"], "al-analyzer");
+        assert_eq!(d["code"], "AL0118");
+        assert!(d["message"].as_str().unwrap().contains("MissingMethod"));
+        assert_eq!(
+            d["range"],
+            json!({
+                "start": {"line": line, "character": col},
+                "end": {"line": line, "character": col + 13}
+            })
+        );
+    };
+    client.open_file_no_wait(SOURCE, &clean).await;
+    problems
+        .until(
+            &mut client,
+            "initial compiler report",
+            Duration::from_secs(90),
+            |p| {
+                p.0.get(&uri).is_some_and(|(v, ds)| {
+                    *v == Some(0)
+                        && ds
+                            .iter()
+                            .any(|d| d["source"] == "al-analyzer" && d["code"] == "AL0118")
+                })
+            },
+        )
+        .await;
+    unchanged(&problems.0[&uri].1, 4, 8);
+
+    // Wait for the real compiler before each undo. Check the very first
+    // new report, even when the next compiler pass would hide a stale range.
+    for (line, start, original, bad, expected, column) in [
+        (5, 22, "43)", "'text')", "AL0122", 22),
+        (5, 22, "43)", "UnknownValue)", "AL0118", 22),
+        (5, 22, "43)", "", "AL0224", 22),
+        (5, 22, "43)", "43", "AL0104", 24),
+        (4, 23, ";", "", "AL0111", 17),
+    ] {
+        let span = |s: &str| (line, start)..(line, start + s.encode_utf16().count() as u32);
+        let v = client
+            .change_range_no_wait(SOURCE, span(original), bad)
+            .await;
+        let is_error = |d: &Value| {
+            d["code"] == expected
+                && d["range"]["start"] == json!({ "line": 5, "character": column })
+        };
+        problems
+            .until(&mut client, expected, limit, |p| {
+                p.0.get(&uri).is_some_and(|(seen, ds)| {
+                    *seen == Some(v)
+                        && ds
+                            .iter()
+                            .any(|d| d["source"] == "al-analyzer" && is_error(d))
+                })
+            })
+            .await;
+        let errors = &problems.0[&uri].1;
+        assert_eq!(
+            errors.iter().filter(|d| is_error(d)).count(),
+            1,
+            "{errors:#?}"
+        );
+        let fixed = client
+            .change_range_no_wait(SOURCE, span(bad), original)
+            .await;
+        problems
+            .until(&mut client, "first report after undo", limit, |p| {
+                p.0[&uri].0 == Some(fixed)
+            })
+            .await;
+        unchanged(&problems.0[&uri].1, 4, 8);
+    }
+
+    let shifted = format!(
+        "// 📦\r\n{}",
+        clean.replace("MissingMethod", "/* 🍒 */ MissingMethod")
+    );
+    let version = problems.0[&uri].0.unwrap() + 1;
+    client.change_file_no_wait(SOURCE, &shifted).await;
+    problems
+        .until(&mut client, "shifted compiler finding", limit, |p| {
+            p.0[&uri].0 == Some(version)
+        })
+        .await;
+    unchanged(&problems.0[&uri].1, 5, 17);
+    assert_eq!(fs::read_to_string(root.path().join(SOURCE)).unwrap(), clean);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
 async fn save_all_breaks_then_repairs_every_reference_in_an_unopened_file() {
     let root = project();
     let providers: Vec<_> = (0..6)

@@ -2201,9 +2201,6 @@ impl LanguageServer for AlLsp {
                 if let Some(cached) = self.session.transaction_cache.lock().await.get_mut(&uri) {
                     cached.remap(&params.content_changes);
                 }
-                // The file's last Microsoft diagnostics stay until the
-                // debounced pass replaces them, so they do not blink out on
-                // every keystroke.
                 // `on_document_edit` reparses the document, clones its text
                 // and rebuilds this file's index entries. On a 10k-line AL file
                 // that is milliseconds of CPU per keystroke, and running it
@@ -2214,13 +2211,22 @@ impl LanguageServer for AlLsp {
                 let reindex_workspace = Arc::clone(&self.workspace);
                 let reindex_uri = uri.clone();
                 let reindex_text = Arc::clone(&text_arc);
+                let compiler_cache = Arc::clone(&self.semantic_diagnostic_cache);
                 let edit_scope = match tokio::task::spawn_blocking(move || {
-                    al_workspace::on_document_edit(
+                    let edit = al_workspace::on_document_edit(
                         &reindex_workspace,
                         &reindex_uri,
                         &reindex_text,
                         previous,
-                    )
+                    );
+                    // Move surviving findings once per accepted edit, even if
+                    // the next key cancels this version's diagnostic pass.
+                    if let Some((old, span)) = edit.replacement {
+                        if let Some(cached) = compiler_cache.blocking_lock().get_mut(&reindex_uri) {
+                            cached.remap(&old, &reindex_text, span);
+                        }
+                    }
+                    edit.scope
                 })
                 .await
                 {

@@ -126,25 +126,27 @@ impl AlParser {
         symbols: &[S],
         previous: Option<(&str, Tree)>,
     ) -> Tree {
-        Self::parse_editor_edit(text, symbols, previous).0
+        match previous {
+            Some((old, tree)) => Self::parse_editor_edit(text, symbols, old, tree).0,
+            None => Self::editor_tree(text, symbols, None),
+        }
     }
 
-    /// Use the same byte span for incremental parsing and edit scope.
+    fn editor_tree<S: AsRef<str>>(text: &str, symbols: &[S], tree: Option<&Tree>) -> Tree {
+        tree_sitter_al::with_preprocessor_symbols(symbols, || {
+            PARSER.with_borrow_mut(|parser| parser.parse_tree(text, tree))
+        })
+    }
+
+    /// Use the same byte span for parsing, edit scope and moving diagnostics.
     /// Tree::changed_ranges alone misses same-shape changes such as a
     /// renamed public procedure with an equally long name.
     pub fn parse_editor_edit<S: AsRef<str>>(
         text: &str,
         symbols: &[S],
-        previous: Option<(&str, Tree)>,
-    ) -> (Tree, EditScope) {
-        let parse = |edited: Option<&Tree>| {
-            tree_sitter_al::with_preprocessor_symbols(symbols, || {
-                PARSER.with_borrow_mut(|parser| parser.parse_tree(text, edited))
-            })
-        };
-        let Some((old, mut tree)) = previous else {
-            return (parse(None), EditScope::Declarations);
-        };
+        old: &str,
+        mut tree: Tree,
+    ) -> (Tree, EditScope, InputEdit) {
         let edit = changed_span(old, text);
         let body = enclosing_body(&tree, old, edit.start_byte, edit.old_end_byte);
         let tree = if let Some(token) = token_preserving_edit(&tree, old, text, &edit) {
@@ -152,7 +154,7 @@ impl AlParser {
             tree
         } else {
             tree.edit(&edit);
-            parse(Some(&tree))
+            Self::editor_tree(text, symbols, Some(&tree))
         };
         let scope = if body.is_some()
             && body == enclosing_body(&tree, text, edit.start_byte, edit.new_end_byte)
@@ -161,7 +163,7 @@ impl AlParser {
         } else {
             EditScope::Declarations
         };
-        (tree, scope)
+        (tree, scope, edit)
     }
 
     /// Parse with `symbols` defined, such as the `preprocessorSymbols` of the
@@ -776,15 +778,15 @@ mod tests {
             ("Other", "Third", Declarations),
         ] {
             let changed = old.replacen(from, to, 1);
-            let (next, scope) =
-                AlParser::parse_editor_edit(&changed, symbols, Some((old, first.clone())));
+            let (next, scope, _) =
+                AlParser::parse_editor_edit(&changed, symbols, old, first.clone());
             assert_eq!(
                 scope,
                 expected,
                 "{from:?} -> {to:?}: {}",
                 next.root_node().to_sexp()
             );
-            let (_, undo) = AlParser::parse_editor_edit(old, symbols, Some((&changed, next)));
+            let (_, undo, _) = AlParser::parse_editor_edit(old, symbols, &changed, next);
             assert_eq!(undo, expected, "undo {from:?} -> {to:?}");
         }
     }

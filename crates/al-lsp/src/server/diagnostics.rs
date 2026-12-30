@@ -65,6 +65,7 @@ impl CachedSemanticDiagnostics {
     }
 }
 
+mod edits;
 mod transactions;
 pub(crate) use transactions::CachedTransactions;
 use transactions::{is_transaction, transaction_anchors, TransactionLookup};
@@ -178,7 +179,7 @@ pub(crate) async fn compute_diagnostics(
     diagnostics
 }
 
-/// A native binding error can arrive immediately, before CodeAnalysis
+/// A native syntax or binding error can arrive immediately, before CodeAnalysis
 /// reports the same error. LSP replaces the entire list on each publish and
 /// considers different sources distinct. Keep the compiler's copy only when
 /// code, message, severity and span all agree.
@@ -204,7 +205,7 @@ fn merge_semantic(diagnostics: &mut Vec<Diagnostic>, semantic: &[Diagnostic]) {
             })
             .collect();
         diagnostics.retain(|d| {
-            d.source.as_deref() != Some("al-native")
+            !matches!(d.source.as_deref(), Some("al-native" | "al"))
                 || d.code.as_ref().is_none_or(|code| {
                     reported.get(&(span(d.range), code, d.message.as_str())) != Some(&d.severity)
                 })
@@ -1442,7 +1443,9 @@ async fn publish_if_current(
             // Config changes clear the compiler cache. Check *after* taking
             // its lock so an older pass cannot refill it after a clear.
             let mut cache = state.semantic_cache.lock().await;
-            if !output.is_current(workspace).await {
+            if !output.is_current(workspace).await
+                || !snapshot_is_current(workspace, uri, text, client_version)
+            {
                 return false;
             }
             let deferred = cache.remove(uri).and_then(|old| old.deferred);
@@ -1486,6 +1489,11 @@ async fn publish_if_current(
                 .map(syntax_diag_to_lsp),
         );
         merge_semantic(&mut diagnostics, &cached.diagnostics);
+    }
+    // didChange can advance the document while we wait for the cache.
+    // Never combine native diagnostics and compiler ranges from two versions.
+    if state.session.is_cancelled() || !snapshot_is_current(workspace, uri, text, client_version) {
+        return false;
     }
     record_project_publication_of(
         workspace,
@@ -2887,6 +2895,34 @@ mod merge_tests {
     use super::*;
 
     #[test]
+    fn keep_one_copy_of_matching_syntax_errors_and_preserve_other_sources() {
+        for (code, message) in [
+            ("AL0111", "Semicolon expected"),
+            ("AL0104", "Syntax error, ')' expected"),
+        ] {
+            let syntax = Diagnostic {
+                source: Some("al".into()),
+                code: Some(NumberOrString::String(code.into())),
+                severity: Some(DiagnosticSeverity::ERROR),
+                message: message.into(),
+                range: Range::new(Position::new(5, 24), Position::new(5, 25)),
+                ..Default::default()
+            };
+            let compiler = Diagnostic {
+                source: Some("al-analyzer".into()),
+                ..syntax.clone()
+            };
+            let other = Diagnostic {
+                source: Some("other".into()),
+                ..syntax.clone()
+            };
+            let mut items = vec![syntax, other.clone()];
+            merge_semantic(&mut items, std::slice::from_ref(&compiler));
+            assert_eq!(items, [other, compiler]);
+        }
+    }
+
+    #[test]
     fn an_immediate_binding_error_is_replaced_by_the_matching_compiler_error_only() {
         let native = Diagnostic {
             source: Some("al-native".into()),
@@ -4049,6 +4085,49 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_old_report_waiting_for_the_compiler_cache_cannot_publish_moved_ranges() {
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let workspace = &server.workspace;
+        let uri = Url::parse("file:///project/Active.al").unwrap();
+        let state = server.diagnostic_publication_state();
+        workspace
+            .documents
+            .open_with_client_version(uri.clone(), "before".into(), 7)
+            .unwrap();
+        let (text, version) = workspace
+            .documents
+            .get_text_and_client_version(&uri)
+            .unwrap();
+        let cache = state.semantic_cache.lock().await;
+        let report = publish_if_current(
+            workspace,
+            &server.client,
+            &state,
+            &uri,
+            &text,
+            version,
+            FilePass::Native(vec![]),
+        );
+        tokio::pin!(report);
+        tokio::select! {
+            biased;
+            _ = &mut report => panic!("the report bypassed the locked cache"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(workspace.diagnostic_publication.try_lock().is_err());
+        workspace.documents.close(&uri);
+        // Reopening can reuse both the client version and the text.
+        workspace
+            .documents
+            .open_with_client_version(uri.clone(), "before".into(), 7)
+            .unwrap();
+        drop(cache);
+        assert!(!report.await);
+        assert!(sent.sent().await.is_empty());
     }
 
     #[tokio::test]
