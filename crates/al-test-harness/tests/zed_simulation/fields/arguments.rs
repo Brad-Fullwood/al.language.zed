@@ -326,6 +326,93 @@ table 50119 "Shipping Header"
 }
 
 #[tokio::test]
+async fn an_import_in_the_caller_cannot_redirect_a_packaged_enum_field() {
+    use serde_json::json;
+    use std::fs;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let packages = root.join(".alpackages");
+    fs::create_dir(&packages).unwrap();
+    let id = "ea744782-7408-413a-a63a-a6c93e2e4ca9";
+    let mut manifest = super::manifest();
+    manifest["dependencies"] =
+        json!([{"id":id,"name":"Logistics","publisher":"Tests","version":"1.0.0.0"}]);
+    fs::write(root.join("app.json"), manifest.to_string()).unwrap();
+    let symbols = json!({"Namespaces":[
+        {"Name":"Warehouse","EnumTypes":[{"Id":50156,"Name":"StageKind",
+            "Values":[{"Name":"Draft","Ordinal":0},{"Name":"In Transit","Ordinal":1}]
+        }]},
+        {"Name":"Shipping","Tables":[{"Id":50158,"Name":"Stock Line","Fields":[
+            {"Id":2,"Name":"Stage","TypeDefinition":{
+                "Name":"Enum","Subtype":{"Name":"StageKind","Id":50156}
+            }}
+        ]}]}
+    ]});
+    let app =
+        super::super::symbol_package::symbol_package_with_source(id, "Logistics", symbols, &[]);
+    fs::write(packages.join("Tests_Logistics_1.0.0.0.app"), app).unwrap();
+    fs::write(
+        root.join("Delivery.Enum.al"),
+        r#"namespace Delivery;
+enum 50168 StageKind { value(0; Picking) { } value(1; Shipped) { } }"#,
+    )
+    .unwrap();
+    let source = r#"namespace Client;
+using Delivery;
+codeunit 50164 "Review Stock"
+{
+    procedure Review()
+    var
+        Header: Record Shipping."Stock Line";
+        Desired: Enum Warehouse.StageKind;
+        Own: Enum StageKind;
+    begin
+        Header.Stage := Desired;
+    end;
+}"#;
+    fs::write(root.join(FILE), source).unwrap();
+    let mut client = LspClient::spawn_zed(root, json!({"enableCodeAnalysis":false}))
+        .await
+        .unwrap();
+    client.open_file_no_wait(FILE, source).await;
+    let mut line = CallLine::at(&mut client, source, "Header.Stage := Desired");
+    for before in [
+        "Header.Stage := ",
+        "Header.Validate(Stage, ",
+        "Header.SetRange(Stage, ",
+    ] {
+        let (items, _) = line
+            .accept_value(
+                before,
+                "Dr",
+                "Draft",
+                r#"Enum::Warehouse."StageKind"::Draft"#,
+            )
+            .await;
+        let mut labels = completion_labels(&items);
+        labels.sort_unstable();
+        assert_eq!(labels, ["Desired", "Draft", "In Transit"], "{before}");
+    }
+    let (items, _) = line
+        .accept_value(
+            "Header.Stage := Header.Stage::",
+            r#""In""#,
+            "In Transit",
+            r#""In Transit""#,
+        )
+        .await;
+    assert_eq!(completion_labels(&items), ["Draft", "In Transit"]);
+    let (items, _) = line
+        .accept_value("Own := ", "Pi", "Picking", "Enum::StageKind::Picking")
+        .await;
+    let mut labels = completion_labels(&items);
+    labels.sort_unstable();
+    assert_eq!(labels, ["Own", "Picking", "Shipped"]);
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_typed() {
     let (_project, mut client) = start(false).await;
     let table = SALES

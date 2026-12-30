@@ -30,7 +30,8 @@ use super::model::SymbolPackage;
 /// variables, parameters and results, previously reduced to bare names.
 /// Version 6 preserves internal method visibility, previously read as public.
 /// Version 7 keeps each Option member list on its declaring field or parameter.
-const CACHE_SCHEMA_VERSION: u32 = 7;
+/// Version 8 binds enum references to their package declaration by ID.
+const CACHE_SCHEMA_VERSION: u32 = 8;
 /// A cache serializes the already-capped (200 MB) SymbolReference payload plus
 /// a small header. Refuse pathological/corrupt files before allocating them.
 const MAX_CACHE_FILE_BYTES: u64 = 256 * 1024 * 1024;
