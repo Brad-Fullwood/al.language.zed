@@ -80,7 +80,10 @@ environment with the argument fixture.
 ```
 
 Zed selects an existing value or method, types a prefix, accepts the first
-suggestion and saves. Each of 22 edits must match the entire expected file.
+suggestion and saves. Each of 24 edits must match the entire expected file.
+The first two complete `this.Del` in assignments. The globals and locals
+have the same names but opposite types, so qualifying a name changes which
+suggestion Zed should insert.
 Four edits replace the first argument of `Schedule`. The expression after
 the comma selects either `DeliveryDate` or `DeliveryAllowed` for the same
 `Del` prefix. These cover date arithmetic, a call on `this` and `StrLen`.

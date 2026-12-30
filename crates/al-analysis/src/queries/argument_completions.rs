@@ -89,8 +89,17 @@ pub(super) fn argument_items(
         return Ok(None);
     }
     let site = CallContext::new(workspace, uri, &source, &tree, position);
+    // variables_at is in lookup order and also includes globals reachable
+    // through this. Bind each bare name once, before any overload's type
+    // filter can remove a local and expose an incompatible spelling.
+    let variables = std::cell::LazyCell::new(|| {
+        let mut variables = site.resolver.variables_at(position.into());
+        let mut seen = std::collections::HashSet::with_capacity(variables.len());
+        variables.retain(|var| seen.insert(var.name.identifier_key()));
+        variables
+    });
     let mut items = value_items(&site, assignment, call, scope, |ty, context| {
-        site.values(ty, context)
+        site.values(ty, context, &variables)
     })?;
     if edit.called {
         if let Some(items) = &mut items {
@@ -378,7 +387,12 @@ impl CallContext<'_> {
         Ok((!seen.is_empty()).then_some(items))
     }
 
-    fn values(&self, ty: &str, context: ConversionContext) -> Items {
+    fn values(
+        &self,
+        ty: &str,
+        context: ConversionContext,
+        variables: &[al_syntax::VariableDecl],
+    ) -> Items {
         let mut expected = TypeShape::parse(ty);
         self.qualify_subject(&mut expected);
         let array = resolution::type_text::split_array_element(ty).is_some();
@@ -448,16 +462,16 @@ impl CallContext<'_> {
                 items.push(item);
             }
         }
-        for variable in self.resolver.variables_at(self.position.into()) {
+        for variable in variables {
             if by_ref && variable.scope == al_syntax::type_resolver::VariableScope::SelfImplicit {
                 continue;
             }
-            let candidate = resolution::type_text::variable_type_detail(&variable);
+            let candidate = resolution::type_text::variable_type_detail(variable);
             if compatible(&candidate) {
                 items.push(CompletionEntry {
                     insert_text: needs_quoting(&variable.name).then(|| quoted_name(&variable.name)),
                     sort_text: Some(format!("0_{}", variable.name)),
-                    label: variable.name,
+                    label: variable.name.clone(),
                     kind: CompletionKind::Variable,
                     detail: Some(candidate),
                     documentation: None,
@@ -978,6 +992,51 @@ codeunit 50111 Queue
             names.contains(&"Enabled") && names.contains(&"Amount"),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn unqualified_choices_use_the_nearest_declaration_before_filtering_by_type() {
+        let ws = Workspace::new();
+        let source = r#"codeunit 50100 Pricing
+{
+    procedure Collect(DeliveryAllowed: Date; "Delivery Confirmed": Text) DeliveryActive: Date
+    var
+        DeliveryEnabled: Date;
+        DeliveryShown: Boolean;
+    begin
+        TARGET;
+    end;
+
+    local procedure SetFlag(Value: Boolean) begin end;
+    local procedure ReadFlag(var Value: Boolean) begin end;
+    local procedure PickDate(Value: Date) begin end;
+
+    var
+        DeliveryAllowed: Boolean;
+        "Delivery Confirmed": Boolean;
+        DeliveryActive: Boolean;
+        deliveryenabled: Boolean;
+        DeliveryShown: Date;
+}"#;
+
+        for (edit, expected) in [
+            ("SetFlag(Del|)", &["DeliveryShown"][..]),
+            ("ReadFlag(|)", &["DeliveryShown"]),
+            ("DeliveryShown := Del|", &["DeliveryShown"]),
+            (
+                "PickDate(Del|)",
+                &["DeliveryActive", "DeliveryAllowed", "DeliveryEnabled"],
+            ),
+        ] {
+            // alc binds an unqualified name to the local, parameter or
+            // return value even if only the global meets the requested type.
+            let items = complete_source(&ws, &source.replace("TARGET", edit));
+            let variables = labels(&items)
+                .into_iter()
+                .filter(|label| label.to_ascii_lowercase().starts_with("delivery"))
+                .collect::<Vec<_>>();
+            assert_eq!(variables, expected, "{edit}");
+        }
     }
 
     #[test]

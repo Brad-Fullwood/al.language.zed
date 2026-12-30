@@ -23,6 +23,8 @@ codeunit 50110 "Delivery Review"
         Secrets: Dictionary of [Text, SecretText];
         Result: SecretText;
     begin
+        DeliveryAllowed := false;
+        DeliveryDate := 0D;
         SetFlag(InvoiceReady);
         CheckFlag(false);
         Route(Cust, InvoiceReady);
@@ -97,4 +99,8 @@ codeunit 50110 "Delivery Review"
     local procedure ChangeStage(Stage: Enum "Delivery Stage")
     begin
     end;
+
+    var
+        DeliveryAllowed: Date;
+        DeliveryDate: Boolean;
 }

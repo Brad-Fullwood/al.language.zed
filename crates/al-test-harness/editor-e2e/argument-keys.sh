@@ -55,6 +55,9 @@ replace_value() {
         echo "PASS $tag $call$want$suffix" | tee -a "$log"
     fi
 }
+# The two globals have the opposite types to the locals of the same name.
+replace_value globalflag 'DeliveryAllowed := ' false 'this.Del' 'this.DeliveryDate' ';'
+replace_value globaldate 'DeliveryDate := ' 0D 'this.Del' 'this.DeliveryAllowed' ';'
 replace_value writable 'SetFlag(' 'InvoiceReady' 'Del' 'DeliveryAllowed'
 replace_value literal 'CheckFlag(' 'false' 'tr' 'true'
 replace_value customer 'Route(Cust, ' 'InvoiceReady' 'Del' 'DeliveryAllowed'
