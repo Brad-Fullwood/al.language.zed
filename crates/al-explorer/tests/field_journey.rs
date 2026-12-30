@@ -20,6 +20,112 @@ fn run(args: &[&str]) -> Output {
         .unwrap()
 }
 
+const FORMATS: &[&[&str]] = &[
+    &[],
+    &["--json"],
+    &["--compact"],
+    &["--markdown"],
+    &["--svg"],
+    &["--html"],
+];
+
+#[test]
+fn dispatch_uses_match_the_declaration() {
+    for format in FORMATS {
+        let declaration = run(&[&["8", "20"][..], format].concat());
+        assert!(declaration.status.success(), "{declaration:?}");
+        for (line, col) in [("17", "21"), ("29", "31"), ("60", "37")] {
+            let output = run(&[&[line, col][..], format].concat());
+            assert!(output.status.success(), "{line}:{col} {output:?}");
+            assert_eq!(output.stdout, declaration.stdout, "{line}:{col} {format:?}");
+        }
+    }
+}
+
+fn journey_in(root: &Path, args: &[&str], format: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+        .current_dir(root)
+        .arg("field-journey")
+        .args(args)
+        .args(format)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cross_file_use_keeps_declaration_spelling_and_export_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("Tables")).unwrap();
+    let table = "Tables/Dispatch.al";
+    let usage = "Writer.al";
+    std::fs::write(
+        dir.path().join(table),
+        "namespace Shipping;\ntable 50300 Dispatch { fields { field(1; Qty; Integer) {} } }",
+    )
+    .unwrap();
+    let prefix = "        /* 🚚 */ D.";
+    let source = format!(
+        "codeunit 50301 Writer {{
+    procedure Book(D: Record Shipping.Dispatch; Other: Record Missing.Dispatch)
+    begin
+{prefix}qty := 1;
+        Other.Qty := 2;
+    end;
+}}"
+    );
+    std::fs::write(dir.path().join(usage), source).unwrap();
+    let column = (prefix.encode_utf16().count() + 1).to_string();
+    let query = |args: &[&str], format: &[&str]| journey_in(dir.path(), args, format);
+    let missing = query(&[usage, "4", &column], &["--json"]);
+    assert!(!missing.status.success(), "{missing:?}");
+    for format in FORMATS {
+        let declaration = query(&[table, "2", "42", usage], format);
+        assert!(declaration.status.success(), "{declaration:?}");
+        let selected = query(&[usage, "4", &column, table], format);
+        assert!(selected.status.success(), "{selected:?}");
+        assert_eq!(selected.stdout, declaration.stdout, "{format:?}");
+        let discovered = query(&[usage, "4", &column, "--source-dir", "Tables"], format);
+        assert!(discovered.status.success(), "{discovered:?}");
+        assert_eq!(discovered.stdout, declaration.stdout, "{format:?}");
+        if *format == ["--json"] {
+            let json: Value = serde_json::from_slice(&selected.stdout).unwrap();
+            assert_eq!(json["field"], "Qty");
+            let sites = json["sites"].as_array().unwrap();
+            assert_eq!(sites.len(), 2, "{json}");
+            assert_eq!(sites[0]["kind"], "declaration");
+            assert_eq!(
+                reported_file(&sites[0]),
+                dir.path().join(table).canonicalize().unwrap()
+            );
+            assert_eq!(sites[1]["kind"], "assignment");
+            assert_eq!(
+                reported_file(&sites[1]),
+                dir.path().join(usage).canonicalize().unwrap()
+            );
+            assert_eq!(sites[1]["line"], 4);
+            assert_eq!(sites[1]["column"], prefix.encode_utf16().count() + 1);
+        }
+    }
+    let output = query(&[usage, "5", "16", table], &["--json"]);
+    assert!(!output.status.success(), "{output:?}");
+
+    // Graph identity still uses short table names. A qualified receiver
+    // alone cannot disambiguate every other site in the export.
+    std::fs::write(
+        dir.path().join("Billing.al"),
+        "namespace Billing;\ntable 50302 Dispatch { fields { field(1; Qty; Integer) {} } }",
+    )
+    .unwrap();
+    for args in [
+        [usage, "4", &column, table, "Billing.al"],
+        [table, "2", "42", usage, "Billing.al"],
+    ] {
+        let output = query(&args, &["--json"]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].is_string());
+    }
+}
+
 #[test]
 fn bound_dispatch_sites_only() {
     let output = run(&["8", "18", "--compact"]);
@@ -108,7 +214,11 @@ fn refuse_unresolved_or_ambiguous_selections() {
     )
     .unwrap();
     for args in [
-        &["17", "18", "--json"][..],
+        &["17", "21", other.to_str().unwrap(), "--json"][..],
+        &["17", "12", "--json"],  // receiver
+        &["17", "30", "--json"],  // past the closing quote
+        &["100", "25", "--json"], // comment
+        &["101", "31", "--json"], // string
         &["0", "18", "--json"],
         &["8", "18", other.to_str().unwrap(), "--json"],
         &["8", "18", "--ask-tenant", "--json"],
@@ -220,6 +330,119 @@ fn probe(body: &str, name: &str) -> Vec<String> {
         .map(|s| s["kind"].as_str().unwrap().to_owned())
         .filter(|k| k != "declaration")
         .collect()
+}
+
+#[test]
+fn overloaded_record_calls_follow_the_argument_type() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("Overloads.al");
+    let integer = "procedure Pick(I: Integer): Record Dispatch begin end;";
+    let text = "procedure Pick(T: Text): Record Other begin end;";
+    for (first, second) in [(integer, text), (text, integer)] {
+        let source = format!(
+            "table 50100 Dispatch {{ fields {{ field(1; Qty; Integer) {{}} }} }}
+table 50101 Other {{ fields {{ field(1; Qty; Integer) {{}} }} }}
+codeunit 50102 Factory {{ {first} {second} }}
+codeunit 50103 Writer {{
+    procedure RunIt(F: Codeunit Factory; T: Text; I: Integer)
+    begin
+        F.Pick(T).Validate(Qty, 1);
+        F.Pick(I).ModifyAll(Qty, 2);
+        F.Pick(Missing).Validate(Qty, 3);
+    end;
+}}"
+        );
+        std::fs::write(&file, &source).unwrap();
+        let query = |line: usize| {
+            let col = source.lines().nth(line - 1).unwrap().find("Qty").unwrap() + 1;
+            Command::new(env!("CARGO_BIN_EXE_al-explorer"))
+                .arg("field-journey")
+                .arg(&file)
+                .args([line.to_string(), col.to_string()])
+                .arg("--json")
+                .output()
+                .unwrap()
+        };
+        for (decl, usage, kind) in [(1, 8, "modifyAll"), (2, 7, "validate")] {
+            let output = query(decl);
+            assert!(output.status.success(), "{output:?}");
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let sites = json["sites"].as_array().unwrap();
+            assert_eq!(sites.len(), 2, "{json}");
+            assert_eq!(sites[1]["line"], usage, "{json}");
+            assert_eq!(sites[1]["kind"], kind, "{json}");
+            assert_eq!(query(usage).stdout, output.stdout);
+        }
+        assert!(!query(9).status.success());
+    }
+}
+
+#[test]
+fn contextual_page_members_are_reads() {
+    for name in ["Code", "Type", "Value", "Date"] {
+        let page = format!(
+            "page 50301 Card {{ SourceTable = Shipping.Dispatch;
+            layout {{ area(Content) {{ field({name}; Rec.{name}) {{ }} }} }}
+        }}"
+        );
+        assert_eq!(probe(&page, name), ["read"], "{name}");
+    }
+}
+
+fn journey_at(source: &str, line: usize, name: &str) -> Result<Value, String> {
+    use al_analysis::queries::references::journey::field_journey;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("Probe.al");
+    std::fs::write(&file, source).unwrap();
+    let row = source.lines().nth(line - 1).unwrap();
+    let col = row[..row.rfind(name).unwrap()].encode_utf16().count() + 1;
+    field_journey(&file, line as u32, col as u32, &[])
+        .map(|journey| serde_json::to_value(journey).unwrap())
+}
+
+fn site_lines(graph: &Value) -> Vec<u64> {
+    graph["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|site| site["line"].as_u64().unwrap())
+        .collect()
+}
+
+#[test]
+fn comments_after_dot_preserve_section_receiver() {
+    for name in ["Code", "Type", "Date", "Value"] {
+        let source = include_str!("fixtures/Comment.al").replace("Code", name);
+        let query = |line| journey_at(&source, line, name);
+        let graph = query(11).unwrap();
+        assert_eq!(graph["table"], "Other", "{name}");
+        assert_eq!(site_lines(&graph), [2, 10, 11]);
+        assert_eq!(site_lines(&query(1).unwrap()), [1]);
+        assert!(query(12).is_err());
+    }
+}
+
+#[test]
+fn unresolved_field_argument_never_uses_ambient_table() {
+    let query = |line| journey_at(include_str!("fixtures/Ambient.al"), line, "Qty");
+    assert_eq!(site_lines(&query(6).unwrap()), [6]);
+    assert_eq!(site_lines(&query(1).unwrap()), [1, 9]);
+    assert_eq!(site_lines(&query(2).unwrap()), [2, 10]);
+    assert!(query(11).is_err());
+}
+
+#[test]
+fn shadowed_record_method_takes_a_local_value() {
+    let source = include_str!("fixtures/ShadowFalse.al");
+    let a = "procedure Pick(I: Integer): Record Dispatch begin end;";
+    let b = "procedure Pick(T: Text): Record Other begin end;";
+    let reversed = source.replace(&format!("{a} {b}"), &format!("{b} {a}"));
+    for text in [source, &reversed] {
+        let query = |line| journey_at(text, line, "Qty");
+        assert_eq!(site_lines(&query(4).unwrap()), [4]);
+        assert_eq!(site_lines(&query(1).unwrap()), [1, 13]);
+        assert!(query(12).is_err());
+    }
 }
 
 #[test]
@@ -414,7 +637,7 @@ fn exports_reject_conflicts_and_invalid_selections() {
         &["8", "18", "--markdown", "--json"],
         &["8", "18", "--svg", "--compact"],
         &["8", "18", "--html", "--fields", "sites"],
-        &["17", "18", "--html"],
+        &["100", "25", "--html"],
         &["8", "18", "--svg", "--ask-tenant"],
     ] {
         let output = run(args);
@@ -435,6 +658,145 @@ fn write_extra_reference(extra: &Path) {
 }"#,
     )
     .unwrap();
+}
+
+#[test]
+fn source_dirs_match_explicit_files_across_overlapping_trees() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let table = "App/Tables/Dispatch.AL";
+    let writer = "Other/Nested/Extra #1.aL";
+    for name in [
+        "App/Tables",
+        "Other/Nested",
+        "Other/.cache",
+        "Other/target",
+        "Other/node_modules",
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::copy(DEMO, root.join(table)).unwrap();
+    write_extra_reference(&root.join(writer));
+    std::fs::write(
+        root.join("Card.al"),
+        r#"page 50213 Card {
+        SourceTable = "Demo Dispatch";
+        layout { area(Content) { field(Route; Rec."Route Code") {} } }
+    }"#,
+    )
+    .unwrap();
+    // Each accidental inclusion would make the declaration ambiguous.
+    for name in [
+        "Duplicate.al",
+        "Other/.cache/X.al",
+        "Other/target/X.al",
+        "Other/node_modules/X.al",
+        "Other/X.al.bak",
+    ] {
+        std::fs::copy(DEMO, root.join(name)).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../Duplicate.al", root.join("Other/Link.al")).unwrap();
+        std::fs::create_dir(root.join("Outside")).unwrap();
+        std::fs::copy(DEMO, root.join("Outside/Other.al")).unwrap();
+        std::os::unix::fs::symlink("../Outside", root.join("Other/Linked")).unwrap();
+    }
+    let explicit = [table, "8", "18", writer, "Card.al"];
+    let folders = [
+        writer,
+        "5",
+        "11",
+        "Card.al",
+        "--source-dir",
+        "App",
+        "--source-dir",
+        "Other",
+        "--source-dir",
+        "App/Tables",
+    ];
+    for format in FORMATS {
+        let expected = journey_in(root, &explicit, format);
+        assert!(expected.status.success(), "{expected:?}");
+        let actual = journey_in(root, &folders, format);
+        assert!(actual.status.success(), "{actual:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{format:?}");
+        if *format == ["--json"] {
+            let graph: Value = serde_json::from_slice(&actual.stdout).unwrap();
+            assert_eq!(graph["sites"].as_array().unwrap().len(), 8, "{graph}");
+        }
+        if *format == ["--html"] {
+            let html = String::from_utf8(actual.stdout).unwrap();
+            assert!(html.contains("Other/Nested/Extra%20%231.aL#L5C11"));
+        }
+    }
+    let declaration = journey_in(
+        root,
+        &[
+            table,
+            "8",
+            "18",
+            "--source-dir",
+            "App",
+            "--source-dir",
+            "Other",
+        ],
+        &["--json"],
+    );
+    let expected = journey_in(root, &[table, "8", "18", writer], &["--json"]);
+    assert!(declaration.status.success(), "{declaration:?}");
+    assert_eq!(declaration.stdout, expected.stdout);
+}
+
+#[test]
+fn source_dir_errors_preserve_offline_and_output_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::copy(DEMO, root.join("Dispatch.al")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let query = |path: &str, flags: &[&str]| {
+        journey_in(
+            root,
+            &["Dispatch.al", "8", "18", "--source-dir", path],
+            flags,
+        )
+    };
+    let error = |output: Output| {
+        assert!(!output.status.success(), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["error"].as_str().unwrap().to_owned()
+    };
+    for path in ["missing", "Dispatch.al"] {
+        let message = error(query(path, &["--compact"]));
+        assert!(
+            message.contains(&format!("cannot read source directory '{path}'")),
+            "{message}"
+        );
+        let plain = query(path, &["--markdown"]);
+        assert!(!plain.status.success() && plain.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&plain.stderr).contains(&message));
+    }
+    assert!(error(query("missing", &["--ask-tenant", "--json"])).contains("runs offline"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("src");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&path).is_err() {
+            assert!(
+                error(query("src", &["--json"])).contains("cannot read source directory 'src'")
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let bad = root.join("src/Bad.al");
+    std::fs::write(&bad, [0xff, 0x80, 0x80]).unwrap();
+    assert!(error(query("src", &["--json"])).contains("Bad.al"));
+    std::fs::copy(DEMO, bad).unwrap();
+    assert_eq!(
+        error(query("src", &["--json"])),
+        "Ambiguous or missing table Demo Dispatch"
+    );
 }
 
 #[test]
@@ -721,5 +1083,890 @@ fn export_identifies_same_named_dynamic_sources() {
         for name in ["First", "Second"] {
             assert!(doc.contains(&format!("{name}/Shared.al:7:24")), "{doc}");
         }
+    }
+}
+
+#[test]
+fn output_from_use_rebases_every_link_and_preserves_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for folder in ["Tables", "Uses", "First #1", "Second", "Reports #2/Detail"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::fs::write(root.join("app.json"), "{}").unwrap();
+    std::fs::write(
+        root.join("Tables/Dispatch.al"),
+        "table 50300 Dispatch { fields { field(1; Qty; Integer) {} } }",
+    )
+    .unwrap();
+    for (i, (path, action)) in [
+        ("Uses/Card.al", "Message('%1', D.Qty);"),
+        ("First #1/A & B.al", "D.Qty := 1;"),
+        ("Second/Book.al", "D.Validate(Qty, 2);"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        std::fs::write(root.join(path), format!(
+            "codeunit 5031{i} Handler{i} {{\nprocedure Run(D: Record Dispatch)\nbegin\n{action}\nend;\n}}"
+        )).unwrap();
+    }
+    let args = ["Card.al", "4", "17", "--source-dir", ".."];
+    for (flag, ext) in [("--markdown", "md"), ("--svg", "svg"), ("--html", "html")] {
+        let out = format!("../Reports #2/Detail/Qty #1.{ext}");
+        let run = |options: &[&str]| journey_in(&root.join("Uses"), &args, options);
+        let saved = run(&[flag, "--output", &out]);
+        assert!(
+            saved.status.success() && saved.stdout.is_empty(),
+            "{saved:?}"
+        );
+        let report = root.join("Uses").join(&out).canonicalize().unwrap();
+        let doc = std::fs::read_to_string(&report).unwrap();
+        let base = url::Url::from_file_path(&report).unwrap();
+        let links = source_links(&doc, flag);
+        assert_eq!(links.len(), 4, "{doc}");
+        assert!(
+            doc.contains("./../../First%20%231/A%20%26%20B.al#L4C3"),
+            "{doc}"
+        );
+        for (file, line, col) in [
+            ("Tables/Dispatch.al", 1, 42),
+            ("Uses/Card.al", 4, 17),
+            ("First #1/A & B.al", 4, 3),
+            ("Second/Book.al", 4, 12),
+        ] {
+            let target = root.join(file).canonicalize().unwrap();
+            let fragment = format!("L{line}C{col}");
+            // File URLs omit the verbatim prefix of canonical Windows paths.
+            let expected = url::Url::from_file_path(&target)
+                .unwrap()
+                .to_file_path()
+                .unwrap();
+            assert!(
+                links.iter().any(|link| {
+                    let url = base.join(link).unwrap();
+                    url.fragment() == Some(fragment.as_str())
+                        && url.to_file_path().unwrap() == expected
+                        && expected.canonicalize().unwrap() == target
+                }),
+                "{file} {fragment}: {links:?}"
+            );
+            assert!(
+                doc.replace("\\#", "#").contains(&format!(
+                    "../../{}:{line}:{col}",
+                    file.replace('&', "&amp;")
+                )),
+                "{doc}"
+            );
+        }
+        let stdout = run(&[flag]);
+        let beside = root.join(format!("Tables/report.{ext}"));
+        let saved = run(&[flag, "--output", beside.to_str().unwrap()]);
+        assert!(
+            stdout.status.success() && saved.status.success(),
+            "{stdout:?} {saved:?}"
+        );
+        assert_eq!(std::fs::read(beside).unwrap(), stdout.stdout);
+        assert!(stdout.stdout.ends_with(b"\n"));
+    }
+}
+
+#[test]
+fn output_accepts_normalised_parents_but_requires_a_report_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reports = root.join("Reports");
+    std::fs::create_dir(&reports).unwrap();
+    std::fs::copy(DEMO, root.join("Table.al")).unwrap();
+    let run = |path: &str| {
+        journey_in(
+            root,
+            &["Table.al", "8", "18"],
+            &["--markdown", "--output", path],
+        )
+    };
+    for path in [
+        "Reports/app.json",
+        "Reports/App.JSON",
+        "Reports/new.md/",
+        "Reports/new.md/.",
+    ] {
+        let result = run(path);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{path}: {result:?}"
+        );
+        assert_eq!(std::fs::read_dir(&reports).unwrap().count(), 0);
+    }
+    for path in [
+        "Reports//first.md",
+        "Reports/./second.md",
+        "Reports/third.md",
+    ] {
+        let result = run(path);
+        assert!(
+            result.status.success() && result.stdout.is_empty(),
+            "{path}: {result:?}"
+        );
+        assert!(
+            std::fs::read_to_string(root.join(path))
+                .unwrap()
+                .contains("./../Table.al#L8C18")
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn output_accepts_windows_case_normalisation_but_rejects_junction_ancestors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(r"Reports\Detail")).unwrap();
+    std::fs::copy(DEMO, root.join("Table.al")).unwrap();
+    let run = |path: &str| {
+        journey_in(
+            root,
+            &["Table.al", "8", "18"],
+            &["--markdown", "--output", path],
+        )
+    };
+    let saved = run(r"reports\Detail\first.md");
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(
+        std::fs::read_to_string(root.join(r"Reports\Detail\first.md"))
+            .unwrap()
+            .contains("./../../Table.al#L8C18")
+    );
+
+    // A junction needs no symlink privilege and exercises a non-symlink reparse point.
+    let junction = Command::new("cmd.exe")
+        .current_dir(root)
+        .args(["/D", "/C", "mklink", "/J", "Alias", "Reports"])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let refused = run(r"Alias\Detail\second.md");
+    assert!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "{refused:?}"
+    );
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("symlink aliases"));
+    assert!(!root.join(r"Reports\Detail\second.md").exists());
+}
+
+#[test]
+fn output_requires_a_document_and_a_new_in_project_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("App/Other")).unwrap();
+    std::fs::write(root.join("App/app.json"), "{}").unwrap();
+    std::fs::write(root.join("App/Other/app.json"), "{}").unwrap();
+    std::fs::copy(DEMO, root.join("App/Table.al")).unwrap();
+    std::fs::write(root.join("App/keep.md"), "keep").unwrap();
+    let args = ["App/Table.al", "8", "18"];
+    let help = journey_in(root, &["--help"], &[]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("--output <PATH>")
+    );
+    for options in [
+        &["--output", "App/new.md"][..],
+        &["--json", "--output", "App/new.md"],
+        &["--compact", "--output", "App/new.md"],
+        &["--html", "--json", "--output", "App/new.md"],
+        &["--markdown", "--compact", "--output", "App/new.md"],
+        &["--markdown", "--svg", "--output", "App/new.md"],
+        &["--svg", "--output"],
+        &["--svg", "--output", "App/missing/new.svg"],
+        &["--svg", "--output", "App/../outside.svg"],
+        &["--svg", "--output", "App/Other/new.svg"],
+        &["--svg", "--output", "App/Table.al"],
+        &["--html", "--output", "App/new.AL"],
+        &["--markdown", "--output", "App/keep.md"],
+        &["--markdown", "--output", "App/new.md/"],
+    ] {
+        let result = journey_in(root, &args, options);
+        assert!(!result.status.success(), "{options:?} {result:?}");
+    }
+    write_extra_reference(&root.join("Outside.al"));
+    let result = journey_in(
+        root,
+        &args,
+        &["Outside.al", "--html", "--output", "App/report.html"],
+    );
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(root.join("App")).unwrap().count(), 4);
+    assert_eq!(
+        std::fs::read_dir(root.join("App/Other")).unwrap().count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(root.join("App/Table.al")).unwrap(),
+        std::fs::read(DEMO).unwrap()
+    );
+    assert_eq!(std::fs::read(root.join("App/keep.md")).unwrap(), b"keep");
+}
+
+#[test]
+fn output_cannot_expand_a_working_directory_scope_to_the_app_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cwd = root.join("Sources");
+    std::fs::create_dir_all(cwd.join("Tables")).unwrap();
+    std::fs::write(root.join("app.json"), "{}").unwrap();
+    std::fs::copy(DEMO, cwd.join("Tables/Table.al")).unwrap();
+    write_extra_reference(&root.join("Writer.al"));
+    for args in [
+        &["Tables/Table.al", "8", "18", "--output", "../report.md"][..],
+        &[
+            "Tables/Table.al",
+            "8",
+            "18",
+            "../Writer.al",
+            "--output",
+            "report.md",
+        ],
+        &["Tables/Table.al", "999", "18", "--output", "report.md"],
+    ] {
+        let failed = journey_in(&cwd, args, &["--markdown"]);
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{failed:?}"
+        );
+    }
+    assert!(!root.join("report.md").exists());
+    assert!(!cwd.join("report.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn output_refuses_symlink_destinations_and_resolves_source_aliases() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("Reports")).unwrap();
+    std::fs::copy(DEMO, root.join("Table.al")).unwrap();
+    symlink("Table.al", root.join("Alias.al")).unwrap();
+    symlink("Reports", root.join("Alias")).unwrap();
+    symlink("../Table.al", root.join("Reports/existing")).unwrap();
+    symlink("missing", root.join("Reports/dangling")).unwrap();
+    let run = |path: &str| journey_in(root, &["Alias.al", "8", "18"], &["--svg", "--output", path]);
+    for path in ["Reports/existing", "Reports/dangling", "Alias/new.svg"] {
+        let failed = run(path);
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{failed:?}"
+        );
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("--output"));
+    }
+    assert!(root.join("Reports/existing").is_symlink());
+    assert!(root.join("Reports/dangling").is_symlink());
+    assert_eq!(std::fs::read_dir(root.join("Reports")).unwrap().count(), 2);
+    let saved = run("Reports/new.svg");
+    assert!(saved.status.success(), "{saved:?}");
+    let svg = std::fs::read_to_string(root.join("Reports/new.svg")).unwrap();
+    assert_eq!(svg.matches("./../Table.al#L").count(), 7);
+}
+
+#[test]
+fn dispatch_callers_are_separate_and_link_the_action() {
+    let default: Value = serde_json::from_slice(&run(&["8", "18", "--json"]).stdout).unwrap();
+    assert!(default.get("callers").is_none());
+    let mut graph: Value =
+        serde_json::from_slice(&run(&["17", "21", "--callers", "--compact"]).stdout).unwrap();
+    let calls = graph.as_object_mut().unwrap().remove("callers").unwrap();
+    assert_eq!(graph, default);
+    assert_eq!(calls.as_array().unwrap().len(), 1, "{calls}");
+    let edge = &calls[0];
+    assert_eq!(edge["object"], "page Demo Dispatch Card");
+    assert_eq!(edge["procedure"], "OnAction");
+    assert_eq!(edge["line"], 74);
+    assert_eq!(edge["column"], 29);
+    assert_eq!(edge["writer"]["object"], "codeunit Demo Routing");
+    assert_eq!(edge["writer"]["procedure"], "Book");
+    assert_eq!(edge["writer"]["line"], 15);
+    assert_eq!(edge["writer"]["column"], 15);
+    assert_eq!(reported_file(edge), Path::new(DEMO).canonicalize().unwrap());
+    assert_eq!(reported_file(&edge["writer"]), reported_file(edge));
+    for flag in ["--markdown", "--html", "--svg", ""] {
+        let mut args = vec!["8", "18", "--callers"];
+        if !flag.is_empty() {
+            args.push(flag);
+        }
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+        let doc = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            doc.contains("caller · page Demo Dispatch Card.OnAction → codeunit Demo Routing.Book"),
+            "{doc}"
+        );
+        if flag.is_empty() {
+            assert!(doc.contains("Dispatch.al:74:29"));
+        } else {
+            assert!(source_links(&doc, flag).contains(&"./Dispatch.al#L74C29"));
+        }
+    }
+}
+
+#[test]
+fn only_resolved_calls_to_the_writing_overload_are_included() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("reports")).unwrap();
+    std::fs::write(root.join("app.json"), "{}").unwrap();
+    std::fs::write(root.join("Dispatch.al"), std::fs::read(DEMO).unwrap()).unwrap();
+    std::fs::write(
+        root.join("src/Writers.al"),
+        r#"codeunit 50200 Routes {
+    procedure Save(D: Record "Demo Dispatch")
+    begin
+        D.Validate("Route Code", 'A');
+        D.Validate("Route Code", 'B');
+        Save(D);
+    end;
+    procedure Save() begin end;
+    procedure Batch(D: Record "Demo Dispatch")
+    begin D.ModifyAll("Route Code", 'C'); end;
+    procedure Ambiguous(D: Record "Demo Dispatch")
+    begin D."Route Code" := 'D'; end;
+    procedure Ambiguous(V: Integer) begin end;
+}
+codeunit 50201 Decoy {
+    procedure Save(D: Record "Demo Dispatch") begin end;
+    procedure LocalCall(D: Record "Demo Dispatch") begin Save(D); end;
+}"#,
+    )
+    .unwrap();
+    let prefix = "        /* 🚚 */ Alias.";
+    let source = format!(
+        r#"codeunit 50202 Client {{
+    procedure Go(D: Record "Demo Dispatch")
+    var Alias: Codeunit Routes; Other: Codeunit Decoy; Missing: Codeunit Absent;
+    begin
+{prefix}Save(D);
+        Alias.Batch(D);
+        Alias.Save();
+        Other.Save(D);
+        Missing.Save(D);
+        Alias.Ambiguous(D);
+        Alias.Batch();
+        Save(D);
+        // Alias.Save(D);
+        Message('Alias.Save(D)');
+    end;
+    procedure Wrapper(D: Record "Demo Dispatch") begin Go(D); end;
+    procedure Broken(D: Record "Demo Dispatch")
+    var R: Codeunit Routes; R: Codeunit Decoy;
+    begin R.Save(D); end;
+}}"#
+    );
+    std::fs::write(root.join("src/Call #1.al"), source).unwrap();
+    let args = [
+        "Dispatch.al",
+        "8",
+        "18",
+        "--source-dir",
+        "src",
+        "--callers",
+        "src/Writers.al",
+    ];
+    let output = journey_in(root, &args, &["--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let edges = graph["callers"].as_array().unwrap();
+    let actual: Vec<_> = edges
+        .iter()
+        .map(|e| {
+            (
+                e["procedure"].as_str().unwrap(),
+                e["line"].as_u64().unwrap(),
+                e["writer"]["procedure"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("OnAction", 74, "Book"),
+            ("Go", 5, "Save"),
+            ("Go", 6, "Batch"),
+            ("Save", 6, "Save")
+        ],
+        "{graph}"
+    );
+    let col = prefix.encode_utf16().count() + 1;
+    assert_eq!(edges[1]["column"], col);
+    assert_eq!(
+        reported_file(&edges[1]["writer"]),
+        root.join("src/Writers.al").canonicalize().unwrap()
+    );
+    for flag in ["--markdown", "--html", "--svg"] {
+        let path = format!("reports/test.{}", &flag[2..]);
+        let output = journey_in(root, &args, &[flag, "--output", &path]);
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        let doc = std::fs::read_to_string(root.join(path)).unwrap();
+        assert!(
+            source_links(&doc, flag)
+                .contains(&format!("./../src/Call%20%231.al#L5C{col}").as_str()),
+            "{doc}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_receiver_objects_do_not_choose_the_first_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Dispatch.al"), std::fs::read(DEMO).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("Other.al"),
+        r#"codeunit 50203 "Demo Routing" {
+        procedure Book(D: Record "Demo Dispatch") begin end;
+    }"#,
+    )
+    .unwrap();
+    let output = journey_in(
+        dir.path(),
+        &["Dispatch.al", "8", "18", "Other.al"],
+        &["--callers", "--json"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(graph["callers"], serde_json::json!([]));
+}
+
+#[test]
+fn field_arguments_and_ambiguous_receivers_are_not_writer_calls() {
+    let source = r#"table 50100 Goods { fields { field(1; Qty; Integer) {} field(2; Price; Integer) {} } }
+codeunit 50101 Worker {
+    procedure Price(): Integer
+    var G: Record Goods;
+    begin G.Qty := 1; exit(10); end;
+    procedure Go(G: Record Goods)
+    var A: Codeunit Worker;
+    begin
+        G.Validate(Price, Price());
+        G.SetRange(Price, 7);
+        A.Price();
+    end;
+}
+codeunit 50102 Worker { procedure Price(): Integer begin exit(42); end; }"#;
+    assert_eq!(writer_calls(source, "1", "39"), [(9, 27, 3)]);
+}
+
+fn writer_calls(source: &str, line: &str, col: &str) -> Vec<(u64, u64, u64)> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Test.al"), source).unwrap();
+    let output = journey_in(
+        dir.path(),
+        &["Test.al", line, col],
+        &["--callers", "--compact"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    graph["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            (
+                edge["line"].as_u64().unwrap(),
+                edge["column"].as_u64().unwrap(),
+                edge["writer"]["line"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn writer_overloads_include_the_base_and_all_visible_extensions() {
+    let source = r#"table 50100 Goods {
+    fields { field(1; Qty; Integer) {} }
+    procedure Save(N: Integer) begin Rec.Qty := N; end;
+}
+tableextension 50102 SecondExt extends Goods {
+    procedure Save(N: Integer; X: Integer) begin Rec.Qty := N + X; end;
+}
+codeunit 50103 Driver {
+    procedure Go(G: Record Goods)
+    begin
+        G.Save(1);
+        G.Save(2, 3);
+    end;
+}"#;
+    assert_eq!(writer_calls(source, "2", "23"), [(11, 11, 3), (12, 11, 6)]);
+    let competing = format!(
+        "{source}\ntableextension 50104 ThirdExt extends Goods {{ procedure Save(T: Text; X: Integer) begin end; }}"
+    );
+    assert_eq!(writer_calls(&competing, "2", "23"), [(11, 11, 3)]);
+}
+
+#[test]
+fn an_extension_without_its_base_does_not_resolve_a_call() {
+    let source = r#"table 50100 Goods { fields { field(1; Qty; Integer) {} } }
+tableextension 50102 SecondExt extends Missing {
+    procedure Save(G: Record Goods) begin G.Qty := 1; end;
+}
+codeunit 50103 Driver {
+    procedure Go(G: Record Goods; M: Record Missing) begin M.Save(G); end;
+}"#;
+    assert!(writer_calls(source, "1", "39").is_empty());
+}
+
+#[test]
+fn caller_values_respect_literal_syntax_and_the_outer_receiver() {
+    let source = r#"table 50100 Goods { fields { field(1; Qty; Integer) {} field(2; Price; Integer) {} } }
+codeunit 50101 Worker {
+    local procedure "2026"(): Integer var G: Record Goods; begin G.Qty := 1; exit(7); end;
+    local procedure Price(): Integer var G: Record Goods; begin G.Qty := 1; exit(7); end;
+    procedure Go(H: Codeunit Helper; G: Record Goods)
+    begin
+        Message('%1', 2026);
+        Message('%1', "2026"());
+        H.Validate(Price);
+        H.Validate(Price());
+        G.Validate(Price, 5);
+    end;
+}
+codeunit 50102 Helper { procedure Validate(N: Integer) begin end; }"#;
+    assert_eq!(
+        writer_calls(source, "1", "39"),
+        [(8, 23, 3), (9, 20, 4), (10, 20, 4)]
+    );
+}
+
+#[test]
+fn caller_chain_requires_a_unique_factory() {
+    let source = r#"table 50100 Goods { fields { field(1; Qty; Integer) {} } }
+codeunit 50101 Worker {
+    procedure Save(G: Record Goods) begin G.Qty := 1; end;
+}
+codeunit 50102 Factory { procedure Pick(): Codeunit Worker var W: Codeunit Worker; begin exit(W); end; }
+codeunit 50103 Driver {
+    procedure Go(G: Record Goods; F: Codeunit Factory)
+    begin
+        F.Pick().Save(G);
+    end;
+}"#;
+    assert_eq!(writer_calls(source, "1", "39"), [(9, 18, 3)]);
+    let ambiguous = format!(
+        "{source}\ncodeunit 50104 Factory {{ procedure Pick(): Codeunit Driver var D: Codeunit Driver; begin exit(D); end; }}"
+    );
+    assert!(writer_calls(&ambiguous, "1", "39").is_empty());
+}
+
+#[test]
+fn caller_bare_table_method_checks_competing_extensions() {
+    let source = r#"table 50100 Goods {
+    fields { field(1; Qty; Integer) {} }
+    procedure Save(T: Text) begin end;
+}
+tableextension 50101 Additional extends Goods {
+    procedure Save(N: Integer) begin Rec.Qty := N; end;
+    procedure Go()
+    begin
+        Save('abc');
+        Rec.Save('abc');
+    end;
+}"#;
+    assert!(writer_calls(source, "2", "23").is_empty());
+    assert_eq!(
+        writer_calls(
+            &source
+                .replace("Save(T: Text)", "Save()")
+                .replace("Save('abc')", "Save(1)"),
+            "2",
+            "23"
+        ),
+        [(9, 9, 6), (10, 13, 6)]
+    );
+}
+
+#[test]
+fn caller_qualified_and_literal_dotted_receivers_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        (
+            "Goods.al",
+            "namespace Alpha;\ntable 50100 Goods { fields { field(1; Qty; Integer) {} } }",
+        ),
+        (
+            "Alpha.al",
+            r#"namespace Alpha;
+codeunit 50101 "Beta.Worker" { procedure Save(G: Record Goods) begin G.Qty := 1; end; }"#,
+        ),
+        (
+            "Beta.al",
+            "namespace Beta; using Alpha; codeunit 50102 Worker { procedure Save(G: Record Goods) begin G.Qty := 2; end; }",
+        ),
+        (
+            "Caller.al",
+            r#"namespace Client;
+using Alpha;
+codeunit 50103 Driver {
+    procedure Go(G: Record Goods; Qualified: Codeunit Beta.Worker; Quoted: Codeunit "Beta.Worker")
+    begin
+        Qualified.Save(G);
+        Quoted.Save(G);
+    end;
+}"#,
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), source).unwrap();
+    }
+    let output = journey_in(
+        dir.path(),
+        &["Goods.al", "2", "39", "--source-dir", "."],
+        &["--callers", "--compact"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let edges = graph["callers"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{graph}");
+    for (edge, file) in edges.iter().zip(["Beta.al", "Alpha.al"]) {
+        assert_eq!(
+            reported_file(&edge["writer"]),
+            dir.path().join(file).canonicalize().unwrap()
+        );
+    }
+}
+
+fn integrated_graph(root: &Path, file: &str, line: usize) -> Value {
+    let text = std::fs::read_to_string(root.join(file)).unwrap();
+    let col = text.lines().nth(line - 1).unwrap().find("Qty").unwrap() + 1;
+    let out = journey_in(
+        root,
+        &[
+            file,
+            &line.to_string(),
+            &col.to_string(),
+            "--source-dir",
+            ".",
+        ],
+        &["--compact", "--callers"],
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn integrated_shadowed_method_does_not_poison_field_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let shadow = "G.Validate(Qty, 1);";
+    let real = "G.ModifyAll(Qty, 2);";
+    for (first, second, line) in [(shadow, real, 5), (real, shadow, 4)] {
+        let source = format!("table 50100 Goods {{ fields {{ field(1; Qty; Integer) {{}} }} procedure Validate(N: Integer; V: Integer) begin end; }}
+codeunit 50101 Writer {{
+procedure Save(G: Record Goods; Qty: Integer) begin
+{first}
+{second}
+end;
+procedure Go(G: Record Goods) begin Save(G, 5); end;
+}}");
+        std::fs::write(dir.path().join("Writer.al"), source).unwrap();
+        let g = integrated_graph(dir.path(), "Writer.al", line);
+        assert_eq!(g["sites"].as_array().unwrap().len(), 2, "{g}");
+        assert_eq!(g["sites"][1]["kind"], "modifyAll");
+        assert_eq!(g["callers"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn integrated_record_qualification_survives_field_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        (
+            "Qualified.al",
+            "namespace Beta; table 50100 Goods { fields { field(1; Qty; Integer) {} } }",
+        ),
+        (
+            "Quoted.al",
+            r#"namespace Alpha; table 50101 "Beta.Goods" { fields { field(1; Qty; Integer) {} } }"#,
+        ),
+        (
+            "Writer.al",
+            r#"namespace App; using Alpha;
+codeunit 50102 Writer {
+procedure SaveQualified(A: Record Beta.Goods) begin
+A.Qty := 1;
+A.Validate(Qty, 1);
+end;
+procedure SaveQuoted(B: Record "Beta.Goods") begin
+B.Qty := 2;
+B.Validate(Qty, 2);
+end;
+procedure Go(A: Record Beta.Goods; B: Record "Beta.Goods") begin SaveQualified(A); SaveQuoted(B); end;
+}"#,
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), source).unwrap();
+    }
+    for (line, table, writer) in [
+        (4, "Goods", "SaveQualified"),
+        (8, "Beta.Goods", "SaveQuoted"),
+    ] {
+        let g = integrated_graph(dir.path(), "Writer.al", line);
+        assert_eq!(g["table"], table, "{g}");
+        assert_eq!(g, integrated_graph(dir.path(), "Writer.al", line + 1));
+        assert_eq!(g["sites"].as_array().unwrap().len(), 3);
+        assert_eq!(g["callers"].as_array().unwrap().len(), 1);
+        assert_eq!(g["callers"][0]["writer"]["procedure"], writer);
+    }
+}
+
+#[test]
+fn integrated_ambiguous_factory_never_selects_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Writer.al"),
+        "table 50100 Goods { fields { field(1; Qty; Integer) {} } }
+table 50101 Other { fields { field(1; Qty; Integer) {} } }
+codeunit 50102 Writer { procedure Save(F: Codeunit Factory) begin
+F.Pick().Validate(Qty, 1);
+F.Pick().Qty := 2;
+end; }",
+    )
+    .unwrap();
+    for (a, b) in [("Goods", "Other"), ("Other", "Goods")] {
+        for (id, table) in [(50103, a), (50104, b)] {
+            std::fs::write(
+                dir.path().join(format!("{id}.al")),
+                format!("codeunit {id} Factory {{ procedure Pick(): Record {table} begin end; }}"),
+            )
+            .unwrap();
+        }
+        for line in [4, 5] {
+            let g = integrated_graph(dir.path(), "Writer.al", line);
+            assert!(g.get("error").is_some(), "{g}");
+        }
+        for line in [1, 2] {
+            let g = integrated_graph(dir.path(), "Writer.al", line);
+            assert_eq!(g["sites"].as_array().unwrap().len(), 1, "{g}");
+        }
+    }
+}
+
+#[test]
+fn r2_factory_returns_and_page_tables_preserve_qualification() {
+    for (ty, expected) in [("Beta.Goods", "Goods"), (r#""Beta.Goods""#, "Beta.Goods")] {
+        for page in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            for (file, source) in [
+                (
+                    "Qualified.al",
+                    "namespace Beta; table 50100 Goods { fields { field(1; Qty; Integer) {} } }",
+                ),
+                (
+                    "Quoted.al",
+                    r#"namespace Alpha; table 50101 "Beta.Goods" { fields { field(1; Qty; Integer) {} } }"#,
+                ),
+            ] {
+                std::fs::write(dir.path().join(file), source).unwrap();
+            }
+            let (owner, receiver) = if page {
+                (
+                    format!("page 50102 Card {{ SourceTable = {ty}; procedure Save()"),
+                    "Rec",
+                )
+            } else {
+                (
+                    format!(
+                        "codeunit 50103 Factory {{ procedure Pick(): Record {ty} begin end; }} codeunit 50102 Writer {{ procedure Save(F: Codeunit Factory)"
+                    ),
+                    "F.Pick()",
+                )
+            };
+            std::fs::write(dir.path().join("Writer.al"), format!("namespace App; using Alpha; {owner} begin\n{receiver}.Qty := 1;\n{receiver}.Validate(Qty, 2);\nend; }}")).unwrap();
+            for line in [2, 3] {
+                let g = integrated_graph(dir.path(), "Writer.al", line);
+                assert_eq!(g["table"], expected, "{g}");
+            }
+        }
+    }
+}
+
+#[test]
+fn r2_implicit_factory_requires_a_unique_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Writer.al"),
+        "table 50100 Goods { fields { field(1; Qty; Integer) {} } }
+table 50101 Other { fields { field(1; Qty; Integer) {} } }
+codeunit 50102 Writer { procedure Save(F: Codeunit Factory) begin
+F.Pick.Validate(Qty, 1);
+F.Pick.Qty := 2;
+end; }",
+    )
+    .unwrap();
+    for (id, table) in [(50103, "Goods"), (50104, "Other")] {
+        std::fs::write(
+            dir.path().join(format!("{id}.al")),
+            format!("codeunit {id} Factory {{ procedure Pick(): Record {table} begin end; }}"),
+        )
+        .unwrap();
+        for line in [4, 5] {
+            let g = integrated_graph(dir.path(), "Writer.al", line);
+            if id == 50103 {
+                assert_eq!(g["table"], "Goods", "{g}");
+            } else {
+                assert!(g.get("error").is_some(), "{g}");
+            }
+        }
+    }
+}
+
+#[test]
+fn r2_only_accessible_matching_record_methods_shadow_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (methods, write) in [
+        (
+            "procedure Validate(N: Integer; V: Integer) begin end; procedure Validate(N: Text; V: Text) begin end;",
+            false,
+        ),
+        ("procedure Validate(N: Integer) begin end;", true),
+        (
+            "procedure Validate(N: Integer; V: Integer; Extra: Boolean := false) begin end;",
+            false,
+        ),
+        (
+            "local procedure Validate(N: Integer; V: Integer) begin end;",
+            true,
+        ),
+        (
+            "procedure Validate(N: Integer; V: Integer) begin end;",
+            false,
+        ),
+    ] {
+        std::fs::write(
+            dir.path().join("Writer.al"),
+            format!(
+                "table 50100 Goods {{ fields {{ field(1; Qty; Integer) {{}} }} {methods} }}
+codeunit 50101 Writer {{ procedure Save(G: Record Goods; Qty: Integer) begin
+G.Validate(Qty, 1);
+end; procedure Go(G: Record Goods) begin Save(G, 2); end; }}"
+            ),
+        )
+        .unwrap();
+        let g = integrated_graph(dir.path(), "Writer.al", 1);
+        assert_eq!(
+            g["sites"].as_array().unwrap().len(),
+            1 + usize::from(write),
+            "{methods}: {g}"
+        );
+        assert_eq!(g["callers"].as_array().unwrap().len(), usize::from(write));
+        assert_eq!(
+            integrated_graph(dir.path(), "Writer.al", 3)
+                .get("error")
+                .is_none(),
+            write
+        );
     }
 }

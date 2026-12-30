@@ -134,9 +134,9 @@ fn hover_at_node(
 
     let resolver = al_syntax::TypeResolver::new(tree, text);
     match resolution::access_target(workspace, uri, text, tree, &resolver, node, position)? {
-        Some(resolution::AccessTarget::SectionName | resolution::AccessTarget::UnresolvedWith) => {
-            return Ok(None)
-        }
+        Some(
+            resolution::AccessTarget::SectionName | resolution::AccessTarget::UnresolvedReceiver,
+        ) => return Ok(None),
         Some(resolution::AccessTarget::Member {
             receiver,
             name,

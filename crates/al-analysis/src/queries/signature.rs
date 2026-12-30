@@ -473,11 +473,24 @@ fn declared_signatures(
                 Some((uri, position)),
                 |mut source| {
                     source.external |= public_only;
-                    signatures.extend(
-                        source
-                            .procedures(Some(name))
-                            .map(|child| source_signature(child, active)),
-                    );
+                    for child in source.procedures(Some(name)) {
+                        let mut signature = source_signature(child, active);
+                        // Display parameters omit optionality. Use the same
+                        // trailing defaults as navigation for AL source.
+                        if let Some(counts) = al_syntax::find_node_at_position(
+                            source.tree,
+                            source.text,
+                            child.selection_range.start,
+                        )
+                        .and_then(|node| binding::outermost_name(node).parent())
+                        .and_then(resolution::calls::parameter_counts)
+                        {
+                            for param in signature.parameters.iter_mut().skip(*counts.start()) {
+                                param.is_optional = true;
+                            }
+                        }
+                        signatures.push(signature);
+                    }
                 },
             );
         }
@@ -499,6 +512,22 @@ fn declared_signatures(
         }
     }
     signatures
+}
+
+/// Go-to-definition may return a sole wrong-arity declaration, or no
+/// declaration for an ambiguous overload. Neither determines whether an
+/// explicit record call can safely be treated as a platform field method.
+pub(crate) fn shadows_record_method(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    receiver: &resolution::ResolvedType,
+    name: &str,
+    count: Option<usize>,
+) -> bool {
+    declared_signatures(workspace, uri, position, receiver, name, 0, true)
+        .iter()
+        .any(|sig| count.is_none_or(|n| sig.accepts_arity(n)))
 }
 
 pub(super) struct RecordCall {

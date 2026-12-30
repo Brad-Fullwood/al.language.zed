@@ -75,6 +75,15 @@ impl CallContext<'_> {
             let Some(name) = al_syntax::node_text_clean(member, self.text.as_bytes()) else {
                 return Ok(None);
             };
+            // AL permits F.Pick and F.Pick(). Neither spelling proves
+            // which source owns Pick when the receiver is duplicated.
+            if crate::resolution::workspace_objects::ambiguous_receiver_source(
+                self.workspace,
+                self.uri,
+                &ty,
+            ) {
+                return Ok(None);
+            }
             if suffix.kind() == "member_call_suffix" {
                 let Some(help) = signature::receiver_signatures(self, &ty, &name, 0) else {
                     return Ok(None);
@@ -85,17 +94,27 @@ impl CallContext<'_> {
                 ty = next;
                 continue;
             }
-            let Some(next) = members::resolve_member_at(
+            let Some(resolved) = members::resolve_member_at(
                 self.workspace,
                 self.uri,
                 &ty,
                 &name,
-                ProcedureLookup::Call(None),
+                ProcedureLookup::Call(Some(0)),
                 Some(self.position),
             )?
-            .and_then(|member| member.type_info) else {
+            else {
                 return Ok(None);
             };
+            let next = if matches!(
+                resolved.kind,
+                crate::resolution::ResolvedMemberKind::Procedure { .. }
+            ) {
+                signature::receiver_signatures(self, &ty, &name, 0)
+                    .and_then(|help| self.call_result(None, &help.signatures))
+            } else {
+                resolved.type_info
+            };
+            let Some(next) = next else { return Ok(None) };
             ty = next;
         }
         Ok(Some(ty))

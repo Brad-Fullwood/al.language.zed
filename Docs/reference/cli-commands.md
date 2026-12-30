@@ -302,7 +302,7 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 | `graph` | `--format json\|dot\|summary` (summary, the default, prints node and edge counts), global `--scope workspace\|packages\|all` | Insight graph export. The daemon exports every loaded package by default, and an explicit scope over 50000 nodes plus edges is refused with an error that names the size and the cap. Without `--scope`, a graph over the cap falls back to scope workspace, prints one stderr line with the counts and exits 0. An explicit `--scope all` over the cap keeps the error and exit 1. `--scope workspace` keeps the workspace's objects and the nodes one edge away |
 | `insight-stats` | | Node/edge counts |
 | `impact <symbol>` | `--table` | Who consumes this symbol/table |
-| `field-journey <file> <line> <col> [sources]...` | `--json`, `--compact`, `--markdown`, `--svg`, `--html` | [Trace one declared table field](#field-journey) in the supplied files offline |
+| `field-journey <file> <line> <col> [sources]...` | `--source-dir DIR` (repeatable), `--callers`, `--json`, `--compact`, `--markdown`, `--svg`, `--html`, `--output PATH` | [Trace one declared table field](#field-journey) offline |
 | `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery. `--table` alone gives the events the table publishes and the events with a `var` record of it, and with `--object` it keeps only the events with such a record. `--field` keeps events with a `var` record whose table has the field: the `--table` when one is given (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
 | `metrics <file>` or `metrics --all` | `--threshold-cyclomatic N --threshold-cognitive N` | Complexity |
 | `dead-code` | | Unused procedures/fields/subscribers (with confidence). Exit 1 on a medium or high confidence finding, exit 0 when all findings are low |
@@ -321,21 +321,59 @@ A successful local build alone does not establish cloud acceptance or equivalenc
 
 ### Field Journey
 
-Select the field name in its table declaration using a 1-based line and
-1-based UTF-16 column. Append any other AL files to search. From the repository
-root, trace `"Route Code"` in the [dispatch fixture](../../crates/al-explorer/tests/fixtures/Dispatch.al):
+Select the field name in its table declaration or at an unambiguous use
+such as an assignment, a `Validate` argument or a `Rec` reference. Use a
+1-based line and 1-based UTF-16 column. By default only the selected file
+is searched. Append individual files or repeat `--source-dir DIR` to search
+folders recursively. Include the declaration when starting from a use.
+The graph always starts at the declaration.
+
+From the repository root, trace `"Route Code"` in the [dispatch fixture](../../crates/al-explorer/tests/fixtures/Dispatch.al):
 
 ```sh
 al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18
-al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18 --compact
+al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 29 31 --compact
+al-explorer field-journey crates/al-explorer/tests/fixtures/Dispatch.al 8 18 --callers --html
 ```
+
+`--callers` adds direct calls to procedures containing a confirmed write.
+For example, the six field sites stay unchanged and the page trigger
+`OnAction` calls `Demo Routing.Book` at line 74, column 29. The link opens
+the call. The numbers beside the writer locate its declaration. JSON adds
+a separate `callers` array with a nested `writer` for each call. Positions
+are one-based with UTF-16 columns. The scan stops after one hop and skips
+ambiguous calls. It cannot establish which record was passed, whether a
+write ran or whether an event fired.
+
+To include a local app and a shared folder, run this from the app root.
+Use `--source-dir .` on its own to search just the app tree.
+
+```sh
+al-explorer field-journey src/Dispatch.al 8 18 --source-dir . --source-dir ../Shared --json
+```
+
+The selected file and any listed files are included even outside those
+folders. Each folder adds sorted `.al` files (any letter case), skipping
+child symlinks, hidden directories, `target` and `node_modules`. Overlapping
+paths count once, with explicit files taking precedence for export links.
+A missing or unreadable folder stops the command.
 
 The scan runs without a daemon or tenant. It reports assignments, writes via
 `Validate` and `ModifyAll`, reads and uncertain uses. It omits unresolved
 references and lists dynamic `RecordRef.Field` lookups separately because
 their targets are unknown. Subscriber labels do not establish execution order.
 
-Choose one export format and redirect stdout beside the declaration file.
+Choose one export format. Use `--output PATH` to create a new report in an
+existing directory in the declaration project. Relative paths start at the
+working directory. The CLI links sources from the report directory and leaves
+stdout empty on success. It refuses existing files, symlinks at the destination,
+AL filenames, `app.json` in any letter case, nested app projects and ambiguous
+directory aliases. Use the real directory path. JSON and compact output cannot be saved this way.
+
+```sh
+al-explorer field-journey src/Writer.al 5 11 --source-dir src --html --output "Reports/Route #1.html"
+```
+
 The HTML diagram links to expandable evidence and needs no JavaScript or
 network access. The SVG and Markdown link directly to the AL sources.
 
@@ -346,7 +384,7 @@ al-explorer field-journey Dispatch.al 8 18 --svg > journey.svg
 al-explorer field-journey Dispatch.al 8 18 --html > journey.html
 ```
 
-The CLI writes to stdout and cannot detect the destination. Save the export
+Without `--output`, the CLI writes to stdout. Redirect the export
 beside the declaration path as entered, including when that path is a symlink.
 If the directory is a symlink, open the export through the same directory
 path you supplied to the CLI. Links point from there to the resolved sources.

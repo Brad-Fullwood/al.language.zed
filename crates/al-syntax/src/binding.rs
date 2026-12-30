@@ -178,6 +178,17 @@ pub fn is_reference_name(node: Node, source: &[u8]) -> bool {
     if !is_name_node(node) && node.kind() != "control_keyword" {
         return false;
     }
+    // A qualified section source (e.g. Rec.Code) also has flat tokens.
+    // Only its member is a reference, never the control name or a type.
+    if node
+        .parent()
+        .filter(|n| n.kind() == "parenthesized_block")
+        .and_then(|head| head.parent())
+        .and_then(|section| section_source(section, source))
+        .is_some_and(|s| s.receiver.is_some() && s.member == node)
+    {
+        return true;
+    }
     let Some(head) = node.parent().filter(|&n| is_field_header(n, source)) else {
         return false;
     };
@@ -229,7 +240,8 @@ pub fn is_member_access(node: Node) -> bool {
 
 /// The token before `node` in a flat list of tokens, when it is `.` or `::`.
 fn access_before<'a>(node: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
-    node.prev_sibling()
+    std::iter::successors(node.prev_sibling(), |n| n.prev_sibling())
+        .find(|n| n.kind() != "comment")
         .filter(|before| matches!(before.utf8_text(source), Ok("." | "::")))
 }
 
@@ -312,7 +324,13 @@ pub fn object_property(object: Node, source: &[u8], property: &str) -> Option<St
         .child_by_field_name("value")?
         .utf8_text(source)
         .ok()?;
-    let table = crate::clean_identifier(value.trim());
+    let value = value.trim().trim_matches('\'');
+    // Keep source spelling until the resolver distinguishes a quoted
+    // literal dot from a namespace separator.
+    if property.eq_ignore_ascii_case("SourceTable") && value.contains('.') {
+        return Some(value.to_owned());
+    }
+    let table = crate::clean_identifier(value);
     (!table.is_empty()).then_some(table)
 }
 

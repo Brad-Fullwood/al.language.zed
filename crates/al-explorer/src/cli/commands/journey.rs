@@ -1,7 +1,8 @@
-use super::{json_text, report_error, terminal_lines, terminal_text};
+use super::{collect_al_files, json_text, report_error, terminal_lines, terminal_text};
 use crate::cli::JourneyExport;
 use crate::journey_export::{self, Format};
-use al_analysis::queries::references::journey::field_journey;
+use al_analysis::queries::references::journey::field_journey_with_callers;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,7 +10,8 @@ pub fn run(
     file: &Path,
     line: u32,
     col: u32,
-    sources: &[PathBuf],
+    mut sources: Vec<PathBuf>,
+    source_dirs: &[PathBuf],
     json: bool,
     export: JourneyExport,
 ) -> ExitCode {
@@ -28,14 +30,31 @@ pub fn run(
             true,
         );
     }
-    let result = match field_journey(file, line, col, sources) {
+    // field_journey keeps the first spelling of each path for export links.
+    for dir in source_dirs {
+        match collect_al_files(dir) {
+            Ok(files) => sources.extend(files),
+            Err(error) => return report_error(&error, json),
+        }
+    }
+    let result = match field_journey_with_callers(file, line, col, &sources, export.callers) {
         Ok(result) => result,
         Err(error) => return report_error(&error, json),
     };
     if let Some(format) = format {
-        match journey_export::render(&result, format, file) {
-            Ok(document) => println!("{}", terminal_lines(&document)),
+        let document = match journey_export::render(&result, format, export.output.as_deref()) {
+            Ok(document) => document,
             Err(error) => return report_error(error, false),
+        };
+        if let Some(path) = document.destination {
+            if let Err(error) = save_report(&path, &document.text) {
+                return report_error(
+                    &format!("Cannot save --output {}: {error}", path.display()),
+                    false,
+                );
+            }
+        } else {
+            println!("{}", terminal_lines(&document.text));
         }
     } else if json {
         match json_text(&result) {
@@ -65,6 +84,18 @@ pub fn run(
             );
             println!("{}", terminal_text(&row));
         }
+        for edge in result.callers.iter().flatten() {
+            let w = &edge.writer;
+            let location = format!("{}:{}:{}", w.file.display(), w.line, w.column);
+            let row = format!(
+                "{}  {}:{}:{}",
+                journey_export::caller_label(edge, &location),
+                edge.file.display(),
+                edge.line,
+                edge.column
+            );
+            println!("{}", terminal_text(&row));
+        }
         for lookup in result.dynamic_lookups {
             let row = format!(
                 "unknown      RecordRef.Field (unattributed)  {}:{}:{}",
@@ -77,4 +108,30 @@ pub fn run(
         println!("{}", terminal_text(result.limits));
     }
     ExitCode::SUCCESS
+}
+
+// File::create_new would expose a partial report if writing failed.
+fn save_report(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    writeln!(file, "{}", terminal_lines(text))?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::save_report;
+
+    #[test]
+    fn saved_report_escapes_controls_and_keeps_line_breaks_and_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.md");
+        save_report(&path, "one\tcell\r\ntwo\x1b[31m").unwrap();
+        assert!(save_report(&path, "replacement").is_err());
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "one\tcell\r\ntwo\\u{1b}[31m\n"
+        );
+    }
 }

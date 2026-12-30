@@ -6,7 +6,9 @@ use crate::queries::{
 };
 use crate::resolution::{
     access_path::{member_receiver, Receiver},
+    calls::CallSyntax,
     workspace_objects::{declared_object, unique_table_field},
+    ResolvedType,
 };
 use al_syntax::{
     binding::{
@@ -16,19 +18,48 @@ use al_syntax::{
     IdentifierText,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 use url::Url;
 
 #[derive(Serialize)]
 pub struct Journey {
+    /// As supplied, so relative export links respect symlinked directories.
+    #[serde(skip)]
+    pub declaration_path: PathBuf,
     pub table: String,
     pub field: String,
     pub sites: Vec<Site>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callers: Option<Vec<Caller>>,
     pub dynamic_lookups: Vec<Lookup>,
     pub limits: &'static str,
 }
+
+#[derive(Serialize)]
+pub struct Caller {
+    pub file: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub object: String,
+    pub procedure: String,
+    pub writer: Writer,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Writer {
+    pub file: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub object: String,
+    pub procedure: String,
+    #[serde(skip)]
+    arity: std::ops::RangeInclusive<usize>,
+}
+
+// A name only narrows the candidates. The resolved declaration is the key.
+type Writers = HashMap<String, HashMap<(Url, u32, u32), Writer>>;
 
 /// File-wide leads, deliberately separate from references to the selected field.
 #[derive(Serialize)]
@@ -49,14 +80,25 @@ pub struct Site {
     pub kind: &'static str,
 }
 
-const SELECT: &str = "Select the name of a declared table field (1-based line and UTF-16 column)";
+const SELECT: &str =
+    "Select a table field declaration or an unambiguous field use (1-based line and UTF-16 column)";
 
-/// The first file holds the declaration. Only explicitly supplied files are indexed.
+/// The first file holds the selection. Only explicitly supplied files are indexed.
 pub fn field_journey(
     file: &Path,
     line: u32,
     column: u32,
     others: &[PathBuf],
+) -> Result<Journey, String> {
+    field_journey_with_callers(file, line, column, others, false)
+}
+
+pub fn field_journey_with_callers(
+    file: &Path,
+    line: u32,
+    column: u32,
+    others: &[PathBuf],
+    include_callers: bool,
 ) -> Result<Journey, String> {
     let position = Position {
         line: line.checked_sub(1).ok_or(SELECT)?,
@@ -64,8 +106,12 @@ pub fn field_journey(
     };
     let ws = Workspace::new();
     let mut files = BTreeMap::new();
+    // ReceiverSource borrows the indexed syntax tree but carries no URI.
+    // Keep its identity, since different files can have identical source.
+    let mut indexed = HashMap::new();
     let mut selected = None;
     for path in std::iter::once(file).chain(others.iter().map(PathBuf::as_path)) {
+        let entered = path;
         let path = path
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -85,31 +131,59 @@ pub fn field_journey(
         // Match on_document_change's index key. A canonical Windows path can
         // have a verbatim prefix that the file URL does not retain.
         let indexed_path = uri.to_file_path().map_err(|_| "Invalid file path")?;
-        files.insert(uri, indexed_path);
+        if include_callers {
+            if let Some(entry) = ws.file_index.cached_parse_entry(&indexed_path) {
+                indexed.insert(entry.1.root_node().id(), uri.clone());
+            }
+        }
+        files.insert(uri, (indexed_path, entered));
     }
     let uri = selected.as_ref().ok_or(SELECT)?;
     let (text, tree) = al_source::parsing::get_or_parse(&ws.documents, uri).ok_or(SELECT)?;
     let node = al_syntax::find_node_at_position(&tree, &text, position.into()).ok_or(SELECT)?;
-    let (object, field, start) = selected_field(&text, node, position).ok_or(SELECT)?;
-    // CLI journeys still start exclusively at a base-table declaration.
-    if object.child_by_field_name("kind").map(|n| n.kind()) != Some("kw_table") {
-        return Err(SELECT.into());
-    }
-    let table = unique_table(&ws, uri, &text, object, &field)?;
+    let (table, field, (uri, start)) =
+        if let Some((object, field, start)) = selected_field(&text, node, position) {
+            if !base_table(object) {
+                return Err(SELECT.into());
+            }
+            let table = unique_table(&ws, uri, &text, object, &field)?;
+            (table, field, (uri.clone(), start))
+        } else {
+            let name = field_use_name(node, &text).ok_or(SELECT)?;
+            let (spelling, target) =
+                resolve_field_use(&ws, uri, &text, &tree, name, position).ok_or(SELECT)?;
+            let declaration = unique_target(&ws, &target, &spelling).ok_or(SELECT)?;
+            if !declaration.base {
+                return Err(SELECT.into());
+            }
+            (declaration.table, declaration.field, target)
+        };
+    let declaration_path = files.get(&uri).ok_or(SELECT)?.1.to_owned();
     let mut sites = Vec::new();
-    visit_field_sites(&ws, uri, start, |site| {
-        if let Some(row) = describe(&ws, &site, &files[site.uri]) {
+    let mut writers = Writers::new();
+    let mut callers = include_callers.then(Vec::new);
+    visit_field_sites(&ws, &uri, start, |site| {
+        if let Some(row) = describe(&ws, &site, &files[site.uri].0) {
+            if include_callers && matches!(row.kind, "assignment" | "validate" | "modifyAll") {
+                remember_writer(&ws, &site, &row, (&uri, start), &mut writers);
+            }
             sites.push(row);
         }
     })?;
     sites.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
     let mut dynamic_lookups = Vec::new();
-    for (uri, path) in files {
+    for (uri, (path, _)) in files {
         let (text, tree) =
             al_source::parsing::get_or_parse(&ws.documents, &uri).ok_or("Missing source")?;
-        let resolver = al_syntax::TypeResolver::new(&tree, &text);
+        let mut ctx = CallContext::new(&ws, &uri, &text, &tree, Position::default());
+        let mut incoming = callers.as_mut().filter(|_| !writers.is_empty());
         al_syntax::walk_tree(tree.root_node(), &mut |node| {
-            if let Some(pos) = record_ref_lookup(node, text.as_bytes(), &resolver) {
+            if let Some(edges) = &mut incoming {
+                if let Some(edge) = caller(&mut ctx, node, &path, &writers, &indexed) {
+                    edges.push(edge);
+                }
+            }
+            if let Some(pos) = record_ref_lookup(node, text.as_bytes(), &ctx.resolver) {
                 dynamic_lookups.push(Lookup {
                     file: path.clone(),
                     line: pos.line + 1,
@@ -119,12 +193,251 @@ pub fn field_journey(
         });
     }
     Ok(Journey {
+        declaration_path,
         table,
         field,
         sites,
+        callers,
         dynamic_lookups,
         limits: "Static sites in supplied files only. RecordRef.Field lookups are file-wide leads with unknown targets. Unresolved references are omitted. Subscriber attributes do not prove execution or order.",
     })
+}
+
+fn remember_writer(
+    ws: &Workspace,
+    site: &BoundOccurrence<'_>,
+    row: &Site,
+    target: (&Url, Position),
+    writers: &mut Writers,
+) -> Option<()> {
+    use crate::resolution::calls::parameter_counts;
+    let node = site
+        .tree
+        .root_node()
+        .descendant_for_byte_range(site.span.start_byte, site.span.end_byte)?;
+    let proc = ancestors(node).find(|n| n.kind() == "procedure_declaration")?;
+    let bytes = site.text.as_bytes();
+    let name = proc.child_by_field_name("name")?;
+    let start = al_syntax::ts_range_to_syntax(&name.range(), bytes).start;
+    let key = (site.uri.clone(), start.line, start.character);
+    let procedure = al_syntax::node_text_clean(name, bytes)?;
+    let writers = writers.entry(procedure.identifier_key()).or_default();
+    if writers.contains_key(&key) {
+        return Some(());
+    }
+    // Find References can accept a first-match receiver. Apply the writer
+    // navigation checks before treating that site as a call target.
+    let ctx = CallContext::new(ws, site.uri, site.text, site.tree, site.range.start);
+    let field = outermost_name(node);
+    if al_syntax::binding::is_member_access(field) || field_argument(field, bytes).is_some() {
+        let (uri, pos) = record_field(&ctx, field, true)?;
+        if (&uri, pos) != target {
+            return None;
+        }
+    } else {
+        unique_with(&ctx, field)?;
+    }
+    writers.insert(
+        key,
+        Writer {
+            file: row.file.clone(),
+            line: start.line + 1,
+            column: start.character + 1,
+            object: row.object.clone(),
+            procedure,
+            arity: parameter_counts(proc)?,
+        },
+    );
+    Some(())
+}
+
+fn caller(
+    ctx: &mut CallContext<'_>,
+    node: Node<'_>,
+    path: &Path,
+    writers: &Writers,
+    indexed: &HashMap<usize, Url>,
+) -> Option<Caller> {
+    let bytes = ctx.text.as_bytes();
+    let member = match node.kind() {
+        "member_call_suffix" | "member_suffix" => node.child_by_field_name("member")?,
+        "primary_expression" => node.named_child(0)?,
+        _ => return None,
+    };
+    if !al_syntax::binding::is_identifier_occurrence(member) {
+        return None;
+    }
+    let syntax = CallSyntax::at(member);
+    let count = syntax.argument_count()?;
+    let name = al_syntax::node_text_clean(member, bytes)?;
+    let writers = writers.get(&name.identifier_key())?;
+    if !al_syntax::binding::in_code(member) || node.has_error() {
+        return None;
+    }
+    let start = al_syntax::ts_range_to_syntax(&member.range(), bytes).start;
+    ctx.position = start.into();
+    let owner = ancestors(node).find(|n| n.kind() == "object_declaration")?;
+    // Definition's final workspace-wide name fallback is unsafe for edges.
+    let target: (Url, Position) = if node.kind() == "primary_expression" {
+        if field_argument(member, bytes).is_some() {
+            // Validate and SetRange can also be ordinary codeunit procedures.
+            // Accept a value argument only on a proven non-record method.
+            let args = ancestors(member).find(|n| n.kind() == "argument_list")?;
+            let method = args.parent()?.child_by_field_name("member")?;
+            let receiver = checked_receiver(ctx, method, indexed)?;
+            if receiver.type_name.is_identifier("Record") {
+                return None;
+            }
+            member_call(
+                ctx,
+                &receiver,
+                &al_syntax::node_text_clean(method, bytes)?,
+                CallSyntax::at(method).argument_count()?,
+                indexed,
+            )?;
+        }
+        if with_records(member).next().is_some()
+            || (!syntax.is_explicit() && ctx.resolver.resolve_type(&name, start).is_some())
+        {
+            return None;
+        }
+        if is_table(owner) {
+            let receiver = ResolvedType {
+                type_name: "Record".into(),
+                type_subtype: Some(table_name(owner, bytes)?),
+            };
+            member_call(ctx, &receiver, &name, count, indexed)?
+        } else {
+            let range = crate::queries::definition::find_same_file_procedure_decl(
+                ctx.tree,
+                bytes,
+                &name,
+                member,
+                Some(count),
+            )
+            .ok()??;
+            (
+                ctx.uri.clone(),
+                al_syntax::ts_range_to_syntax(&range, bytes).start.into(),
+            )
+        }
+    } else {
+        let receiver = checked_receiver(ctx, member, indexed)?;
+        member_call(ctx, &receiver, &name, count, indexed)?
+    };
+    let writer = writers.get(&(target.0, target.1.line, target.1.character))?;
+    if !writer.arity.contains(&count) {
+        return None;
+    }
+    let proc = ancestors(node).find(|n| {
+        matches!(
+            n.kind(),
+            "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
+        )
+    })?;
+    let kind = owner.child_by_field_name("kind")?.utf8_text(bytes).ok()?;
+    Some(Caller {
+        file: path.to_owned(),
+        line: start.line + 1,
+        column: start.character + 1,
+        object: format!("{kind} {}", al_syntax::extract_object_name(owner, bytes)?),
+        procedure: al_syntax::node_text_clean(proc.child_by_field_name("name")?, bytes)?,
+        writer: writer.clone(),
+    })
+}
+
+// Chain inference can use the first available signature. Require each
+// intermediate source call to resolve uniquely before trusting its result.
+fn checked_receiver(
+    ctx: &CallContext<'_>,
+    member: Node<'_>,
+    indexed: &HashMap<usize, Url>,
+) -> Option<ResolvedType> {
+    unique_receiver(ctx, member)?;
+    let chain = Receiver::before_member(member)?;
+    let bytes = ctx.text.as_bytes();
+    let mut cursor = chain.postfix.walk();
+    for part in chain
+        .postfix
+        .named_children(&mut cursor)
+        .take_while(|n| n.end_byte() <= chain.end)
+    {
+        if part.kind() == "member_call_suffix" {
+            let method = part.child_by_field_name("member")?;
+            let receiver = ctx.resolve_chain(Receiver::before_member(method)?).ok()??;
+            member_call(
+                ctx,
+                &receiver,
+                &al_syntax::node_text_clean(method, bytes)?,
+                CallSyntax::at(method).argument_count()?,
+                indexed,
+            )?;
+        }
+    }
+    ctx.resolve_chain(chain).ok()?
+}
+
+// Navigation may take the first member it finds. A call needs one visible
+// overload across the base object and all extensions, including non-writers.
+fn member_call(
+    ctx: &CallContext<'_>,
+    receiver: &crate::resolution::ResolvedType,
+    name: &str,
+    count: usize,
+    indexed: &HashMap<usize, Url>,
+) -> Option<(Url, Position)> {
+    use crate::resolution::{
+        calls::parameter_counts,
+        workspace_objects::{duplicate_declarations, visit_receiver_sources},
+    };
+    let ws = ctx.workspace;
+    let mut base = false;
+    let mut candidate = None;
+    let mut valid = true;
+    visit_receiver_sources(ws, receiver, Some((ctx.uri, ctx.position)), |source| {
+        let Some(uri) = indexed.get(&source.tree.root_node().id()) else {
+            valid = false;
+            return;
+        };
+        if !base {
+            let Some(path) = uri.to_file_path().ok() else {
+                valid = false;
+                return;
+            };
+            let objects = ws.file_index.object_infos_in(&path);
+            let Some(info) = objects.iter().find(|o| o.range == source.range) else {
+                valid = false;
+                return;
+            };
+            // Without a base, the resolver may still offer extension completions.
+            base = !info.kind.ends_with("extension")
+                && duplicate_declarations(ws, &path, &info.name, &receiver.type_name).len() == 1
+                && objects
+                    .iter()
+                    .filter(|o| o.kind == info.kind && o.name.is_identifier(&info.name))
+                    .count()
+                    == 1;
+            valid &= base;
+        }
+        for proc in source.procedures(Some(name)) {
+            let start = proc.selection_range.start;
+            let arity = al_syntax::find_node_at_position(source.tree, source.text, start)
+                .and_then(|n| outermost_name(n).parent())
+                .and_then(parameter_counts);
+            match arity {
+                Some(range) if range.contains(&count) => {
+                    valid &= candidate.replace((uri.clone(), start.into())).is_none();
+                }
+                Some(_) => (),
+                None => valid = false,
+            }
+        }
+    });
+    if valid {
+        candidate
+    } else {
+        None
+    }
 }
 
 /// None leaves interface navigation in charge. Once a field access is
@@ -144,56 +457,75 @@ pub(crate) fn field_writers(
         }
         (field, (uri.clone(), start))
     } else {
-        let name = outermost_name(node);
-        let bytes = text.as_bytes();
-        let bare = is_bare_use(name, bytes)
-            && al_syntax::binding::in_code(name)
-            && !al_syntax::binding::is_call(name)
-            && (ancestors(name).any(is_table) || with_records(name).next().is_some());
-        // Page sources are flat token lists. Code, Type etc. have no
-        // identifier wrapper, unlike the same member in a procedure.
-        if member_receiver(name, text).is_none()
-            && !(al_syntax::binding::is_reference_name(node, bytes)
-                && (bare
-                    || al_syntax::binding::is_member_access(name)
-                    || field_argument(name, bytes).is_some()))
-        {
-            return None;
-        }
-        let range = al_syntax::ts_range_to_syntax(&name.range(), bytes);
-        if position.line != range.start.line
-            || position.character < range.start.character
-            || position.character >= range.end.character
-            || name.parent().is_some_and(|n| {
-                matches!(
-                    n.kind(),
-                    "member_call_suffix" | "scope_suffix" | "scope_call_suffix"
-                )
-            })
-        {
-            return Some(Vec::new());
-        }
-        let site = BoundOccurrence {
-            uri,
-            text,
-            tree,
-            span: name.range(),
-            range: range.into(),
-            declaration: false,
-            literal: false,
-        };
-        let ctx = CallContext::new(ws, uri, text, tree, site.range.start);
-        let Some(target) = record_field(&ctx, name, false) else {
+        let name = field_use_name(node, text)?;
+        let Some((field, target)) = resolve_field_use(ws, uri, text, tree, name, position) else {
             return Some(Vec::new());
         };
-        let field = al_syntax::node_text_clean(name, bytes)?;
-        if eligible_site(ws, &site).is_none() || !unique_target(ws, &target, &field) {
+        if unique_target(ws, &target, &field).is_none() {
             return Some(Vec::new());
         }
         (field, target)
     };
 
     Some(collect_writers(ws, uri, text, tree, &field, target))
+}
+
+fn field_use_name<'a>(node: Node<'a>, text: &str) -> Option<Node<'a>> {
+    let name = outermost_name(node);
+    let bytes = text.as_bytes();
+    let bare = is_bare_use(name, bytes)
+        && al_syntax::binding::in_code(name)
+        && !al_syntax::binding::is_call(name)
+        && (ancestors(name).any(is_table) || with_records(name).next().is_some());
+    // Page sources are flat token lists. Code, Type etc. have no
+    // identifier wrapper, unlike the same member in a procedure.
+    if member_receiver(name, text).is_none()
+        && !(al_syntax::binding::is_reference_name(node, bytes)
+            && (bare
+                || al_syntax::binding::is_member_access(name)
+                || field_argument(name, bytes).is_some()))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn resolve_field_use(
+    ws: &Workspace,
+    uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    name: Node<'_>,
+    position: Position,
+) -> Option<(String, (Url, Position))> {
+    let bytes = text.as_bytes();
+    let range = al_syntax::ts_range_to_syntax(&name.range(), bytes);
+    if position.line != range.start.line
+        || position.character < range.start.character
+        || position.character >= range.end.character
+        || name.parent().is_some_and(|n| {
+            matches!(
+                n.kind(),
+                "member_call_suffix" | "scope_suffix" | "scope_call_suffix"
+            )
+        })
+    {
+        return None;
+    }
+    let site = BoundOccurrence {
+        uri,
+        text,
+        tree,
+        span: name.range(),
+        range: range.into(),
+        declaration: false,
+        literal: false,
+    };
+    let ctx = CallContext::new(ws, uri, text, tree, site.range.start);
+    let target = record_field(&ctx, name, false)?;
+    let field = al_syntax::node_text_clean(name, bytes)?;
+    eligible_site(ws, &site)?;
+    Some((field, target))
 }
 
 fn collect_writers(
@@ -231,8 +563,8 @@ fn collect_writers(
             ctx.position = range.start;
             let explicit_argument = field_argument(name, text.as_bytes())
                 .is_some_and(|a| a.receiver_text(text.as_bytes()).is_some());
-            // Explicit field calls are bound and classified together. The
-            // textual lookup used by the CLI cannot distinguish overloads.
+            // Bind and classify explicit field calls together so shadowed
+            // methods and invalid arities cannot count as writers.
             if !explicit_argument
                 && !matches!(
                     classify(ws, &site, node),
@@ -288,17 +620,34 @@ fn collect_writers(
     writers
 }
 
-fn unique_target(ws: &Workspace, (uri, start): &(Url, Position), field: &str) -> bool {
-    let Some((text, tree)) = crate::queries::binding::binding_source(ws, uri) else {
-        return false;
-    };
-    al_syntax::find_node_at_position(&tree, &text, (*start).into())
-        .and_then(|node| selected_field(&text, node, *start))
-        .is_some_and(|(object, name, pos)| {
-            pos == *start
-                && name.is_identifier(field)
-                && unique_table(ws, uri, &text, object, field).is_ok()
-        })
+struct Declaration {
+    table: String,
+    field: String,
+    base: bool,
+}
+
+fn base_table(object: Node<'_>) -> bool {
+    object
+        .child_by_field_name("kind")
+        .is_some_and(|k| k.kind() == "kw_table")
+}
+
+fn unique_target(
+    ws: &Workspace,
+    (uri, start): &(Url, Position),
+    spelling: &str,
+) -> Option<Declaration> {
+    let (text, tree) = crate::queries::binding::binding_source(ws, uri)?;
+    let node = al_syntax::find_node_at_position(&tree, &text, (*start).into())?;
+    let (object, field, pos) = selected_field(&text, node, *start)?;
+    if pos != *start || !field.is_identifier(spelling) {
+        return None;
+    }
+    Some(Declaration {
+        table: unique_table(ws, uri, &text, object, spelling).ok()?,
+        field,
+        base: base_table(object),
+    })
 }
 
 // TypeResolver returns the first match and permits object names as a
@@ -365,9 +714,10 @@ fn record_field(ctx: &CallContext<'_>, node: Node<'_>, writing: bool) -> Option<
         };
         if !compatible
             || args.has_error()
-            || crate::queries::definition::binding_definition(ws, uri, pos.into())
-                .ok()?
-                .is_some()
+            || (member.is_none()
+                && crate::queries::definition::binding_definition(ws, uri, pos.into())
+                    .ok()?
+                    .is_some())
         {
             return None;
         }
@@ -387,10 +737,18 @@ fn record_field(ctx: &CallContext<'_>, node: Node<'_>, writing: bool) -> Option<
     }
     let (receiver, via) = if let Some(method) = explicit {
         unique_receiver(ctx, method)?;
-        (
-            ctx.resolve_chain(Receiver::before_member(method)?).ok()??,
-            MemberAccess::RecordField,
-        )
+        let receiver = ctx.resolve_chain(Receiver::before_member(method)?).ok()??;
+        if crate::queries::signature::shadows_record_method(
+            ws,
+            uri,
+            start,
+            &receiver,
+            &al_syntax::node_text_clean(method, bytes)?,
+            CallSyntax::at(method).argument_count(),
+        ) {
+            return None;
+        }
+        (receiver, MemberAccess::RecordField)
     } else {
         unique_receiver(ctx, node)?;
         let AccessTarget::Member { receiver, via, .. } =
@@ -760,9 +1118,10 @@ fn argument_kind(
     let name = al_syntax::node_text_clean(method, bytes)?;
     let pos = al_syntax::ts_range_to_syntax(&method.range(), bytes).start;
     // A source procedure may have var parameters or shadow the standard method.
-    if crate::queries::definition::definition(ws, site.uri, pos.into())
-        .ok()?
-        .is_some()
+    if explicit.is_none()
+        && crate::queries::definition::definition(ws, site.uri, pos.into())
+            .ok()?
+            .is_some()
     {
         return None;
     }
@@ -784,17 +1143,18 @@ fn argument_kind(
         return None;
     }
     if let Some(member) = explicit {
-        let receiver = member_receiver(member, site.text)?;
-        let ty = crate::resolution::resolve_expression_type(
-            ws,
-            site.uri,
-            site.text,
-            site.tree,
-            receiver,
-            site.range.start,
-        )
-        .ok()??;
-        if !ty.type_name.is_identifier("Record") {
+        let ctx = CallContext::new(ws, site.uri, site.text, site.tree, site.range.start);
+        let ty = ctx.resolve_chain(Receiver::before_member(member)?).ok()??;
+        if !ty.type_name.is_identifier("Record")
+            || crate::queries::signature::shadows_record_method(
+                ws,
+                site.uri,
+                site.range.start,
+                &ty,
+                &name,
+                CallSyntax::at(member).argument_count(),
+            )
+        {
             return None;
         }
     } else if !ancestors(node).any(al_syntax::binding::is_table) {

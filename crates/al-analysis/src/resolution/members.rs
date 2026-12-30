@@ -176,9 +176,37 @@ pub(crate) fn resolve_receiver(
             type_subtype = ?decl.type_subtype,
             "resolve_type: found via TypeResolver"
         );
+        use al_syntax::type_resolver::VariableScope;
+        let mut subtype = decl.type_subtype;
+        // receiver_targets also accepts decoded names from older indexes.
+        // Keep the parser's qualification here, before that fallback can
+        // confuse a namespace separator with a literal identifier dot.
+        if let Some(raw) = subtype.as_deref().filter(|s| s.contains('.')).filter(|_| {
+            decl.type_name.is_identifier("Record") || decl.type_name.is_identifier("Codeunit")
+        }) {
+            let page_source = decl.scope == VariableScope::TriggerImplicit
+                && resolver
+                    .node_at(position.into())
+                    .and_then(|node| {
+                        binding::ancestors(node).find(|n| n.kind() == "object_declaration")
+                    })
+                    .and_then(|obj| obj.child_by_field_name("kind"))
+                    .is_some_and(|kind| kind.kind() == "kw_page");
+            if decl.subtype_is_qualified || page_source {
+                subtype = Some(super::type_text::source_object_name(raw));
+            } else if !matches!(
+                decl.scope,
+                VariableScope::TriggerImplicit | VariableScope::SelfImplicit
+            ) {
+                subtype = Some(format!(
+                    r#""{}""#,
+                    al_project::scaffold::al_escape_name(raw)
+                ));
+            }
+        }
         return Ok(Some(ResolvedType {
             type_name: decl.type_name,
-            type_subtype: decl.type_subtype,
+            type_subtype: subtype,
         }));
     }
 
@@ -408,8 +436,8 @@ fn record_system_field(receiver: &ResolvedType, member_name: &str) -> Option<Res
 /// to the same record field as an explicit member access.
 pub(crate) enum AccessTarget {
     SectionName,
-    /// The inner scope may own this name. Do not retry it as a bare use.
-    UnresolvedWith,
+    /// An explicit receiver or inner with scope may own this name. Do not retry it as a bare use.
+    UnresolvedReceiver,
     Member {
         receiver: ResolvedType,
         name: String,
@@ -500,6 +528,9 @@ pub(crate) fn implicit_tables(
     scopes
         .into_iter()
         .filter_map(|record| match record {
+            RecordScope::Table(table) if kind == Some("kw_page") => {
+                Some(super::type_text::source_object_name(&table))
+            }
             RecordScope::Table(table) => Some(table),
             RecordScope::SourceTableOf(page) => page_source_table(workspace, uri, &page),
             RecordScope::With(_) | RecordScope::Base(_) => None,
@@ -545,17 +576,43 @@ pub(crate) fn access_target(
     let mut field_receiver = None;
     let mut implicit_argument = false;
     if let Some(argument) = binding::field_argument(name, source) {
-        // The raw prefix includes comments between a receiver and the dot.
-        // Use the same parsed receiver as ordinary member calls.
-        let parsed = binding::ancestors(name)
+        // Resolving the raw prefix by name loses overload arguments. Use the
+        // same parsed chain as ordinary member access, including comments.
+        let method = binding::ancestors(name)
             .find(|n| n.kind() == "argument_list")
-            .and_then(|args| args.parent()?.child_by_field_name("member"))
-            .and_then(|method| super::access_path::member_receiver(method, text));
-        if let Some(expr) = parsed.or_else(|| argument.receiver_text(source)) {
-            field_receiver = resolve_receiver(workspace, uri, resolver, expr, position)?
-                .filter(|ty| ty.type_name.is_identifier("Record") && ty.type_subtype.is_some());
+            .and_then(|args| args.parent()?.child_by_field_name("member"));
+        let chain = method.and_then(super::access_path::Receiver::before_member);
+        let receiver = if let Some(chain) = chain {
+            let site = crate::queries::call_context::CallContext::new(
+                workspace, uri, text, tree, position,
+            );
+            site.resolve_chain(chain)?
+        } else if let Some(expr) = argument.receiver_text(source) {
+            resolve_receiver(workspace, uri, resolver, expr, position)?
         } else {
             implicit_argument = true;
+            None
+        };
+        if !implicit_argument && receiver.is_none() {
+            return Ok(Some(AccessTarget::UnresolvedReceiver));
+        }
+        field_receiver =
+            receiver.filter(|ty| ty.type_name.is_identifier("Record") && ty.type_subtype.is_some());
+        // A source procedure named Validate takes ordinary expressions.
+        // Let lexical lookup bind them, including same-named parameters.
+        if let (Some(record), Some(method)) = (&field_receiver, method) {
+            if let Some(method_name) = al_syntax::node_text_clean(method, source) {
+                if crate::queries::signature::shadows_record_method(
+                    workspace,
+                    uri,
+                    position,
+                    record,
+                    &method_name,
+                    super::calls::argument_count(method),
+                ) {
+                    field_receiver = None;
+                }
+            }
         }
     } else if name.parent().is_some_and(|n| n.kind() == "key_field_list") {
         field_receiver = al_syntax::binding::ancestors(name)
@@ -591,19 +648,19 @@ pub(crate) fn access_target(
             // An explicit with scope takes precedence over local variables.
             for value in binding::with_records(name) {
                 let Ok(expr) = value.utf8_text(source) else {
-                    return Ok(Some(AccessTarget::UnresolvedWith));
+                    return Ok(Some(AccessTarget::UnresolvedReceiver));
                 };
                 let Some(receiver) = resolve_receiver(workspace, uri, resolver, expr, position)?
                     .filter(|ty| ty.type_name.is_identifier("Record"))
                 else {
-                    return Ok(Some(AccessTarget::UnresolvedWith));
+                    return Ok(Some(AccessTarget::UnresolvedReceiver));
                 };
                 // Only a known inner record can prove a field is absent and
                 // allow lookup to continue in an outer with scope.
                 if receiver.type_subtype.as_deref().is_none_or(|table| {
                     receiver_targets(workspace, Some(uri), table, "Record").is_empty()
                 }) {
-                    return Ok(Some(AccessTarget::UnresolvedWith));
+                    return Ok(Some(AccessTarget::UnresolvedReceiver));
                 }
                 if let Some(target) = field_on(receiver)? {
                     return Ok(Some(target));
@@ -642,6 +699,13 @@ pub(crate) fn access_target(
     } else {
         resolve_receiver(workspace, uri, resolver, &access.receiver, position)?
     };
+    if receiver.is_none()
+        && name
+            .parent()
+            .is_some_and(|n| n.kind() == "parenthesized_block")
+    {
+        return Ok(Some(AccessTarget::UnresolvedReceiver));
+    }
     Ok(receiver.map(|receiver| AccessTarget::Member {
         receiver,
         name: access.member,
