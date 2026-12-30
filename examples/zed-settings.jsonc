@@ -81,10 +81,9 @@
     // Autocomplete + validation for AL project files (app.json, rulesets, …).
     //
     // Zed's bundled JSON language server validates files against schemas you
-    // associate by fileMatch. This works on ALL Zed channels. The URLs are
-    // pinned to the v0.6.0 release tag for reproducible validation. The tag
-    // must equal the extension version in extension.toml, so bump it when you
-    // upgrade the extension.
+    // associate by fileMatch on all Zed channels. The URLs below work once
+    // the v0.6.0 tag exists. Use the example from the tag that matches the
+    // version in your extension.toml.
     // ─────────────────────────────────────────────────────────────────────
     "json-language-server": {
       "settings": {

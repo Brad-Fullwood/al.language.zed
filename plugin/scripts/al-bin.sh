@@ -130,9 +130,10 @@ if [ -z "$bin_dir" ]; then
 	log ""
 	log "The al-bc plugin needs both binaries in one directory. Install them one of these ways."
 	log ""
-	log "1. make install from a checkout (needs Rust and the .NET 8 SDK):"
+	log "1. On Linux or macOS, build from a checkout (needs Rust and the .NET 8 SDK):"
 	log "     git clone --recurse-submodules $REPO_URL"
 	log "     cd al.language.zed"
+	log "     rustup target add wasm32-wasip2"
 	log "     make install"
 	log "   It copies both binaries and bridge/ into ~/.local/bin, which this script finds on PATH."
 	log ""
@@ -147,9 +148,9 @@ if [ -z "$bin_dir" ]; then
 	MINGW*-x86_64 | MSYS*-x86_64 | CYGWIN*-x86_64) asset="al-windows-x86_64.zip" ;;
 	esac
 	release_url="$REPO_URL/releases/download/$AL_RELEASE_TAG"
-	log "2. Download the $AL_RELEASE_TAG release archive. It carries al-lsp, al-explorer and the"
-	log "   semantic bridge together. Check it against the release's checksums.txt before"
-	log "   you extract it:"
+	log "2. Check $REPO_URL/releases for the $AL_RELEASE_TAG archive and checksums.txt."
+	log "   Only run these commands once both files are available. The archive includes"
+	log "   al-lsp, al-explorer and the semantic bridge."
 	if [ -n "$asset" ]; then
 		log "     curl -fLO $release_url/$asset"
 		log "     curl -fLO $release_url/checksums.txt"
@@ -180,7 +181,7 @@ if [ -z "$bin_dir" ]; then
 	else
 		log "   No archive is published for this platform ($(uname -s) $(uname -m))."
 	fi
-	log "   Assets of $release_url/: al-linux-x86_64.tar.gz,"
+	log "   Expected archives under $release_url/: al-linux-x86_64.tar.gz,"
 	log "   al-linux-aarch64.tar.gz, al-macos-x86_64.tar.gz, al-macos-aarch64.tar.gz,"
 	log "   al-windows-x86_64.zip. README, Release Process, also shows gh attestation verify."
 	log ""

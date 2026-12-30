@@ -191,7 +191,7 @@ case "$AL_PIN_CHECKSUMS_SHA256" in
 *) [ "${#AL_PIN_CHECKSUMS_SHA256}" -eq 64 ] && pin_ok=1 ;;
 esac
 if [ "$pin_ok" -ne 1 ]; then
-	report "automatic download is off in this plugin version: no $BINARY_CHECKSUMS_ASSET digest is pinned for release $AL_PIN_RELEASE_TAG. Install the tools from source: clone https://github.com/Brad-Fullwood/al.language.zed and run \`make install\` (README, Installation). Nothing was downloaded"
+	report "automatic download is off in this plugin version: no $BINARY_CHECKSUMS_ASSET digest is pinned for release $AL_PIN_RELEASE_TAG. Follow the README's Installation steps for \`make install\`, or set AL_BIN_DIR to the folder containing both verified programs. Nothing was downloaded"
 	exit 0
 fi
 

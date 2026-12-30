@@ -2,6 +2,9 @@
 
 AL Language for Zed is a native Business Central AL toolchain for Zed. The repository contains a Rust language server, debug adapter, CLI/TUI, MCP server, symbol engine, query engine, test runner, and generated Zed language package for Microsoft Dynamics 365 Business Central AL development.
 
+[Install the Zed extension](#installation) to edit AL files.
+[Add the command-line tools](#tasks-and-test-buttons) to run Zed tasks and tests.
+
 The toolchain is available from Zed, the terminal, CI, and MCP clients. Microsoft tooling remains available where exact compiler semantics or Business Central runtime behavior is required.
 
 > Release testing: exercise Zed editing, `al-lsp`, `al-explorer`, MCP,
@@ -180,20 +183,18 @@ next to itself first.
 
 The skill recipes use `jq` to filter results, and every recipe also works without it by dropping the `| jq ...` part.
 
-If none of those has both binaries, the `SessionStart` hook
-(`plugin/scripts/al-session-context.sh`) runs `plugin/scripts/al-fetch-release.sh`
-before `al-bin.sh` has to print installation instructions. That script first
-runs `al-bin.sh --resolve`, which checks the same places as above, with
-`~/.claude/plugins/data/al-bc/bin` when `CLAUDE_PLUGIN_DATA` is unset. When it
-finds both binaries, the script stops and downloads nothing. Otherwise it
-checks the release's `binary-checksums.txt` against the SHA-256 the script
-pins for that release,
-downloads the release archive for the current platform, checks every file in
-it against that listing, and only on a match moves it into
-`$CLAUDE_PLUGIN_DATA/bin`. A release without a pinned digest downloads
-nothing. It fetches over https only, makes nothing executable before its
-digest matches, and makes no network request once both binaries are found. See `plugin/TESTING.md` for
-what it does on a refusal and how it was tested.
+The `SessionStart` hook runs `plugin/scripts/al-fetch-release.sh`. If `al-bin.sh --resolve`
+finds both programs outside the plugin's cache, the hook skips the download. The cache
+defaults to `~/.claude/plugins/data/al-bc/bin` when `CLAUDE_PLUGIN_DATA` is unset.
+
+On Linux and macOS, automatic downloads need a plugin version that pins the SHA-256 of
+`binary-checksums.txt` for the requested tag. Publishing the GitHub release alone leaves
+downloads off. With a matching pin, the hook can reuse a verified cache offline or fetch
+the listing and archive over HTTPS. It checks the listing against the pin and every file
+against the listing before replacing the cached tools. See [plugin tests](plugin/TESTING.md).
+For a manual install, [verify and extract a published archive](#tasks-and-test-buttons)
+and set `AL_BIN_DIR` to the folder containing both programs. On Linux and macOS, you can
+also [build from source](#ahead-of-a-release-linux-and-macos).
 
 To try it without installing:
 
@@ -375,11 +376,11 @@ CodeLens emits lenses with three more execute commands, which the same dispatche
 The installed language package ships the tasks in `languages/al/tasks.json` plus the inline
 runnables in `languages/al/runnables.scm`. Every one of them runs `command = "al-explorer"`, so they
 need the directory containing the installed tools on `PATH`. Stable Zed task definitions cannot
-address a binary the extension downloaded into its own work directory. See
-[Language assets](Docs/features/language-assets.md#al-explorer-must-be-on-path) for the install step.
-Run the code action **AL: Doctor** in an AL file to inspect the server's `PATH` without running
-`al-explorer`. To [check the task CLI version](Docs/features/language-assets.md#check-the-task-cli-version),
-run the server path it shows with `--check-task-cli` in Zed's task picker.
+address a binary the extension downloaded into its own work directory. Follow
+[Tasks and test buttons](#tasks-and-test-buttons) to install the matching CLI.
+Run the **AL: Doctor** code action in an AL file to see the server version and path.
+To [check the task CLI version](Docs/features/language-assets.md#check-the-task-cli-version),
+run `al-explorer version` in Zed's task picker.
 
 Two surfaces cover the same operations with no `PATH` install, because both run the `al-lsp` process
 the extension resolves for itself: LSP execute commands cover compilation, formatting, linting,
@@ -474,35 +475,76 @@ Release-critical invariants:
 
 ## Installation
 
-The extension is not listed in Zed's extension gallery yet. Zed installs it from a clone as a dev
-extension and builds it from that clone, so every platform needs Rust from rustup and `git`. On
-Windows, rustup's default MSVC toolchain needs the Visual Studio C++ Build Tools, which rustup's
-installer offers.
+Install **AL Language (Business Central)** (ID `al`) from a clone with
+[Zed's Install Dev Extension command](https://zed.dev/docs/extensions/developing-extensions#developing-an-extension-locally).
+This project [isn't listed in the gallery](https://github.com/Brad-Fullwood/al.language.zed/issues/40).
+The gallery entry [AL (Business Central)](https://zed.dev/extensions/al-business-central)
+(`al-business-central`) is a separate extension by Malthe Hensberg.
+
+Zed builds the extension locally. Install Git and [Rust with rustup](https://rustup.rs/).
+On Windows, include the Visual Studio C++ Build Tools that rustup offers.
+For a released version, skip `make install` on all platforms.
 
 ### A released version
 
-Use the [v0.6.0 release](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.6.0)
-for both the extension and the command-line tools.
+Choose a tag from [GitHub Releases](https://github.com/Brad-Fullwood/al.language.zed/releases)
+that has your platform archive, `checksums.txt` and `binary-checksums.txt`. Use the same tag
+for the extension and the command-line tools. If the v0.6.0 files aren't available yet,
+replace `v0.6.0` in the command below with the published tag, including the `v`.
 
 1. Run `git clone --recurse-submodules --branch v0.6.0 https://github.com/Brad-Fullwood/al.language.zed`.
 2. If you used `make install` before, quit Zed and move the `dev` folder out of the
    extension's work directory. On Linux the default is `~/.local/share/zed/extensions/work/al/dev`.
    On macOS it is `~/Library/Application Support/Zed/extensions/work/al/dev`.
    Keep the folder as a backup. A copy in `dev` takes priority over the download.
-3. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
-   Open an AL file. Zed downloads the tools for the cloned tag and checks every file
-   against the release's `binary-checksums.txt`.
-4. For tasks and the run buttons beside tests, download the platform archive and
-   `checksums.txt` from that release into an empty directory. On Linux, run
-   `sha256sum -c --ignore-missing checksums.txt` there. On macOS, run
-   `grep -F "  <archive>" checksums.txt | shasum -a 256 -c` with the downloaded filename
-   in place of `<archive>`. On Windows, compare `Get-FileHash <archive> -Algorithm SHA256`
-   with the entry for that filename. Check that the archive itself passed before extracting it.
-   `gh attestation verify <archive> --repo Brad-Fullwood/al.language.zed` checks its origin.
-5. Extract the entire archive into a new directory, add that directory to `PATH` and restart
-   Zed. Keep `al-explorer`, `al-lsp` and `bridge/` together. The CLI starts its own daemon
-   and cannot use Zed's private download. Run `al-explorer version` to check the version and
-   **AL: Doctor** in an AL file to check Zed's path.
+3. In Zed's command palette, run `zed: install dev extension`. Select the `al.language.zed`
+   folder containing `extension.toml`. Zed can download the `wasm32-wasip2` target and
+   WASI SDK as it builds the extension. Keep the clone in place.
+4. Open your AL project folder (the one containing `app.json`) and an `.al` file.
+   If you trust the project, choose **Trust and Continue** when prompted. Zed reuses
+   a verified copy of the matching tools or downloads them and checks the files
+   against `binary-checksums.txt`.
+5. In the `.al` file, choose **AL: Doctor** from the code actions. The **Language server**
+   line shows the version and path of `al-lsp`. If the action is missing, check
+   [project trust](#first-open-of-a-project) and run `zed: open log` to see any errors.
+
+You can edit AL files even if the report says `al-explorer` is missing. The **AL: Doctor**
+task, like other AL tasks, needs the command-line tools.
+
+### Tasks and test buttons
+
+Zed's tasks and the run buttons beside tests look for `al-explorer` on `PATH`.
+They can't use the copy that Zed downloads for the extension.
+
+1. Find the [GitHub release](https://github.com/Brad-Fullwood/al.language.zed/releases) that matches
+   the server version in **AL: Doctor**. Save `checksums.txt` and the archive for your system
+   in an empty folder.
+2. Run the matching check in that folder. On Linux and macOS, look for the archive name
+   followed by `OK`. On Windows, compare the full hash with the entry for that ZIP in
+   `checksums.txt`, ignoring letter case. Stop if the check fails or the entry is missing.
+
+   | System | Archive | Check |
+   | --- | --- | --- |
+   | Linux x64 | `al-linux-x86_64.tar.gz` | `sha256sum -c --ignore-missing checksums.txt` |
+   | Linux ARM64 | `al-linux-aarch64.tar.gz` | `sha256sum -c --ignore-missing checksums.txt` |
+   | macOS Intel | `al-macos-x86_64.tar.gz` | `grep -F al-macos-x86_64.tar.gz checksums.txt \| shasum -a 256 -c` |
+   | macOS Apple silicon | `al-macos-aarch64.tar.gz` | `grep -F al-macos-aarch64.tar.gz checksums.txt \| shasum -a 256 -c` |
+   | Windows x64 (PowerShell) | `al-windows-x86_64.zip` | `(Get-FileHash al-windows-x86_64.zip -Algorithm SHA256).Hash` |
+
+   You can also check the archive's origin with GitHub CLI. For Linux x64, run
+   `gh attestation verify al-linux-x86_64.tar.gz --repo Brad-Fullwood/al.language.zed`.
+   For other systems, substitute the archive name from the table.
+
+3. Extract the whole archive into a new folder. Keep `al-explorer`, `al-lsp` and `bridge/`
+   together. The CLI starts its own copy of the server.
+4. Add the folder containing the two programs to your user `PATH` and restart Zed.
+   If `al-explorer` is missing, the **AL: Doctor** code action suggests a folder and
+   shows how to set `PATH` on your system.
+5. In Zed, run `task: spawn`, type `al-explorer version` and press `Alt+Enter`
+   (`Option+Enter` on macOS) to [run the command](https://zed.dev/docs/tasks#oneshot-tasks).
+   It should print `al` followed by the version shown by the **AL: Doctor** code action.
+   If you see a different version, move the extracted folder ahead of older copies on
+   `PATH` and restart Zed.
 
 ### Ahead of a release (Linux and macOS)
 
@@ -530,51 +572,35 @@ After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (o
    compiler (`alc`). The editor keeps working, and builds use the native emitter in place of `alc`.
    To build with `alc`, run that command and restart the language server.
 3. If the package folder (`.alpackages` unless `al.packageCachePath` names another) lacks
-   a required version, the download prompt gives the missing package count and the first
-   missing dependency's name and version from `app.json`.
+   a required version, Zed asks whether to download the missing symbols. In v0.5.4, answer
+   the prompt to start project diagnostics. In v0.6.0, diagnostics start before you answer
+   and the prompt shows the first missing dependency's name and version from `app.json`.
    "From NuGet" downloads the packages there from the NuGet feeds. "From Server" appears when the project has a launch configuration and downloads
    them from that Business Central environment. Until the packages are there, references to them
    stay unresolved. "AL: Download Symbols (NuGet)" and "AL: Download Symbols (Server)" do the same
-   later. Project diagnostics start before you answer.
-4. The AL tasks and the run buttons beside tests need `al-explorer` on `PATH`. `make install` puts it
-   in `~/.local/bin`. When the server cannot find it on its own `PATH`, it says so once, with the install step
-   for the platform. The code action "AL: Doctor" in an AL file repeats the check at any time.
+   later.
+4. If Zed reports that `al-explorer` is missing, follow [Tasks and test buttons](#tasks-and-test-buttons).
+   The **AL: Doctor** code action repeats the check at any time.
 
-Auto-download release assets are published for Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64. No 32-bit x86 build is published.
+### Release files
 
-GitHub release assets are binary/update artifacts:
-
-- `al-linux-x86_64.tar.gz`
-- `al-linux-aarch64.tar.gz`
-- `al-macos-x86_64.tar.gz`
-- `al-macos-aarch64.tar.gz`
-- `al-windows-x86_64.zip`
-- `extension.wasm`
-- `extension.toml`
-- `checksums.txt`
-- `binary-checksums.txt`
-
-The Zed extension archive also includes tracked repository assets such as `languages/al`, `snippets/*.json`, and `themes/bc-themes.json`. These are not separate GitHub release assets. Zed packages them as part of the extension install archive.
+Zed uses the [platform archives](#tasks-and-test-buttons) for automatic downloads.
+There is no 32-bit x86 build. The release also includes `extension.wasm` and `extension.toml`.
+Those two files alone lack the grammar, `languages/al`, `snippets/*.json` and
+`themes/bc-themes.json` that Zed packages when you install the clone.
 
 Every native archive includes `al-lsp`, `al-explorer`, and the semantic bridge files (`.exe` binaries on Windows). Daemon IPC uses Unix-domain sockets on Linux/macOS and named pipes on Windows.
 
-The two checksum assets cover different things. `checksums.txt` lists a SHA-256 per released asset
-and is what `sha256sum -c` verifies after a manual download. `binary-checksums.txt` lists a SHA-256
-per file inside each archive, keyed `<archive>/<path>`, and is what the extension checks on the
-automatic download path: it extracts the archive, compares `al-lsp`, `al-explorer` and every file
-under `bridge/` (which `al-lsp` loads into its own process) against that listing, refuses a bridge
-file the listing does not name, and only then marks the two programs executable. A mismatch deletes
-the directory and reports the expected and actual digests. See
-[Current limitations](./Docs/current-limitations.md#releases) for why the archive itself cannot be
-checked there.
+For manual downloads, `checksums.txt` lists the SHA-256 of each platform archive,
+`extension.wasm`, `extension.toml` and `binary-checksums.txt`. For automatic downloads,
+the extension checks each extracted file against its `<archive>/<path>` entry in
+`binary-checksums.txt`. It rejects missing, extra or changed files before making the
+programs executable. See [Current limitations](./Docs/current-limitations.md#releases)
+for why the extension can't check the archive itself.
 
-Zed auto-resolves or downloads `al-lsp` for LSP, DAP, and the MCP context server. Release archives
-also ship `al-explorer`, but static task JSON in stable Zed cannot address a binary inside the
-extension's directory, so the language package's `tasks.json` and `runnables.scm` expect
-`al-explorer` on `PATH`. See
-[Language assets](Docs/features/language-assets.md#al-explorer-must-be-on-path) for the install step.
-`.zed/tasks.json` in this checkout carries additional contributor-only tasks under the same
-expectation. LSP commands and the **AL Tools** MCP server cover the same operations without `PATH`.
+The language server, debugger and **AL Tools** MCP server use the copy of `al-lsp` that
+Zed resolves. The [language tasks and run buttons](Docs/features/language-assets.md#al-explorer-must-be-on-path)
+and the contributor tasks in `.zed/tasks.json` use `al-explorer` on `PATH`.
 
 ## Zed Settings
 
