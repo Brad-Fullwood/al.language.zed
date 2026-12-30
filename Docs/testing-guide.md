@@ -188,6 +188,15 @@ the data matches but `AL_TOOL_PATH` points to a different build. Point
 it at the pinned toolchain, or move the pin deliberately with
 `make record-methods property-catalog`.
 
+To check the committed files without a Microsoft installation, run
+`cargo run --locked -p al-semantic --example export_record_methods -- --check-bundled`.
+It compares the Record catalog byte for byte with the export from the bundled
+`TableClass` and checks that all three catalogs name the same compiler.
+Release preflight runs this check when the Record or built-in export changes.
+If the exporter changes but the Record methods stay identical, the release
+must include an updated built-in export. The Microsoft contract checks still
+regenerate the files from the DLL.
+
 The .NET tool 18.1.43.24897 and extension 18.1.2842859 produced identical
 built-in signatures. The server can use this bundled data on first open for
 both versions. When moving the pin, compare fresh exports before adding a

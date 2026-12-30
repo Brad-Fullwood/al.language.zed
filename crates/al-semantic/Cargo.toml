@@ -27,3 +27,7 @@ semantic = ["dep:netcorehost"]
 [dev-dependencies]
 tempfile = { workspace = true }
 serial_test = "3"
+
+[[example]]
+name = "export_record_methods"
+test = true

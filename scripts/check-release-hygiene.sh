@@ -577,6 +577,7 @@ check_generated_cochange() {
     local saw_language_generated=0
     local saw_record_generator=0
     local saw_record_generated=0
+    local saw_builtin_export=0
     local file
     for file in "${changed[@]}"; do
         if path_matches "${file}" "${language_generator_patterns[@]}"; then
@@ -585,21 +586,31 @@ check_generated_cochange() {
         if path_matches "${file}" "${language_generated_patterns[@]}"; then
             saw_language_generated=1
         fi
-        if [ "${file}" = 'crates/al-semantic/examples/export_record_methods.rs' ]; then
-            saw_record_generator=1
-        fi
-        if [ "${file}" = 'crates/al-syntax/data/record_methods.json' ]; then
-            saw_record_generated=1
-        fi
+        case "${file}" in
+            crates/al-semantic/examples/export_record_methods.rs|\
+            crates/al-semantic/examples/support/toolchain.rs|\
+            crates/al-semantic/src/toolchain.rs) saw_record_generator=1 ;;
+            crates/al-syntax/data/record_methods.json) saw_record_generated=1 ;;
+            crates/al-semantic/data/builtin_types.json) saw_builtin_export=1 ;;
+        esac
     done
 
     if [ "${saw_language_generator}" -eq 1 ] && [ "${saw_language_generated}" -eq 0 ]; then
         fail "generator inputs changed since ${base}, but no generated grammar/query/data/theme outputs changed.
 Run the generator or use --regenerate locally to prove the generated artifacts are fresh."
     fi
-    if [ "${saw_record_generator}" -eq 1 ] && [ "${saw_record_generated}" -eq 0 ]; then
-        fail "Record method generator changed since ${base}, but crates/al-syntax/data/record_methods.json did not.
-Run 'AL_TOOL_PATH=<official-extension>/bin/<platform> make record-methods' and commit the result."
+    if [ "${saw_record_generator}" -eq 1 ] && [ "${saw_record_generated}" -eq 0 ] && [ "${saw_builtin_export}" -eq 0 ]; then
+        fail "Record method generator changed since ${base} without a new Record or built-in export.
+Run 'AL_TOOL_PATH=<official-extension>/bin/<platform> make record-methods property-catalog' and commit the result."
+    fi
+    # Moving shared exporter helpers can leave every Record method unchanged.
+    # Require the actual exporter to reproduce those bytes from the companion
+    # compiler export. A changed output alone is no proof of consistency either.
+    if [ "${saw_record_generated}" -eq 1 ] || [ "${saw_builtin_export}" -eq 1 ]; then
+        refuse_uncommitted_generated_paths crates/al-syntax/data/record_methods.json \
+            crates/al-semantic/data/builtin_types.json crates/al-syntax/data/property_catalog.json
+        cargo run --locked -p al-semantic --example export_record_methods -- --check-bundled \
+            || fail "Record methods do not match the pinned compiler export. Regenerate with 'make record-methods property-catalog'."
     fi
 
     ok "generated-source/generated-output co-change guard passed since ${base}"

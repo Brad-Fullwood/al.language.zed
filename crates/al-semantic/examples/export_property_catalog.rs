@@ -63,36 +63,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     let bridge = SemanticBridge::new(&code_analysis, &cache_version)?;
     let catalog = bridge.property_catalog_fresh().await?;
-    let contexts = catalog
-        .get("contexts")
-        .and_then(serde_json::Value::as_object)
-        .ok_or("property catalog has no contexts")?;
-    let properties: usize = contexts
-        .values()
-        .filter_map(serde_json::Value::as_array)
-        .map(Vec::len)
-        .sum();
-    if contexts.len() < 20 || properties < 500 {
-        return Err(format!(
-            "property catalog is implausibly small: {} tables, {properties} properties",
-            contexts.len()
-        )
-        .into());
-    }
+    let (tables, properties) = toolchain::property_counts(&catalog)?;
 
     if let Some(destination) = args.get(2) {
         if toolchain_version == "unknown" {
             return Err("cannot pin an unversioned built-in catalog".into());
         }
         let types = bridge.builtin_types_fresh().await?;
-        if types.len() < 100
-            || !types.iter().any(|ty| {
-                ty.name == "TableClass"
-                    && ty.methods.iter().any(|method| method.name == "TestField")
-            })
-        {
-            return Err("missing built-in types or Record.TestField".into());
-        }
+        toolchain::check_builtin_export(&types)?;
         // Use the same serde types as the bridge cache. One entry per line
         // keeps compiler upgrades reviewable without expanding every argument.
         let mut data = format!(
@@ -127,8 +105,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     bytes.push(b'\n');
     persist_atomically(&output, &bytes)?;
     eprintln!(
-        "wrote {} property tables, {properties} properties to {}",
-        contexts.len(),
+        "wrote {tables} property tables, {properties} properties to {}",
         output.display()
     );
     Ok(())
