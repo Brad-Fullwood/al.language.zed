@@ -6,7 +6,8 @@
 
 use super::options::{indent_unit, BlankLinesBetweenProcedures, BraceStyle, FormatOptions};
 use super::text::{
-    first_top_level, has_line_comment_outside_strings, join_lines, leading_ws, strip_comments,
+    contains_char_outside_strings, first_top_level, has_line_comment_outside_strings, join_lines,
+    leading_ws, strip_comments,
 };
 
 /// Byte offset of the property-assignment `=` (the first top-level `=` that is
@@ -75,6 +76,18 @@ fn property_sort_key(first_line: &str) -> String {
     }
 }
 
+/// Sorting moves whole lines. A `;` followed by another property on the same
+/// line cannot end the group if that property continues on the next line.
+fn ends_property_group(mut code: &str) -> bool {
+    while let Some(end) = first_top_level(code, b';') {
+        code = code[end + 1..].trim_start();
+        if !is_property_opener(code) {
+            return true;
+        }
+    }
+    false
+}
+
 /// PRE-PASS — `sort_properties`. Within each object body, sort every contiguous
 /// run of object-level (brace depth 1) property statements case-insensitively
 /// by property name. Multi-line property values move as a single unit. Nothing
@@ -86,21 +99,11 @@ pub(super) fn sort_object_properties(text: String, options: &FormatOptions) -> S
     if !options.sort_properties {
         return text;
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    // Each pending run element is the full set of physical lines of one
-    // property statement.
+    let mut out = Vec::new();
     let mut run: Vec<Vec<String>> = Vec::new();
+    let mut group = Vec::new();
     let mut depth: i32 = 0; // brace depth BEFORE the current line
-    let mut i = 0;
-    // Block-comment state carried across lines, so a `{` in commented-out text
-    // does not shift `depth` and pull unrelated lines into a property run.
     let mut in_block = false;
-    let brace_delta = |line: &str, in_block: &mut bool| -> i32 {
-        let (code, still_open) = strip_comments(line, *in_block);
-        *in_block = still_open;
-        crate::count_net_delimiters(&code, '{', '}')
-    };
 
     fn flush(run: &mut Vec<Vec<String>>, out: &mut Vec<String>) {
         if run.is_empty() {
@@ -113,38 +116,34 @@ pub(super) fn sort_object_properties(text: String, options: &FormatOptions) -> S
         }
     }
 
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
+    for line in text.lines() {
+        let in_property =
+            !group.is_empty() || (depth == 1 && !in_block && is_property_opener(line.trim()));
+        let (code, still_open) = strip_comments(line, in_block);
+        in_block = still_open;
+        depth = (depth + crate::count_net_delimiters(&code, '{', '}')).max(0);
 
-        if depth == 1 && !in_block && is_property_opener(trimmed) {
-            // Collect this property's lines: from the opener until the line
-            // that carries the statement-terminating top-level `;`.
-            let mut j = i;
-            let mut prop = vec![line.to_string()];
-            while first_top_level(lines[j], b';').is_none() && j + 1 < lines.len() {
-                j += 1;
-                prop.push(lines[j].to_string());
-            }
-            // Properties carry no braces, so depth is unchanged; account for
-            // any stray braces defensively.
-            for l in &prop {
-                depth += brace_delta(l, &mut in_block);
-            }
-            depth = depth.max(0);
-            run.push(prop);
-            i = j + 1;
+        // A line can close one object and open another without changing depth.
+        // Keep braces and the start of a trailing block comment in place.
+        let complete = in_property && ends_property_group(&code);
+        if !in_property
+            || contains_char_outside_strings(&code, &['{', '}'])
+            || (complete && in_block)
+        {
+            flush(&mut run, &mut out);
+            out.append(&mut group);
+            out.push(line.to_string());
             continue;
         }
 
-        // Any non-property line ends the current run.
-        flush(&mut run, &mut out);
-        depth += brace_delta(line, &mut in_block);
-        depth = depth.max(0);
-        out.push(line.to_string());
-        i += 1;
+        group.push(line.to_string());
+        if complete {
+            run.push(std::mem::take(&mut group));
+        }
     }
     flush(&mut run, &mut out);
+    // Leave an unfinished property in place at EOF.
+    out.extend(group);
     join_lines(out)
 }
 
@@ -551,6 +550,37 @@ codeunit 50100 T
         );
         let pass2 = format_al(&out, &opts);
         assert_eq!(out, pass2, "must remain idempotent with multi-line values");
+    }
+
+    #[test]
+    fn sort_properties_moves_an_inline_caption_with_its_continuation() {
+        let input = "\
+page 50130 Example
+{
+    SourceTable = Customer;
+    ApplicationArea = All; /* joined } */ Caption = 'A; {B}', // label options
+        MaxLength = 30;
+    Editable = true;
+}
+";
+        let opts = FormatOptions {
+            sort_properties: true,
+            ..Default::default()
+        };
+        let out = format_al(input, &opts);
+        assert_eq!(
+            out,
+            "\
+page 50130 Example
+{
+    ApplicationArea = All; /* joined } */ Caption = 'A; {B}', // label options
+        MaxLength = 30;
+    Editable = true;
+    SourceTable = Customer;
+}
+"
+        );
+        assert_eq!(out, format_al(&out, &opts));
     }
 
     // blank_lines_between_procedures
