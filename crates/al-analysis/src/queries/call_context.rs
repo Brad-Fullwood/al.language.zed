@@ -620,11 +620,16 @@ impl<'a> CallContext<'a> {
                 .ok()??;
             (ty, false)
         } else {
-            self.chain_value(resolution::access_path::Receiver {
-                postfix,
-                end: postfix.end_byte(),
-            })
-            .ok()??
+            let super::receivers::ChainValue::Bound { ty, writable } = self
+                .chain_value(resolution::access_path::Receiver {
+                    postfix,
+                    end: postfix.end_byte(),
+                })
+                .ok()??
+            else {
+                return None;
+            };
+            (ty, writable)
         };
         let detail =
             resolution::type_text::format_type_detail(&ty.type_name, ty.type_subtype.as_deref());

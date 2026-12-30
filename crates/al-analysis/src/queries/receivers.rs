@@ -18,6 +18,13 @@ use tree_sitter::Node;
 
 type Resolved = Result<Option<ResolvedType>, WorkspaceStateError>;
 
+/// A failed lookup can still be completed by the compiler. A declaration
+/// known to be inaccessible must not fall back to the general value menu.
+pub(super) enum ChainValue {
+    Inaccessible,
+    Bound { ty: ResolvedType, writable: bool },
+}
+
 impl CallContext<'_> {
     pub(super) fn completion_receiver(
         &self,
@@ -73,7 +80,10 @@ impl CallContext<'_> {
     }
 
     pub(crate) fn resolve_chain(&self, receiver: Receiver<'_>) -> Resolved {
-        Ok(self.chain_value(receiver)?.map(|(ty, _)| ty))
+        Ok(match self.chain_value(receiver)? {
+            Some(ChainValue::Bound { ty, .. }) => Some(ty),
+            _ => None,
+        })
     }
 
     /// Return the type and whether the final access denotes storage. AL
@@ -81,7 +91,7 @@ impl CallContext<'_> {
     pub(super) fn chain_value(
         &self,
         receiver: Receiver<'_>,
-    ) -> Result<Option<(ResolvedType, bool)>, WorkspaceStateError> {
+    ) -> Result<Option<ChainValue>, WorkspaceStateError> {
         let Receiver { postfix, end } = receiver;
         let mut cursor = postfix.walk();
         let mut parts = postfix
@@ -96,7 +106,10 @@ impl CallContext<'_> {
         // options. Only split a real scope suffix, never a literal "::".
         if parts.peek().is_some_and(|n| n.kind() == "scope_suffix") {
             let ty = self.resolve_text(receiver.text(self.text).unwrap_or_default())?;
-            return Ok(ty.map(|ty| (ty, false)));
+            return Ok(ty.map(|ty| ChainValue::Bound {
+                ty,
+                writable: false,
+            }));
         }
         let call = parts.next_if(|n| n.kind() == "call_suffix");
         let Some(mut ty) = self.primary_type(value, call)? else {
@@ -155,6 +168,26 @@ impl CallContext<'_> {
             else {
                 return Ok(None);
             };
+            // The shared resolver also serves navigation, where jumping to
+            // an inaccessible declaration is useful. It isn't a valid value
+            // for a following assignment, member or scope operator.
+            if matches!(member.kind, ResolvedMemberKind::Variable { .. }) && !on_this {
+                return Ok(Some(ChainValue::Inaccessible));
+            }
+            if on_this
+                && matches!(member.kind, ResolvedMemberKind::Field { .. })
+                && self
+                    .resolver
+                    .variables_at(self.position.into())
+                    .iter()
+                    .any(|var| {
+                        var.scope == al_syntax::VariableScope::Global
+                            && var.name.is_identifier(&name)
+                    })
+            {
+                // AL0275: only Rec.Name disambiguates a field from a global.
+                return Ok(Some(ChainValue::Inaccessible));
+            }
             writable = matches!(
                 member.kind,
                 ResolvedMemberKind::Field { .. } | ResolvedMemberKind::Variable { .. }
@@ -168,7 +201,7 @@ impl CallContext<'_> {
             let Some(next) = next else { return Ok(None) };
             ty = next;
         }
-        Ok(Some((ty, writable)))
+        Ok(Some(ChainValue::Bound { ty, writable }))
     }
 
     fn primary_type(&self, value: Node<'_>, call: Option<Node<'_>>) -> Resolved {

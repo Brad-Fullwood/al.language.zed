@@ -252,7 +252,14 @@ fn expression_items(
                         }) => field.type_info,
                         Some(_) => return Ok(Some(Vec::new())),
                         None => match path.chain {
-                            Some(chain) => site.resolve_chain(chain)?,
+                            Some(chain) => {
+                                use super::receivers::ChainValue;
+                                match site.chain_value(chain)? {
+                                    Some(ChainValue::Bound { ty, .. }) => Some(ty),
+                                    Some(ChainValue::Inaccessible) => return Ok(Some(Vec::new())),
+                                    None => None,
+                                }
+                            }
                             None => site.resolve_text(receiver_expr)?,
                         },
                     }

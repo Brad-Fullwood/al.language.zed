@@ -369,11 +369,13 @@ fn value_items(
         if scope == Scope::Document {
             return Ok(None);
         }
+        use super::receivers::ChainValue;
         let expected = match path.chain {
-            Some(chain) => site
-                .chain_value(chain)?
-                .filter(|(_, writable)| *writable)
-                .map(|(ty, _)| ty),
+            Some(chain) => match site.chain_value(chain)? {
+                Some(ChainValue::Bound { ty, writable: true }) => Some(ty),
+                Some(ChainValue::Inaccessible) => return Ok(Some(Vec::new())),
+                _ => None,
+            },
             None => site.resolve_text(target)?,
         };
         let Some(expected) = expected else {
@@ -2356,6 +2358,7 @@ page 50100 "Customer Card" {{
                         {call};
                     end;
                     var AllowEdit: Boolean; Code: Boolean; Status: Option Standard,Deferred;
+                        GlobalPhase: Option First,Second;
                 }}"#
             );
             ws.file_index
@@ -2404,6 +2407,28 @@ page 50100 "Customer Card" {{
         assert!(!labels(&items).contains(&"Code"));
         assert!(!labels(&items).contains(&"Status"));
         assert!(labels(&items).contains(&"Enabled"));
+
+        // A user can type the entire member even when the dot menu hides it.
+        for owner in ["Rec", "xRec", "Other", "ReadRow()", "(this)", "(Rec)"] {
+            let name = format!("{owner}.GlobalPhase");
+            assert!(
+                menu(&format!("Message('%1', {name}::|)")).is_empty(),
+                "{name}"
+            );
+            let items = menu(&format!("{name} := |"));
+            assert!(items.is_empty(), "{name}");
+            assert_eq!(
+                labels(&menu(&format!("Message('%1', {owner}.Status::|)"))),
+                ["Auto", "In Transit"],
+                "{owner}"
+            );
+        }
+        assert!(menu("Message('%1', this.Status::|)").is_empty());
+        assert!(menu("this.Status := |").is_empty());
+        assert_eq!(
+            labels(&menu("Message('%1', this.GlobalPhase::|)")),
+            ["First", "Second"]
+        );
     }
 
     #[test]
