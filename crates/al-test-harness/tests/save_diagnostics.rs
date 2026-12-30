@@ -62,6 +62,25 @@ impl Problems {
         })
     }
 
+    fn transaction_ranges(&self, uri: &str) -> Vec<(&str, u64, u64, u64)> {
+        let mut ranges = Vec::new();
+        for d in &self.0[uri].1 {
+            let Some(code @ ("AL-NL003" | "AL-NL004")) = d["code"].as_str() else {
+                continue;
+            };
+            let range = &d["range"];
+            assert_eq!(range["start"]["line"], range["end"]["line"]);
+            ranges.push((
+                code,
+                range["start"]["line"].as_u64().unwrap(),
+                range["start"]["character"].as_u64().unwrap(),
+                range["end"]["character"].as_u64().unwrap(),
+            ));
+        }
+        ranges.sort_unstable_by_key(|&(_, line, column, _)| (line, column));
+        ranges
+    }
+
     async fn until(
         &mut self,
         client: &mut LspClient,
@@ -112,8 +131,15 @@ const TRANSACTIONS: &str = "codeunit 50102 Main
 ";
 
 async fn open_transactions() -> (tempfile::TempDir, LspClient, Problems) {
+    open_warnings(TRANSACTIONS, 2, 1).await
+}
+
+async fn open_warnings(
+    original: &str,
+    commits: usize,
+    writes: usize,
+) -> (tempfile::TempDir, LspClient, Problems) {
     let root = project();
-    let original = TRANSACTIONS;
     replace(root.path(), SOURCE, original);
     let mut client = LspClient::spawn_zed(
         root.path(),
@@ -131,7 +157,7 @@ async fn open_transactions() -> (tempfile::TempDir, LspClient, Problems) {
     let limit = Duration::from_secs(10);
     problems
         .until(&mut client, "initial warnings", limit, |p| {
-            p.has(&uri, Some(0), "AL-NL003", 2) && p.has(&uri, Some(0), "AL-NL004", 1)
+            p.has(&uri, Some(0), "AL-NL003", commits) && p.has(&uri, Some(0), "AL-NL004", writes)
         })
         .await;
 
@@ -150,14 +176,184 @@ async fn transaction_full_replacement_shifts_warnings_in_the_first_report() {
             p.0[&uri].0 == Some(1)
         })
         .await;
-    let mut lines: Vec<_> = problems.0[&uri]
-        .1
-        .iter()
-        .filter(|d| d["code"] == "AL-NL003" || d["code"] == "AL-NL004")
-        .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
-        .collect();
-    lines.sort_unstable();
-    assert_eq!(lines, [8, 9, 10]);
+    assert_eq!(
+        problems.transaction_ranges(&uri),
+        [
+            ("AL-NL004", 8, 14, 20),
+            ("AL-NL003", 9, 17, 23),
+            ("AL-NL003", 10, 8, 14)
+        ]
+    );
+    // A ranged replacement can also contract the entire object to one
+    // line, or replace that line without inserting a single newline.
+    let compact = TRANSACTIONS
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (end, replacement, offset) in [
+        (
+            (TRANSACTIONS.lines().count() as u32 + 1, 0),
+            compact.clone(),
+            0,
+        ),
+        (
+            (0, compact.encode_utf16().count() as u32),
+            format!("/*x*/ {compact}"),
+            6,
+        ),
+    ] {
+        let version = client
+            .change_range_no_wait(SOURCE, (0, 0)..end, &replacement)
+            .await;
+        problems
+            .until(&mut client, "compact range", Duration::from_secs(5), |p| {
+                p.0[&uri].0 == Some(version)
+            })
+            .await;
+        assert_eq!(
+            problems.transaction_ranges(&uri),
+            [
+                ("AL-NL004", 0, 102 + offset, 108 + offset),
+                ("AL-NL003", 0, 121 + offset, 127 + offset),
+                ("AL-NL003", 0, 131 + offset, 137 + offset),
+            ]
+        );
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_warnings_survive_separate_edits_in_one_buffer_replacement() {
+    let (root, mut client, mut problems) = open_transactions().await;
+    let uri = client.file_uri(SOURCE);
+    // The editor sends both changes together, then undoes them. Change one
+    // Commit to the local overload during a second whole-buffer replacement.
+    let surrounded = format!("// 🦀 before\n{TRANSACTIONS}// after\n");
+    let corrected = surrounded
+        .replace("        Commit();", "        Commit(1);")
+        .replace('\n', "\r\n");
+    let reindented = corrected
+        .replace("        /* 🦀 */ ", "\t/* 🦀 */ ")
+        .replace("50102 Main", "50102   \"MAIN\"")
+        .replace("Attempt()", "ATTEMPT( /* no parameters */ )")
+        .replace("Entry.Modify()", "Entry.MODIFY()");
+    let repaired = reindented.replace("Entry.MODIFY();", "");
+    for (version, text, expected) in [
+        (
+            1,
+            surrounded.as_str(),
+            vec![
+                ("AL-NL004", 8, 14, 20),
+                ("AL-NL003", 9, 17, 23),
+                ("AL-NL003", 10, 8, 14),
+            ],
+        ),
+        (
+            2,
+            TRANSACTIONS,
+            vec![
+                ("AL-NL004", 7, 14, 20),
+                ("AL-NL003", 8, 17, 23),
+                ("AL-NL003", 9, 8, 14),
+            ],
+        ),
+        (
+            3,
+            &corrected,
+            vec![("AL-NL004", 8, 14, 20), ("AL-NL003", 9, 17, 23)],
+        ),
+        (
+            4,
+            &reindented,
+            vec![("AL-NL004", 8, 14, 20), ("AL-NL003", 9, 10, 16)],
+        ),
+        (5, &repaired, vec![]),
+    ] {
+        client.change_file_no_wait(SOURCE, text).await;
+        problems
+            .until(
+                &mut client,
+                "first replacement report",
+                Duration::from_secs(5),
+                |p| p.0[&uri].0 == Some(version),
+            )
+            .await;
+        assert_eq!(
+            problems.transaction_ranges(&uri),
+            expected,
+            "first report for version {version}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.path().join(SOURCE)).unwrap(),
+        TRANSACTIONS
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn transaction_reformat_follows_the_called_procedure_across_objects() {
+    let main = "codeunit 50102 Main
+{
+    procedure Start()
+    var
+        Entry: Record Customer;
+    begin
+        Entry.Modify();
+        Finish();
+    end;
+    local procedure Finish()
+    begin
+        Commit();
+    end;
+}
+";
+    let other = "codeunit 50103 Other
+{
+    local procedure Finish()
+    begin
+        Commit();
+    end;
+}
+";
+    let original = format!("{main}{other}");
+    let (_root, mut client, mut problems) = open_warnings(&original, 1, 0).await;
+    let uri = client.file_uri(SOURCE);
+    // The two Commit lines have identical text and neither has a local
+    // write. Only Main.Finish has a caller that modified a record.
+    let reordered = format!("{other}{main}");
+    let version = client
+        .change_range_no_wait(
+            SOURCE,
+            (0, 0)..(original.lines().count() as u32, 0),
+            &reordered,
+        )
+        .await;
+    problems
+        .until(
+            &mut client,
+            "reorder objects",
+            Duration::from_secs(10),
+            |p| p.0[&uri].0 == Some(version),
+        )
+        .await;
+    assert_eq!(problems.transaction_ranges(&uri), [("AL-NL003", 18, 8, 14)]);
+
+    let fixed = format!(
+        "// repaired\n{other}{}// end\n",
+        main.replace("Commit();", "")
+    );
+    client.change_file_no_wait(SOURCE, &fixed).await;
+    problems
+        .until(
+            &mut client,
+            "remove the called commit",
+            Duration::from_secs(10),
+            |p| p.0[&uri].0 == Some(version + 1),
+        )
+        .await;
+    assert!(problems.transaction_ranges(&uri).is_empty());
     client.shutdown().await;
 }
 
@@ -211,6 +407,27 @@ async fn transaction_subscriber_loses_its_post_write_evidence() {
         })
         .await;
     assert!(first, "the first report still had the post-write warning");
+    // Change a second subscription while reformatting the whole file. All
+    // eight bodies consist of the same call, so line text alone is ambiguous.
+    let changed = original
+        .replacen("OnAfterModifyEvent", "OnBeforeModifyEvent", 2)
+        .replace("ObjectType::Table, ", "ObjectType::Table,    ");
+    client
+        .change_file_no_wait(LISTENERS, &format!("// header\n{changed}// footer\n"))
+        .await;
+    problems
+        .until(&mut client, "replace subscriber list", limit, |p| {
+            p.0[&uri].0 == Some(version + 1)
+        })
+        .await;
+    let retained: Vec<_> = original
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("Commit();"))
+        .skip(2)
+        .map(|(row, _)| ("AL-NL003", row as u64 + 1, 8, 14))
+        .collect();
+    assert_eq!(problems.transaction_ranges(&uri), retained);
     client.shutdown().await;
 }
 

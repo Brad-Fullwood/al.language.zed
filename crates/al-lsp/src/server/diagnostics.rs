@@ -65,215 +65,9 @@ impl CachedSemanticDiagnostics {
     }
 }
 
-/// Local evidence for a verified warning. Only the quiet-time graph pass
-/// can prove reachability, but a removed call or write disproves its old site.
-#[derive(Debug, PartialEq, Eq)]
-enum TransactionAnchor {
-    Commit(Option<String>),
-    SubscriberCommit(String),
-    Write(String, bool),
-    TryFunction,
-}
-
-type TransactionAnchors = std::collections::BTreeMap<(Position, Position), TransactionAnchor>;
-
-#[derive(Debug, Default)]
-pub(crate) struct CachedTransactions {
-    pub(crate) diagnostics: Vec<Diagnostic>,
-    anchors: Option<TransactionAnchors>,
-    verified_buffer: std::sync::Weak<String>,
-}
-
-fn is_transaction(d: &Diagnostic) -> bool {
-    use al_analysis::queries::transaction_lint::{
-        COMMIT_AFTER_DATABASE_CHANGE, DATABASE_WRITE_IN_TRY_STACK,
-    };
-    matches!(&d.code, Some(NumberOrString::String(code)) if matches!(code.as_str(), COMMIT_AFTER_DATABASE_CHANGE | DATABASE_WRITE_IN_TRY_STACK))
-}
-
-fn advance(mut pos: Position, text: &str) -> Position {
-    for ch in text.chars() {
-        if ch == '\n' {
-            pos.line += 1;
-            pos.character = 0;
-        } else {
-            pos.character += ch.len_utf16() as u32;
-        }
-    }
-    pos
-}
-
-impl CachedTransactions {
-    // The parser's changed_span works in bytes. The editor needs UTF-16
-    // positions for the common prefix and the two ends of the changed span.
-    pub(crate) fn remap_replacement(&mut self, old: &str, new: &str) {
-        if self.diagnostics.is_empty() || old == new {
-            return;
-        }
-        fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
-            a.zip(b)
-                .take_while(|(x, y)| x == y)
-                .map(|(ch, _)| ch.len_utf8())
-                .sum()
-        }
-        let prefix = common_bytes(old.chars(), new.chars());
-        let start = advance(Position::default(), &old[..prefix]);
-        let (old, new) = (&old[prefix..], &new[prefix..]);
-        let suffix = common_bytes(old.chars().rev(), new.chars().rev());
-        self.remap_range(
-            Range::new(start, advance(start, &old[..old.len() - suffix])),
-            advance(start, &new[..new.len() - suffix]),
-        );
-    }
-
-    // Each incremental range is relative to the preceding change in the batch.
-    pub(crate) fn remap(&mut self, changes: &[TextDocumentContentChangeEvent]) {
-        for change in changes {
-            if self.diagnostics.is_empty() {
-                break;
-            }
-            if let Some(range) = change.range {
-                self.remap_range(range, advance(range.start, &change.text));
-            }
-        }
-    }
-
-    fn remap_range(&mut self, range: Range, end: Position) {
-        let shift = |pos: Position| {
-            Position::new(
-                end.line + (pos.line - range.end.line),
-                if pos.line == range.end.line {
-                    end.character + (pos.character - range.end.character)
-                } else {
-                    pos.character
-                },
-            )
-        };
-        let mut old = self.anchors.take();
-        let mut moved = TransactionAnchors::new();
-        self.diagnostics.retain_mut(|d| {
-            let key = (d.range.start, d.range.end);
-            if d.range.start >= range.end {
-                d.range = Range::new(shift(d.range.start), shift(d.range.end));
-            } else if d.range.end > range.start {
-                return false;
-            }
-            if let Some(anchor) = old.as_mut().and_then(|map| map.remove(&key)) {
-                moved.insert((d.range.start, d.range.end), anchor);
-            }
-            true
-        });
-        self.anchors = old.map(|_| moved);
-    }
-
-    fn retain_supported(&mut self, current: &TransactionAnchors) {
-        let Some(previous) = &self.anchors else {
-            return;
-        };
-        self.diagnostics.retain(|d| {
-            previous
-                .get(&(d.range.start, d.range.end))
-                .is_none_or(|anchor| current.get(&(d.range.start, d.range.end)) == Some(anchor))
-        });
-    }
-}
-
-/// Reuse the transaction lint collector on the open overlay only. Never
-/// request the workspace call graph or read a saved file on the edit path.
-async fn transaction_anchors(
-    workspace: &al_workspace::Workspace,
-    uri: &Url,
-    text: &Arc<String>,
-    positions: Vec<Position>,
-) -> Option<TransactionAnchors> {
-    let (source, tree) = workspace.documents.get_cached_parse(uri)?;
-    if !Arc::ptr_eq(&source, text) {
-        return None;
-    }
-    crate::server::cancel::spawn_blocking(move || {
-        let range = |r: al_insight::calls::SourceRange| {
-            (
-                Position::new(r.start_line, r.start_character),
-                Position::new(r.end_line, r.end_character),
-            )
-        };
-        let mut anchors = TransactionAnchors::new();
-        let lines = al_syntax::SourceLines::new(source.as_bytes());
-        let mut seen = std::collections::HashSet::new();
-        let mut overloads = std::collections::HashMap::new();
-        for position in positions {
-            let pos = al_syntax::types::SyntaxPosition {
-                line: position.line,
-                character: position.character,
-            };
-            let Some(procedure) = lines.node_at_position(&tree, pos).and_then(|node| {
-                al_syntax::find_ancestor(node, |n| {
-                    matches!(n.kind(), "procedure_declaration" | "trigger_declaration")
-                })
-            }) else {
-                continue;
-            };
-            if !seen.insert(procedure.id()) {
-                continue;
-            }
-            let Some(mut sites) =
-                al_insight::calls::procedure_effect_sites(procedure, &tree, &source)
-            else {
-                continue;
-            };
-            if !sites.commits.is_empty() {
-                use al_analysis::queries::transaction_lint::CommitOverloads;
-                let scope =
-                    al_syntax::find_ancestor(procedure, |n| n.kind() == "object_declaration")
-                        .unwrap_or(tree.root_node());
-                overloads
-                    .entry(scope.id())
-                    .or_insert_with(|| CommitOverloads::in_object(scope, &source))
-                    .retain_builtin(scope, &mut sites);
-            }
-            let is_try = sites
-                .attributes
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("TryFunction"));
-            if is_try {
-                anchors.insert(
-                    range(sites.declaration_range),
-                    TransactionAnchor::TryFunction,
-                );
-            }
-            for commit in &sites.commits {
-                let prior = sites
-                    .writes
-                    .first()
-                    .filter(|w| w.byte_start < commit.byte_start);
-                // An earlier local write is sufficient on its own. Otherwise
-                // a changed subscription needs a fresh publisher resolution.
-                let evidence = match prior {
-                    Some(write) => TransactionAnchor::Commit(Some(write.label.clone())),
-                    None => sites
-                        .attributes
-                        .iter()
-                        .find(|(name, _)| {
-                            name.eq_ignore_ascii_case(al_insight::attr_names::EVENT_SUBSCRIBER)
-                        })
-                        .map_or(TransactionAnchor::Commit(None), |(_, attr)| {
-                            TransactionAnchor::SubscriberCommit(attr.clone())
-                        }),
-                };
-                anchors.insert(range(commit.range), evidence);
-            }
-            for write in sites.writes {
-                anchors.insert(
-                    range(write.range),
-                    TransactionAnchor::Write(write.label, is_try),
-                );
-            }
-        }
-        anchors
-    })
-    .await
-    .ok()
-}
+mod transactions;
+pub(crate) use transactions::CachedTransactions;
+use transactions::{is_transaction, transaction_anchors, TransactionLookup};
 
 pub(crate) struct DiagnosticPublicationState {
     pub(crate) semantic_cache: std::sync::Arc<
@@ -1035,22 +829,14 @@ async fn publish_workspace_and_collect(
                         .filter(|d| is_transaction(d))
                         .cloned()
                         .collect();
-                    let anchors = if findings.is_empty() {
-                        None
-                    } else {
-                        transaction_anchors(
-                            &workspace,
-                            &uri,
-                            text,
-                            findings.iter().map(|d| d.range.start).collect(),
-                        )
-                        .await
-                    };
-                    Some(CachedTransactions {
-                        diagnostics: findings,
-                        anchors,
-                        verified_buffer: Arc::downgrade(text),
-                    })
+                    let anchors = transaction_anchors(
+                        &workspace,
+                        &uri,
+                        text,
+                        TransactionLookup::positions(&findings),
+                    )
+                    .await;
+                    Some(CachedTransactions::verified(text, findings, anchors))
                 } else {
                     None
                 }
@@ -1492,7 +1278,9 @@ async fn schedule_transaction_refresh(
                 .lock()
                 .await
                 .get(&uri_task)
-                .map_or(transaction.is_empty(), |old| old.diagnostics == transaction);
+                .map_or(transaction.is_empty(), |old| {
+                    old.visible() == Some(transaction.as_slice())
+                });
             if workspace.generation_revision() != revision {
                 continue;
             }
@@ -1556,24 +1344,21 @@ async fn publish_if_current(
 ) -> bool {
     // Collect outside the send lock, only for files with transaction findings.
     // The snapshot check below guards both cache mutation and publication.
-    let positions =
-        |findings: &[Diagnostic]| findings.iter().map(|d| d.range.start).collect::<Vec<_>>();
-    let sites = match &pass {
+    let lookup = match &pass {
         FilePass::Native(_) => state
             .session
             .transaction_cache
             .lock()
             .await
             .get(uri)
-            .map(|old| positions(&old.diagnostics))
-            .unwrap_or_default(),
-        FilePass::Transactions(_, findings, _) => positions(findings),
-        _ => Vec::new(),
+            .map(CachedTransactions::lookup),
+        FilePass::Transactions(_, findings, _) => Some(TransactionLookup::positions(findings)),
+        _ => None,
     };
-    let anchors = if sites.is_empty() {
-        None
-    } else {
+    let anchors = if let Some(sites) = lookup {
         transaction_anchors(workspace, uri, text, sites).await
+    } else {
+        None
     };
     let mut publication = workspace.diagnostic_publication.lock().await;
     if state.session.is_cancelled() || !snapshot_is_current(workspace, uri, text, client_version) {
@@ -1607,9 +1392,7 @@ async fn publish_if_current(
                     if !snapshot_is_current(workspace, uri, text, client_version) {
                         return false;
                     }
-                    if !old.verified_buffer.ptr_eq(&Arc::downgrade(text)) {
-                        old.retain_supported(&anchors);
-                    }
+                    old.retain_supported(text, anchors);
                 }
             }
             native
@@ -1641,17 +1424,15 @@ async fn publish_if_current(
             }
             cache.insert(
                 uri.clone(),
-                CachedTransactions {
-                    diagnostics,
-                    anchors,
-                    verified_buffer: Arc::downgrade(text),
-                },
+                CachedTransactions::verified(text, diagnostics, anchors),
             );
             native
         }
     };
     let checked = if let Some(cached) = state.session.transaction_cache.lock().await.get(uri) {
-        diagnostics.extend_from_slice(&cached.diagnostics);
+        if let Some(visible) = cached.visible() {
+            diagnostics.extend_from_slice(visible);
+        }
         true
     } else {
         false
