@@ -34,7 +34,7 @@ fn check_choices(reply: &Value, call: &str, want: &str) {
     }
     let wrong_type: &[&str] = match call {
         "SetFlag(" => &["DeliveryDate", "Today", "false", "true"],
-        "Route(true, " => &["InvoiceReady", "DeliveryAllowed", "false", "true"],
+        _ if want == "DeliveryDate" => &["InvoiceReady", "DeliveryAllowed", "false", "true"],
         "Parts := CaptionText.Split('::', '📦', " | "Ref.AddLoadFields(1, 2, 3, " => {
             &["InvoiceReady", "false", "true"]
         }
@@ -68,58 +68,85 @@ async fn type_through_overloads_while_previous_editor_requests_are_in_flight() {
     let uri = client.file_uri(FILE);
     assert_eq!(client.open_file_no_wait(FILE, &text).await, 0);
 
-    for (call, old, prefix, want, slot, parameter) in [
+    // Only the text between bars is selected. Zed keeps everything to
+    // the right of the caret during deletion, typing and acceptance.
+    for (selection, prefix, want, slot, parameter) in [
         (
-            "SetFlag(",
-            "InvoiceReady",
+            "SetFlag(|InvoiceReady|);",
             "Del",
             "DeliveryAllowed",
             0,
             "Ready: Boolean",
         ),
-        ("CheckFlag(", "false", "tr", "true", 0, "Ready: Boolean"),
+        ("CheckFlag(|false|);", "tr", "true", 0, "Ready: Boolean"),
         (
-            "Route(Cust, ",
-            "InvoiceReady",
+            "Route(Cust, |InvoiceReady|);",
             "Del",
             "DeliveryAllowed",
             1,
             "Allowed: Boolean",
         ),
         (
-            "Route(true, ",
-            "Today()",
+            "Route(true, |Today()|);",
             "Del",
             "DeliveryDate",
             1,
             "Due: Date",
         ),
         (
-            "Parts := CaptionText.Split('::', '📦', ",
-            "'#'",
+            "Schedule(|0D|, DeliveryDate + 1);",
+            "Del",
+            "DeliveryDate",
+            0,
+            "StartDate: Date",
+        ),
+        (
+            "Schedule(|false|, DeliveryDate - Today());",
+            "Del",
+            "DeliveryAllowed",
+            0,
+            "Allowed: Boolean",
+        ),
+        (
+            "Schedule(|0D|, this.IssueDate() + /* working days */ 2);",
+            "Del",
+            "DeliveryDate",
+            0,
+            "StartDate: Date",
+        ),
+        (
+            "Schedule(|false|, StrLen(CaptionText));",
+            "Del",
+            "DeliveryAllowed",
+            0,
+            "Allowed: Boolean",
+        ),
+        (
+            "Parts := CaptionText.Split('::', '📦', |'#'|);",
             "Deli",
             "DeliverySeparator",
             0,
             "Separators: Text",
         ),
         (
-            "Flags.AddRange(true, false, InvoiceReady, ",
-            "false",
+            "Flags.AddRange(true, false, InvoiceReady, |false|);",
             "Del",
             "DeliveryAllowed",
             1,
             "Values: Boolean",
         ),
         (
-            "Ref.AddLoadFields(1, 2, 3, ",
-            "4",
+            "Ref.AddLoadFields(1, 2, 3, |4|);",
             "Del",
             "DeliveryColumn",
             0,
             "Fields: Integer",
         ),
     ] {
-        let initial = format!("{call}{old});");
+        let (call, rest) = selection.split_once('|').unwrap();
+        let (old, suffix) = rest.split_once('|').unwrap();
+        let initial = format!("{call}{old}{suffix}");
+        assert_eq!(text.matches(&initial).count(), 1, "{selection}");
         let (line, col) = find_position(&text, &initial).unwrap();
         let start = col + call.encode_utf16().count() as u32;
         let cursor = |column| json!({"line":line,"character":column});
@@ -174,8 +201,8 @@ async fn type_through_overloads_while_previous_editor_requests_are_in_flight() {
         let item = menu(&last).iter().find(|s| s["label"] == want).unwrap();
         let range = json!({"start":cursor(start),"end":cursor(caret)});
         let edit = super::arguments::completion_edit(item, range);
-        let typed = text.replacen(&initial, &format!("{call}{prefix});"), 1);
-        let expected = text.replacen(&initial, &format!("{call}{want});"), 1);
+        let typed = text.replacen(&initial, &format!("{call}{prefix}{suffix}"), 1);
+        let expected = text.replacen(&initial, &format!("{call}{want}{suffix}"), 1);
         let accepted = apply_edits(&typed, std::slice::from_ref(&edit));
         assert_eq!(accepted, expected);
         client

@@ -80,7 +80,10 @@ environment with the argument fixture.
 ```
 
 Zed selects an existing value or method, types a prefix, accepts the first
-suggestion and saves. Each of 18 edits must match the entire expected file.
+suggestion and saves. Each of 22 edits must match the entire expected file.
+Four edits replace the first argument of `Schedule`. The expression after
+the comma selects either `DeliveryDate` or `DeliveryAllowed` for the same
+`Del` prefix. These cover date arithmetic, a call on `this` and `StrLen`.
 The same `Del` prefix tests repeated Text, Boolean and Integer arguments.
 Typing `Hea` tests array and dictionary arguments, including replacements
 before a comma. The test also completes a method after `Split(Parts).Get(1)`.

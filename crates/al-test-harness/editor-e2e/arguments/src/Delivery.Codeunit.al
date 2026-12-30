@@ -27,6 +27,10 @@ codeunit 50110 "Delivery Review"
         CheckFlag(false);
         Route(Cust, InvoiceReady);
         Route(true, Today());
+        Schedule(0D, DeliveryDate + 1);
+        Schedule(false, DeliveryDate - Today());
+        Schedule(0D, this.IssueDate() + /* working days */ 2);
+        Schedule(false, StrLen(CaptionText));
         Cust.Validate("Prices Including VAT", /* enabled */ false);
         ChangeStage(Enum::"Delivery Stage"::Waiting);
         Parts := CaptionText.Split('::', '📦', '#');
@@ -79,6 +83,14 @@ codeunit 50110 "Delivery Review"
     end;
 
     local procedure Route(Recipient: Record Customer; Allowed: Boolean)
+    begin
+    end;
+
+    local procedure Schedule(Allowed: Boolean; Days: Integer)
+    begin
+    end;
+
+    local procedure Schedule(StartDate: Date; Due: Date)
     begin
     end;
 

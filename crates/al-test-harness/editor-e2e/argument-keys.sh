@@ -59,6 +59,12 @@ replace_value writable 'SetFlag(' 'InvoiceReady' 'Del' 'DeliveryAllowed'
 replace_value literal 'CheckFlag(' 'false' 'tr' 'true'
 replace_value customer 'Route(Cust, ' 'InvoiceReady' 'Del' 'DeliveryAllowed'
 replace_value date 'Route(true, ' 'Today()' 'Del' 'DeliveryDate'
+# Select the first argument only. The expression beyond the comma selects
+# the overload, even when an inner call has its own parentheses.
+replace_value offset 'Schedule(' '0D' 'Del' 'DeliveryDate' ', DeliveryDate + 1);'
+replace_value elapsed 'Schedule(' 'false' 'Del' 'DeliveryAllowed' ', DeliveryDate - Today());'
+replace_value nested 'Schedule(' '0D' 'Del' 'DeliveryDate' ', this.IssueDate() + /* working days */ 2);'
+replace_value length 'Schedule(' 'false' 'Del' 'DeliveryAllowed' ', StrLen(CaptionText));'
 replace_value field 'Cust.Validate("Prices Including VAT", /* enabled */ ' 'false' 'Inv' 'InvoiceReady'
 replace_value stage 'ChangeStage(' 'Enum::"Delivery Stage"::Waiting' '"Shi' 'Enum::"Delivery Stage"::"Shipped Today"'
 # The same prefix must now select Text, Boolean and Integer respectively.
