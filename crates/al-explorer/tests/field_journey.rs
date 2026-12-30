@@ -1499,3 +1499,81 @@ fn duplicate_receiver_objects_do_not_choose_the_first_writer() {
     let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(graph["callers"], serde_json::json!([]));
 }
+
+#[test]
+fn field_arguments_and_ambiguous_receivers_are_not_writer_calls() {
+    let source = r#"table 50100 Goods { fields { field(1; Qty; Integer) {} field(2; Price; Integer) {} } }
+codeunit 50101 Worker {
+    procedure Price(): Integer
+    var G: Record Goods;
+    begin G.Qty := 1; exit(10); end;
+    procedure Go(G: Record Goods)
+    var A: Codeunit Worker;
+    begin
+        G.Validate(Price, Price());
+        G.SetRange(Price, 7);
+        A.Price();
+    end;
+}
+codeunit 50102 Worker { procedure Price(): Integer begin exit(42); end; }"#;
+    assert_eq!(writer_calls(source, "1", "39"), [(9, 27, 3)]);
+}
+
+fn writer_calls(source: &str, line: &str, col: &str) -> Vec<(u64, u64, u64)> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Test.al"), source).unwrap();
+    let output = journey_in(
+        dir.path(),
+        &["Test.al", line, col],
+        &["--callers", "--compact"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    graph["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            (
+                edge["line"].as_u64().unwrap(),
+                edge["column"].as_u64().unwrap(),
+                edge["writer"]["line"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn writer_overloads_include_the_base_and_all_visible_extensions() {
+    let source = r#"table 50100 Goods {
+    fields { field(1; Qty; Integer) {} }
+    procedure Save(N: Integer) begin Rec.Qty := N; end;
+}
+tableextension 50102 SecondExt extends Goods {
+    procedure Save(N: Integer; X: Integer) begin Rec.Qty := N + X; end;
+}
+codeunit 50103 Driver {
+    procedure Go(G: Record Goods)
+    begin
+        G.Save(1);
+        G.Save(2, 3);
+    end;
+}"#;
+    assert_eq!(writer_calls(source, "2", "23"), [(11, 11, 3), (12, 11, 6)]);
+    let competing = format!(
+        "{source}\ntableextension 50104 ThirdExt extends Goods {{ procedure Save(T: Text; X: Integer) begin end; }}"
+    );
+    assert_eq!(writer_calls(&competing, "2", "23"), [(11, 11, 3)]);
+}
+
+#[test]
+fn an_extension_without_its_base_does_not_resolve_a_call() {
+    let source = r#"table 50100 Goods { fields { field(1; Qty; Integer) {} } }
+tableextension 50102 SecondExt extends Missing {
+    procedure Save(G: Record Goods) begin G.Qty := 1; end;
+}
+codeunit 50103 Driver {
+    procedure Go(G: Record Goods; M: Record Missing) begin M.Save(G); end;
+}"#;
+    assert!(writer_calls(source, "1", "39").is_empty());
+}

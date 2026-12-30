@@ -54,8 +54,6 @@ pub struct Writer {
     pub procedure: String,
     #[serde(skip)]
     arity: std::ops::RangeInclusive<usize>,
-    #[serde(skip)]
-    local_owner: Option<usize>,
 }
 
 // A name only narrows the candidates. The resolved declaration is the key.
@@ -106,6 +104,9 @@ pub fn field_journey_with_callers(
     };
     let ws = Workspace::new();
     let mut files = BTreeMap::new();
+    // ReceiverSource borrows the indexed syntax tree but carries no URI.
+    // Keep its identity, since different files can have identical source.
+    let mut indexed = HashMap::new();
     let mut selected = None;
     for path in std::iter::once(file).chain(others.iter().map(PathBuf::as_path)) {
         let entered = path;
@@ -128,6 +129,11 @@ pub fn field_journey_with_callers(
         // Match on_document_change's index key. A canonical Windows path can
         // have a verbatim prefix that the file URL does not retain.
         let indexed_path = uri.to_file_path().map_err(|_| "Invalid file path")?;
+        if include_callers {
+            if let Some(entry) = ws.file_index.cached_parse_entry(&indexed_path) {
+                indexed.insert(entry.1.root_node().id(), uri.clone());
+            }
+        }
         files.insert(uri, (indexed_path, entered));
     }
     let uri = selected.as_ref().ok_or(SELECT)?;
@@ -171,7 +177,7 @@ pub fn field_journey_with_callers(
         let mut incoming = callers.as_mut().filter(|_| !writers.is_empty());
         al_syntax::walk_tree(tree.root_node(), &mut |node| {
             if let Some(edges) = &mut incoming {
-                if let Some(edge) = caller(&mut ctx, node, &path, &writers) {
+                if let Some(edge) = caller(&mut ctx, node, &path, &writers, &indexed) {
                     edges.push(edge);
                 }
             }
@@ -202,7 +208,7 @@ fn remember_writer(
     target: (&Url, Position),
     writers: &mut Writers,
 ) -> Option<()> {
-    use crate::resolution::calls::{is_local, parameter_counts};
+    use crate::resolution::calls::parameter_counts;
     let node = site
         .tree
         .root_node()
@@ -229,25 +235,6 @@ fn remember_writer(
     } else {
         unique_with(&ctx, field)?;
     }
-    let owner = ancestors(proc).find(|n| n.kind() == "object_declaration")?;
-    // Navigation can choose the first duplicate object in the same namespace.
-    // Only bare calls inside the declaring object remain unambiguous there.
-    let object = al_syntax::extract_object_name(owner, bytes)?;
-    let kind = owner.child_by_field_name("kind")?.utf8_text(bytes).ok()?;
-    let duplicates = crate::resolution::workspace_objects::duplicate_declarations(
-        ws,
-        &row.file,
-        &object,
-        &al_syntax::object_kind_to_al_type(kind),
-    );
-    let ambiguous = duplicates.len() != 1
-        || ws
-            .file_index
-            .object_infos_in(&row.file)
-            .iter()
-            .filter(|o| o.kind.eq_ignore_ascii_case(kind) && o.name.is_identifier(&object))
-            .count()
-            != 1;
     writers.insert(
         key,
         Writer {
@@ -257,7 +244,6 @@ fn remember_writer(
             object: row.object.clone(),
             procedure,
             arity: parameter_counts(proc)?,
-            local_owner: (ambiguous || is_local(proc)).then_some(owner.start_byte()),
         },
     );
     Some(())
@@ -268,8 +254,9 @@ fn caller(
     node: Node<'_>,
     path: &Path,
     writers: &Writers,
+    indexed: &HashMap<usize, Url>,
 ) -> Option<Caller> {
-    use crate::resolution::{access_target, calls::CallSyntax, AccessTarget, ResolvedMemberKind};
+    use crate::resolution::{access_target, calls::CallSyntax, AccessTarget};
     let bytes = ctx.text.as_bytes();
     let member = match node.kind() {
         "member_call_suffix" | "member_suffix" => node.child_by_field_name("member")?,
@@ -287,7 +274,8 @@ fn caller(
     ctx.position = start.into();
     // Definition's final workspace-wide name fallback is unsafe for edges.
     let target: (Url, Position) = if node.kind() == "primary_expression" {
-        if with_records(member).next().is_some()
+        if field_argument(member, bytes).is_some()
+            || with_records(member).next().is_some()
             || (!syntax.is_explicit() && ctx.resolver.resolve_type(&name, start).is_some())
         {
             return None;
@@ -306,7 +294,7 @@ fn caller(
         )
     } else {
         unique_receiver(ctx, member)?;
-        let AccessTarget::Member { receiver, via, .. } = access_target(
+        let AccessTarget::Member { receiver, .. } = access_target(
             ctx.workspace,
             ctx.uri,
             ctx.text,
@@ -319,31 +307,11 @@ fn caller(
         else {
             return None;
         };
-        let resolved = via
-            .resolve(
-                ctx.workspace,
-                ctx.uri,
-                &receiver,
-                &name,
-                Some(count),
-                ctx.position,
-            )
-            .ok()??;
-        let ResolvedMemberKind::Procedure {
-            range: Some(range), ..
-        } = resolved.kind
-        else {
-            return None;
-        };
-        (resolved.uri.unwrap_or_else(|| ctx.uri.clone()), range.start)
+        member_call(ctx, &receiver, &name, count, indexed)?
     };
-    let writer = writers.get(&(target.0.clone(), target.1.line, target.1.character))?;
+    let writer = writers.get(&(target.0, target.1.line, target.1.character))?;
     let owner = ancestors(node).find(|n| n.kind() == "object_declaration")?;
-    if !writer.arity.contains(&count)
-        || writer
-            .local_owner
-            .is_some_and(|offset| target.0 != *ctx.uri || offset != owner.start_byte())
-    {
+    if !writer.arity.contains(&count) {
         return None;
     }
     let proc = ancestors(node).find(|n| {
@@ -361,6 +329,69 @@ fn caller(
         procedure: al_syntax::node_text_clean(proc.child_by_field_name("name")?, bytes)?,
         writer: writer.clone(),
     })
+}
+
+// Navigation may take the first member it finds. A call needs one visible
+// overload across the base object and all extensions, including non-writers.
+fn member_call(
+    ctx: &CallContext<'_>,
+    receiver: &crate::resolution::ResolvedType,
+    name: &str,
+    count: usize,
+    indexed: &HashMap<usize, Url>,
+) -> Option<(Url, Position)> {
+    use crate::resolution::{
+        calls::parameter_counts,
+        workspace_objects::{duplicate_declarations, visit_receiver_sources},
+    };
+    let ws = ctx.workspace;
+    let mut base = false;
+    let mut candidate = None;
+    let mut valid = true;
+    visit_receiver_sources(ws, receiver, Some((ctx.uri, ctx.position)), |source| {
+        let Some(uri) = indexed.get(&source.tree.root_node().id()) else {
+            valid = false;
+            return;
+        };
+        if !base {
+            let Some(path) = uri.to_file_path().ok() else {
+                valid = false;
+                return;
+            };
+            let objects = ws.file_index.object_infos_in(&path);
+            let Some(info) = objects.iter().find(|o| o.range == source.range) else {
+                valid = false;
+                return;
+            };
+            // Without a base, the resolver may still offer extension completions.
+            base = !info.kind.ends_with("extension")
+                && duplicate_declarations(ws, &path, &info.name, &receiver.type_name).len() == 1
+                && objects
+                    .iter()
+                    .filter(|o| o.kind == info.kind && o.name.is_identifier(&info.name))
+                    .count()
+                    == 1;
+            valid &= base;
+        }
+        for proc in source.procedures(Some(name)) {
+            let start = proc.selection_range.start;
+            let arity = al_syntax::find_node_at_position(source.tree, source.text, start)
+                .and_then(|n| outermost_name(n).parent())
+                .and_then(parameter_counts);
+            match arity {
+                Some(range) if range.contains(&count) => {
+                    valid &= candidate.replace((uri.clone(), start.into())).is_none();
+                }
+                Some(_) => (),
+                None => valid = false,
+            }
+        }
+    });
+    if valid {
+        candidate
+    } else {
+        None
+    }
 }
 
 /// None leaves interface navigation in charge. Once a field access is
