@@ -835,9 +835,14 @@ enumextension 51102 Wrong extends Shape {{ value(51102; Circle) {{ }} }}"#
         let mut option = enum_entry(-1, "Priority", vec![enum_value("High", 1)]);
         option.synthetic = true;
         let ws = workspace_with(vec![option]);
-        let receiver = ResolvedType {
+        let unrelated = ResolvedType {
             type_name: "Enum".into(),
             type_subtype: Some("Priority".into()),
+        };
+        assert!(enum_completion_items(&ws, &unrelated).is_empty());
+        let receiver = ResolvedType {
+            type_name: "Option High".into(),
+            type_subtype: None,
         };
         let items = enum_completion_items(&ws, &receiver);
         assert_eq!(

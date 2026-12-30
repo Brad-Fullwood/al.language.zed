@@ -2,6 +2,7 @@
 
 use al_emit::type_text::{ConversionContext, TypeShape};
 use al_syntax::{binding, context::CallSite, IdentifierText};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use url::Url;
@@ -260,7 +261,9 @@ pub(super) fn help_at(
         }
     }
     match target {
-        CallTarget::Member(receiver) => return receiver_signatures(site, &receiver, &name, active),
+        CallTarget::Member(receiver, _) => {
+            return receiver_signatures(site, &receiver, &name, active)
+        }
         CallTarget::Unknown => return None,
         CallTarget::Local => {}
     }
@@ -344,30 +347,28 @@ fn documented_signature(
     }
 }
 
-enum CallTarget {
+enum CallTarget<'a> {
     Local,
-    Member(resolution::ResolvedType),
+    Member(resolution::ResolvedType, Cow<'a, str>),
     Unknown,
 }
 
 /// A member call never falls back to an unrelated global or local. Resolve
 /// the chain once, including when a record method has a user overload.
-fn call_target(
-    site: &CallContext<'_>,
+fn call_target<'a>(
+    site: &CallContext<'a>,
     call: &CallSite<'_>,
     indexed: bool,
-) -> Result<CallTarget, WorkspaceStateError> {
+) -> Result<CallTarget<'a>, WorkspaceStateError> {
     if !call.before_name.ends_with('.') {
         return Ok(CallTarget::Local);
     }
     let parsed =
         resolution::access_path::Receiver::before_dot(site.tree, site.text, call.before_name.len());
-    let fallback;
     let expr = if let Some(receiver) = parsed {
-        receiver.text(site.text).unwrap_or_default()
+        Cow::Borrowed(receiver.text(site.text).unwrap_or_default())
     } else {
-        fallback = receiver_from_prefix(call).unwrap_or_default();
-        &fallback
+        Cow::Owned(receiver_from_prefix(call).unwrap_or_default())
     };
     if expr.eq_ignore_ascii_case("this") {
         return Ok(CallTarget::Local);
@@ -377,9 +378,9 @@ fn call_target(
     }
     let receiver = match parsed {
         Some(receiver) => site.resolve_chain(receiver)?,
-        None => site.resolve_text(expr)?,
+        None => site.resolve_text(&expr)?,
     };
-    Ok(receiver.map_or(CallTarget::Unknown, CallTarget::Member))
+    Ok(receiver.map_or(CallTarget::Unknown, |ty| CallTarget::Member(ty, expr)))
 }
 
 fn receiver_from_prefix(call: &CallSite<'_>) -> Option<String> {
@@ -500,29 +501,40 @@ fn declared_signatures(
     signatures
 }
 
-pub(super) struct RecordCall {
+pub(super) struct RecordCall<'a> {
     pub receiver: resolution::ResolvedType,
     pub overloads: Vec<SignatureInfo>,
+    pub owner: RecordOwner<'a>,
+}
+
+/// Only a table's own unqualified call looks up variables before its
+/// fields in a field argument. In an implicit WITH, the same variable
+/// can still hide the field in the *value* argument.
+pub(super) enum RecordOwner<'a> {
+    Qualified(Cow<'a, str>),
+    With(&'a str),
+    Implicit,
+    Table,
 }
 
 /// The table's own code can call a private overload alongside the platform
 /// method. An explicit record (even Rec) only exposes public procedures.
 /// A WITH or implicit record takes precedence over the caller's locals.
-pub(super) fn record_call(
-    site: &CallContext<'_>,
+pub(super) fn record_call<'a>(
+    site: &CallContext<'a>,
     call: &CallSite<'_>,
-) -> Result<Option<RecordCall>, WorkspaceStateError> {
+) -> Result<Option<RecordCall<'a>>, WorkspaceStateError> {
     record_for_target(site, call, &call_target(site, call, true)?)
 }
 
-fn record_for_target(
-    site: &CallContext<'_>,
+fn record_for_target<'a>(
+    site: &CallContext<'a>,
     call: &CallSite<'_>,
-    target: &CallTarget,
-) -> Result<Option<RecordCall>, WorkspaceStateError> {
+    target: &CallTarget<'a>,
+) -> Result<Option<RecordCall<'a>>, WorkspaceStateError> {
     use resolution::members::{implicit_tables, record_type};
     let name = call.name.unquote_identifier();
-    let member = |receiver: resolution::ResolvedType| {
+    let member = |receiver: resolution::ResolvedType, owner| {
         let overloads = declared_signatures(
             site.workspace,
             site.uri,
@@ -535,14 +547,15 @@ fn record_for_target(
         RecordCall {
             receiver,
             overloads,
+            owner,
         }
     };
     match target {
-        CallTarget::Member(receiver) => {
+        CallTarget::Member(receiver, expr) => {
             return Ok(receiver
                 .type_name
                 .eq_ignore_ascii_case("Record")
-                .then(|| member(receiver.clone())))
+                .then(|| member(receiver.clone(), RecordOwner::Qualified(expr.clone()))))
         }
         CallTarget::Unknown => return Ok(None),
         CallTarget::Local => {}
@@ -565,7 +578,7 @@ fn record_for_target(
                     .resolve_text(expr)?
                     .filter(|ty| ty.type_name.eq_ignore_ascii_case("Record"))
                 {
-                    return Ok(Some(member(receiver)));
+                    return Ok(Some(member(receiver, RecordOwner::With(expr))));
                 }
             }
         }
@@ -573,7 +586,7 @@ fn record_for_target(
             .into_iter()
             .next()
         {
-            return Ok(Some(member(record_type(table))));
+            return Ok(Some(member(record_type(table), RecordOwner::Implicit)));
         }
     }
     Ok(binding::ancestors(node)
@@ -581,6 +594,11 @@ fn record_for_target(
         .and_then(|object| binding::table_name(object, site.text.as_bytes()))
         .map(|table| RecordCall {
             receiver: record_type(table),
+            owner: if explicit {
+                RecordOwner::Qualified(Cow::Borrowed("this"))
+            } else {
+                RecordOwner::Table
+            },
             overloads: local_signatures(site, &name, call.active_parameter),
         }))
 }
@@ -596,7 +614,32 @@ pub(super) fn takes_field_value(name: &str, index: u32) -> bool {
     }
 }
 
-impl RecordCall {
+impl RecordCall<'_> {
+    /// AL accepts GlobalRow and this.GlobalRow interchangeably until a
+    /// declaration hides the global. Rec, xRec and copies are distinct.
+    pub(super) fn owns_field(&self, site: &CallContext<'_>, qualifier: &str) -> bool {
+        let owner = match &self.owner {
+            RecordOwner::Qualified(name) => name.as_ref(),
+            RecordOwner::With(name) => name,
+            RecordOwner::Implicit | RecordOwner::Table => "Rec",
+        };
+        let [(left, a), (right, b)] =
+            [owner, qualifier].map(
+                |value| match resolution::type_text::split_last(value, ".") {
+                    Some((prefix, field)) if prefix.trim().is_identifier("this") => {
+                        (field.unquote_identifier(), true)
+                    }
+                    _ => (value.unquote_identifier(), false),
+                },
+            );
+        left.is_identifier(&right)
+            && (a == b
+                || site
+                    .resolver
+                    .resolve_type(&left, site.position.into())
+                    .is_some_and(|v| v.scope == al_syntax::VariableScope::Global))
+    }
+
     // A table can declare Validate(Date, Boolean) as well as exposing the
     // platform Validate(Field, Value). A Date field keeps both choices.
     pub(super) fn bind_field(
@@ -604,7 +647,27 @@ impl RecordCall {
         site: &CallContext<'_>,
         call: &CallSite<'_>,
     ) -> Result<Option<String>, WorkspaceStateError> {
-        let first = call.first_argument.unquote_identifier();
+        let first =
+            if let Some((lhs, rhs)) = resolution::type_text::split_last(call.first_argument, ".") {
+                if !self.owns_field(site, lhs) {
+                    return Ok(None);
+                }
+                rhs.trim()
+            } else {
+                if matches!(self.owner, RecordOwner::Table)
+                    && site
+                        .resolver
+                        .resolve_type(
+                            &call.first_argument.unquote_identifier(),
+                            site.position.into(),
+                        )
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+                call.first_argument
+            }
+            .unquote_identifier();
         let ty = resolution::completion::field_items(
             site.workspace,
             &self.receiver,

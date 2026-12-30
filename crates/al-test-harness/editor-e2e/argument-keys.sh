@@ -2,7 +2,7 @@
 # Runs inside the disposable Zed compositor only. Use the real editor for
 # every edit and prove what it inserted from the source saved by Ctrl-S.
 set -euo pipefail
-file=/tmp/proj/src/Delivery.Codeunit.al
+file=/tmp/proj/$OPEN_FILE
 log=/out/artifact-accept.log
 expected=/out/artifact-expected.al
 test -n "$AL_TOOL_PATH"
@@ -55,6 +55,18 @@ replace_value() {
         echo "PASS $tag $call$want$suffix" | tee -a "$log"
     fi
 }
+case "$OPEN_FILE" in
+src/RouteHeader.Table.al)
+    # Keep editing the line saved by the previous acceptance. The local
+    # Status hides the table field and has a different set of options.
+    replace_value designator 'SetRange(' '"Previous Status"' '"Sta' 'Rec.Status' ', "Previous Status"::Draft);'
+    replace_value qualified 'SetRange(Rec.Status, ' '"Previous Status"::Draft' '"On' 'Rec.Status::"On Hold"'
+    replace_value keyword 'Rec.Validate(Status, ' 'Rec.Status::Draft' 'be' 'Rec.Status::"begin"'
+    replace_value local 'Status := ' 'Status::Standard' 'Ex' 'Status::Express' ';'
+    replace_value scoped 'Rec.Status := Rec.Status::' 'Draft' '"On' '"On Hold"' ';'
+    replace_value ordinal 'SendBy(' '0' '"Ne' '2'
+    ;;
+src/Delivery.Codeunit.al)
 # The two globals have the opposite types to the locals of the same name.
 replace_value globalflag 'DeliveryAllowed := ' false 'this.Del' 'this.DeliveryDate' ';'
 replace_value globaldate 'DeliveryDate := ' 0D 'this.Del' 'this.DeliveryAllowed' ';'
@@ -94,6 +106,9 @@ replace_value newcall 'CheckFlag(' 'InvoiceReady' 'this.IsS' 'this.IsShipmentRea
 replace_value retain 'CheckFlag(this.' 'IsDelayed' IsS IsShipmentReady '());'
 replace_value trivia 'CheckFlag(this.' 'IsDelayed' IsS IsShipmentReady ' /* existing list */ ());'
 replace_value quoted 'CheckFlag(' 'DeliveryAllowed' 'this."Mee' 'this."Meets ""Ready"" Criteria"()'
+    ;;
+*) echo "Unsupported argument fixture $OPEN_FILE" >&2; exit 1 ;;
+esac
 # The compiler accepts an omitted argument list on a parameterless call.
 # When available, CodeCop also checks the spelling Zed actually saved.
 analyzers=()

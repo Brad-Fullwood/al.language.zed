@@ -190,6 +190,88 @@ async fn accepting_option_values_replaces_the_typed_prefix_and_keeps_the_right_f
 }
 
 #[tokio::test]
+async fn accepting_a_shadowed_field_keeps_the_owner_when_the_next_argument_is_typed() {
+    use super::super::arguments::completion_edit;
+    use serde_json::json;
+
+    let (_project, mut client) = start(false).await;
+    let table = SALES
+        .replace("50111 \"First Ledger\"", "50118 \"Other Ledger\"")
+        .replace("\"Rate Format\"", "Status");
+    let method = METHOD
+        .replace(
+            "EntryDate: Date)",
+            "EntryDate: Date; Status: Date; Other: Record \"Other Ledger\")",
+        )
+        .replace(
+            "    local procedure Validate",
+            r#"    local procedure SelectMode(Mode: Option Manual,,"Post Now")
+    begin
+    end;
+
+    local procedure Validate"#,
+        );
+    let source = format!("{}\n{method}", table.trim_end().strip_suffix('}').unwrap());
+    let mut line = CallLine::open(&mut client, &source).await;
+    for (before, prefix, label, expected) in [
+        ("SetRange(", r#""St""#, "Status", "Rec.Status"),
+        (
+            "SetRange(Rec.Status, ",
+            r#""be""#,
+            "begin",
+            r#"Rec.Status::"begin""#,
+        ),
+        (
+            "Rec. /* posting */ SetRange(Status, ",
+            "Am",
+            "Amount",
+            "Rec.Status::Amount",
+        ),
+        ("Other.SetRange(Other.", "St", "Status", "Status"),
+        (
+            "Other.SetRange(Other.Status, ",
+            "Am",
+            "Amount",
+            "Other.Status::Amount",
+        ),
+        ("SelectMode(", r#""Po""#, "Post Now", "2"),
+    ] {
+        let typed = format!("{before}{prefix})");
+        line.replace(&typed).await;
+        let start = line.col + before.encode_utf16().count() as u32;
+        let end = start + prefix.encode_utf16().count() as u32;
+        let cursor = end - u32::from(prefix.ends_with('"'));
+        let items = line.client.completion(FILE, line.row, cursor).await;
+        let item = items
+            .iter()
+            .find(|i| i["label"] == label)
+            .unwrap_or_else(|| {
+                panic!("{typed} missing {label} in {:?}", completion_labels(&items))
+            });
+        let pos = |col| json!({"line":line.row, "character":col});
+        let edit = completion_edit(item, json!({"start":pos(start), "end":pos(end)}));
+        assert_eq!(edit["newText"], expected, "{typed} {item}");
+        line.client
+            .change_range_no_wait(
+                FILE,
+                (line.row, start)..(line.row, end),
+                edit["newText"].as_str().unwrap(),
+            )
+            .await;
+        line.len = (start - line.col) + expected.encode_utf16().count() as u32 + 1;
+    }
+    for call in [
+        "Other.SetRange(Rec.St|)",
+        "xRec.Validate(Rec.St|)",
+        "with Other do SetRange(Rec.St|)",
+    ] {
+        let (items, _) = line.type_call(call).await;
+        assert!(items.is_empty(), "{call} {:?}", completion_labels(&items));
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn switch_a_packaged_page_extension_between_record_and_local_parameters() {
     use Target::*;
     let (_project, mut client) = start(true).await;

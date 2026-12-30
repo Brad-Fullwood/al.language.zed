@@ -91,16 +91,9 @@ pub(super) fn receiver_targets(
             return targets;
         }
     }
-    // The loader represents package Option values as pseudo-enums. Only
-    // member lookup may use them, and a real type always takes precedence.
-    if targets.is_empty() && keyword.eq_ignore_ascii_case("Enum") {
-        targets.extend(
-            super::members::packages_named(workspace, subtype, keyword)
-                .into_iter()
-                .filter(|entry| entry.synthetic)
-                .map(ObjectTarget::Package),
-        );
-    }
+    // A package Option carries its members in the field or parameter type.
+    // Its synthetic index entry is not a type. Looking it up by name here
+    // would merge the values of every unrelated field called e.g. Status.
     if let Some(uri) = caller {
         restrict_to_visible_namespace(workspace, uri, &mut targets);
     }

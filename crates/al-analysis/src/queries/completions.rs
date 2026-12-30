@@ -227,16 +227,32 @@ fn expression_items(
             if let Some((file_text, tree)) =
                 al_source::parsing::get_or_parse(&workspace.documents, uri)
             {
-                if let Some((receiver_expr, _)) = resolution::receiver_chain_before(text, position)
+                use resolution::access_path::{completion_operator, receiver_before_operator};
+                let site = super::call_context::CallContext::new(
+                    workspace, uri, &file_text, &tree, position,
+                );
+                if let Some((receiver_expr, end)) =
+                    completion_operator(&file_text, position, &site.resolver).and_then(|prefix| {
+                        let (expr, _) = receiver_before_operator(prefix.rsplit('\n').next()?)?;
+                        Some((expr, prefix.strip_suffix("::")?.trim_end().len()))
+                    })
                 {
-                    let enum_type = resolution::resolve_expression_type(
-                        workspace,
-                        uri,
-                        &file_text,
-                        &tree,
-                        &receiver_expr,
-                        position,
-                    )?
+                    use resolution::members::{AccessTarget, MemberAccess};
+                    let field = if resolution::type_text::split_last(&receiver_expr, ".").is_none()
+                        && resolution::type_text::split_last(&receiver_expr, "::").is_none()
+                    {
+                        site.value_field(&receiver_expr, end - receiver_expr.len())?
+                    } else {
+                        None
+                    };
+                    let enum_type = match field {
+                        Some(AccessTarget::Member {
+                            via: MemberAccess::ScopedField(field),
+                            ..
+                        }) => field.type_info,
+                        Some(_) => return Ok(Some(Vec::new())),
+                        None => site.resolve_text(&receiver_expr)?,
+                    }
                     .unwrap_or_else(|| resolution::ResolvedType {
                         type_name: receiver_expr.clone(),
                         type_subtype: Some(receiver_expr.clone()),

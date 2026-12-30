@@ -507,6 +507,84 @@ pub(crate) fn implicit_tables(
         .collect()
 }
 
+/// Completion often has no name node yet. Start from the scope of the
+/// cursor and apply the same precedence as a reference to a finished name.
+pub(crate) fn scoped_field(
+    workspace: &Workspace,
+    (uri, position): (&Url, Position),
+    source: &[u8],
+    resolver: &al_syntax::TypeResolver<'_>,
+    node: tree_sitter::Node<'_>,
+    field_name: &str,
+    implicit_argument: bool,
+) -> Result<Option<AccessTarget>, WorkspaceStateError> {
+    let field_on = |receiver: ResolvedType| -> Result<Option<AccessTarget>, WorkspaceStateError> {
+        let member = resolve_member_at(
+            workspace,
+            uri,
+            &receiver,
+            field_name,
+            ProcedureLookup::ByName,
+            Some(position),
+        )?;
+        Ok(member
+            .filter(|m| matches!(m.kind, ResolvedMemberKind::Field { .. }))
+            .map(|field| AccessTarget::Member {
+                receiver,
+                name: field_name.to_owned(),
+                via: MemberAccess::ScopedField(Box::new(field)),
+            }))
+    };
+    // An explicit with scope takes precedence over local variables.
+    for value in binding::with_records(node) {
+        let Ok(expr) = value.utf8_text(source) else {
+            return Ok(Some(AccessTarget::UnresolvedWith));
+        };
+        let Some(receiver) = resolve_receiver(workspace, uri, resolver, expr, position)?
+            .filter(|ty| ty.type_name.is_identifier("Record"))
+        else {
+            return Ok(Some(AccessTarget::UnresolvedWith));
+        };
+        // Only a known inner record can prove a field is absent and
+        // allow lookup to continue in an outer with scope.
+        if receiver
+            .type_subtype
+            .as_deref()
+            .is_none_or(|table| receiver_targets(workspace, Some(uri), table, "Record").is_empty())
+        {
+            return Ok(Some(AccessTarget::UnresolvedWith));
+        }
+        if let Some(target) = field_on(receiver)? {
+            return Ok(Some(target));
+        }
+    }
+    // Locals precede the implicit record, globals follow it. A
+    // record's field argument bypasses locals: SetRange(Name, Name).
+    let variable = resolver.resolve_type(field_name, position.into());
+    if implicit_argument
+        || variable
+            .as_ref()
+            .is_none_or(|v| v.scope == al_syntax::VariableScope::Global)
+    {
+        for table in implicit_tables(workspace, uri, resolver, node) {
+            if let Some(target) = field_on(record_type(table))? {
+                return Ok(Some(target));
+            }
+        }
+    }
+    // The table's own fields are visible even with NoImplicitWith, after
+    // globals. In a field argument, a conflicting variable needs Rec.
+    if variable.is_none() {
+        if let Some(table) = binding::ancestors(node)
+            .find(|n| binding::is_table(*n))
+            .and_then(|object| binding::table_name(object, source))
+        {
+            return field_on(record_type(table));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn access_target(
     workspace: &Workspace,
     uri: &Url,
@@ -577,52 +655,16 @@ pub(crate) fn access_target(
     }
     if binding::is_bare_use(name, source) && !binding::is_call(name) {
         if let Some(field_name) = al_syntax::node_text_clean(name, source) {
-            let field_on =
-                |receiver: ResolvedType| -> Result<Option<AccessTarget>, WorkspaceStateError> {
-                    let member = resolve_member(workspace, uri, &receiver, &field_name)?;
-                    Ok(member
-                        .filter(|m| matches!(m.kind, ResolvedMemberKind::Field { .. }))
-                        .map(|field| AccessTarget::Member {
-                            receiver,
-                            name: field_name.clone(),
-                            via: MemberAccess::ScopedField(Box::new(field)),
-                        }))
-                };
-            // An explicit with scope takes precedence over local variables.
-            for value in binding::with_records(name) {
-                let Ok(expr) = value.utf8_text(source) else {
-                    return Ok(Some(AccessTarget::UnresolvedWith));
-                };
-                let Some(receiver) = resolve_receiver(workspace, uri, resolver, expr, position)?
-                    .filter(|ty| ty.type_name.is_identifier("Record"))
-                else {
-                    return Ok(Some(AccessTarget::UnresolvedWith));
-                };
-                // Only a known inner record can prove a field is absent and
-                // allow lookup to continue in an outer with scope.
-                if receiver.type_subtype.as_deref().is_none_or(|table| {
-                    receiver_targets(workspace, Some(uri), table, "Record").is_empty()
-                }) {
-                    return Ok(Some(AccessTarget::UnresolvedWith));
-                }
-                if let Some(target) = field_on(receiver)? {
-                    return Ok(Some(target));
-                }
-            }
-            // Locals precede the implicit record, globals follow it. A
-            // record's field argument bypasses locals: SetRange(Name, Name).
-            if implicit_argument
-                || resolver
-                    .resolve_type(&field_name, position.into())
-                    .is_none_or(|decl| {
-                        decl.scope == al_syntax::type_resolver::VariableScope::Global
-                    })
-            {
-                for table in implicit_tables(workspace, uri, resolver, name) {
-                    if let Some(target) = field_on(record_type(table))? {
-                        return Ok(Some(target));
-                    }
-                }
+            if let Some(field) = scoped_field(
+                workspace,
+                (uri, position),
+                source,
+                resolver,
+                name,
+                &field_name,
+                implicit_argument,
+            )? {
+                return Ok(Some(field));
             }
         }
     }

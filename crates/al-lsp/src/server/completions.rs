@@ -72,7 +72,9 @@ impl IdentifierEdit {
         // the user's quotes would turn it into a reference to a single name.
         let qualified = insert_text.is_some_and(|s| {
             // "A::B" is one name, but "Sales Entry".Mode::"A::B" is not.
-            s.contains("::") && al_syntax::context::identifier_closing_quote(s) != Some(s.len() - 1)
+            s.starts_with("Rec.")
+                || (s.contains("::")
+                    && al_syntax::context::identifier_closing_quote(s) != Some(s.len() - 1))
         });
         let mut new_text = if self.quoted && (qualified || literal) {
             self.range.start.character -= 1;
@@ -226,8 +228,12 @@ pub(super) fn response(
                     )
                 })
                 .map(|edit| {
-                    let literal =
-                        kind == CompletionItemKind::VALUE && e.detail.as_deref() == Some("Boolean");
+                    let literal = (kind == CompletionItemKind::VALUE
+                        && e.detail.as_deref() == Some("Boolean"))
+                        || (kind == CompletionItemKind::ENUM_MEMBER
+                            && e.insert_text
+                                .as_deref()
+                                .is_some_and(|s| s.parse::<u32>().is_ok()));
                     edit.for_item(&e.label, e.insert_text.as_deref(), literal, call)
                 });
             let mut insert_text = e.insert_text;
@@ -308,6 +314,18 @@ mod tests {
     #[test]
     fn value_edits_include_quoted_owners_and_symbol_prefixes() {
         for (input, label, insert, expected) in [
+            (
+                r#"SetRange("Ra|");"#,
+                "Rate Format",
+                r#"Rec."Rate Format""#,
+                r#"SetRange(Rec."Rate Format");"#,
+            ),
+            (
+                r#"SetRange("Re|");"#,
+                "Rec.Mode",
+                r#""Rec.Mode""#,
+                r#"SetRange("Rec.Mode");"#,
+            ),
             (
                 r#"Validate(Mode, "be|");"#,
                 "begin",

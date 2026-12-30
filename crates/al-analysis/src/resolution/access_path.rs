@@ -155,13 +155,24 @@ pub(crate) fn completion_receiver<'a>(
     position: Position,
     resolver: &al_syntax::TypeResolver<'_>,
 ) -> Option<Receiver<'a>> {
+    let prefix = completion_operator(text, position, resolver)?;
+    prefix.strip_suffix('.')?;
+    Receiver::before_dot(tree, text, prefix.len())
+}
+
+/// Retain the start of the file so a partial name after the operator can
+/// be mapped back to the syntax tree, even when its final token is missing.
+pub(crate) fn completion_operator<'a>(
+    text: &'a str,
+    position: Position,
+    resolver: &al_syntax::TypeResolver<'_>,
+) -> Option<&'a str> {
     let lines = resolver.line_index();
     let row = position.line as usize;
     let line = lines.line(row);
     let byte = utf16_col_to_byte_offset(line, position.character as usize);
     let prefix = al_syntax::context::before_partial_member_at(line, byte).trim_end();
-    prefix.strip_suffix('.')?;
-    Receiver::before_dot(tree, text, lines.line_start(row)? + prefix.len())
+    text.get(..lines.line_start(row)? + prefix.len())
 }
 
 pub(crate) fn receiver_chain_before(
@@ -195,17 +206,18 @@ pub(crate) fn receiver_before_operator(prefix: &str) -> Option<(String, AccessKi
 /// Target of a simple assignment while the first value is still being
 /// entered. The syntax tree may not have an expression node yet. Reuse the
 /// access-path scanner so quoted fields and nested receivers work as usual.
-pub(crate) fn assignment_target(prefix: &str) -> Option<&str> {
+pub(crate) fn assignment_target(prefix: &str) -> Option<(&str, usize)> {
     let (before, value) = prefix.rsplit_once(":=")?;
     if !al_syntax::context::is_partial_value(value) {
         return None;
     }
-    let line = before.trim_end().lines().next_back()?;
+    let before = before.trim_end();
+    let line = before.lines().next_back()?;
     let (mut start, end) = token_span_ending_at(line, line.len())?;
     while let Some((_, previous, _)) = previous_access_part(line, start) {
         start = previous;
     }
-    Some(&line[start..end])
+    Some((&line[start..end], before.len() - line.len() + start))
 }
 
 fn access_path_from_text(text: &str, position: Position) -> Option<AccessPath> {

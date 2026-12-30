@@ -41,6 +41,31 @@ impl CallContext<'_> {
         )
     }
 
+    /// In 'with Cust do Status := |;' recovery may put the semicolon and
+    /// cursor outside WITH. Anchor at the name that is already present.
+    pub(super) fn value_field(
+        &self,
+        expr: &str,
+        start: usize,
+    ) -> Result<Option<members::AccessTarget>, WorkspaceStateError> {
+        let Some(node) = self
+            .tree
+            .root_node()
+            .descendant_for_byte_range(start, start + expr.len())
+        else {
+            return Ok(None);
+        };
+        members::scoped_field(
+            self.workspace,
+            (self.uri, self.position),
+            self.text.as_bytes(),
+            &self.resolver,
+            node,
+            &expr.unquote_identifier(),
+            false,
+        )
+    }
+
     pub(crate) fn resolve_chain(&self, receiver: Receiver<'_>) -> Resolved {
         Ok(self.chain_value(receiver)?.map(|(ty, _)| ty))
     }

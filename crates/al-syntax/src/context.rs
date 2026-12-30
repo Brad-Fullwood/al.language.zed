@@ -551,7 +551,8 @@ pub fn call_site_with_tree<'a>(
     // allocate for every call above the cursor each time the user types.
     let mut commas = Vec::new();
     let mut block = false;
-    let mut offset = code_block_start(prefix, tree);
+    let start_of_block = code_block_start(prefix, tree);
+    let mut offset = start_of_block;
     for line in prefix[offset..].split_inclusive('\n') {
         let mut scanner = LineScanner::new(line, block);
         for span in scanner.by_ref().filter(|span| span.kind == SpanKind::Code) {
@@ -601,15 +602,31 @@ pub fn call_site_with_tree<'a>(
         (head.before_name, head.name)
     } else {
         // Recovery may not yet have attached a call suffix during typing.
-        let before_paren = prefix[..call.open].trim_end();
+        // Small buffers and partial calls often have no parsed suffix. A
+        // comment beside the name must not turn a member into a local call.
+        let before = |end: usize| {
+            let code = prefix[..end].trim_end();
+            if code.ends_with("*/") || prefix[code.len()..end].contains(['\r', '\n']) {
+                &prefix[..argument_range(prefix, start_of_block, end).end]
+            } else {
+                code
+            }
+        };
+        let before_paren = before(call.open);
         let name = trailing_name(before_paren);
         if name.is_empty() {
             return None;
         }
-        (
-            before_paren[..before_paren.len() - name.len()].trim_end(),
-            name,
-        )
+        let start = before_paren.len() - name.len();
+        let receiver = before(start);
+        // Match call_site_from_arguments: the dot anchors a member, but
+        // a plain call keeps its full prefix up to the name.
+        let head = if receiver.ends_with('.') {
+            receiver
+        } else {
+            prefix[..start].trim_end()
+        };
+        (head, name)
     };
     let mut start = call.open + 1;
     let previous_arguments: Vec<_> = commas[call.comma_base..]
@@ -711,6 +728,21 @@ mod tests {
                 }
             }
             assert!(shortened > 100, "expected a real block, got {shortened}");
+        }
+    }
+
+    #[test]
+    fn comments_around_a_method_do_not_hide_its_receiver_without_a_tree() {
+        for source in [
+            "Item. /* method */ Validate(Mode, ",
+            "Item. // method\n  Validate(/* field */ Mode, ",
+            "Item.Validate /* (a,b) */ (Mode, ",
+            "Item. /* one */ Validate // two\n (Mode, ",
+        ] {
+            let site = call_site(source).unwrap();
+            assert_eq!(site.before_name, "Item.", "{source}");
+            assert_eq!(site.name, "Validate");
+            assert_eq!(site.first_argument, "Mode");
         }
     }
 
