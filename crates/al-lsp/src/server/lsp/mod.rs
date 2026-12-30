@@ -1,7 +1,7 @@
 //! AlServer state and LSP lifecycle.
 
 use al_workspace::Workspace;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex, RwLock};
 use tower_lsp::jsonrpc::Result;
@@ -171,12 +171,20 @@ fn fail_startup(state: &watch::Sender<WorkspaceInitState>, message: String) -> b
 pub(crate) struct LspSessionState {
     cancelled: Arc<AtomicBool>,
     ended: Arc<tokio::sync::Notify>,
+    /// Latest workspace generation that required a new project compilation.
+    /// Opening a saved tab or editing only a procedure body can advance the
+    /// workspace without invalidating the compiler's results in other files.
+    project_inputs_revision: Arc<AtomicU64>,
     /// File and project publishers share the last verified transaction list.
     pub(crate) transaction_cache:
         Arc<Mutex<std::collections::HashMap<Url, diagnostics::CachedTransactions>>>,
 }
 
 impl LspSessionState {
+    pub(super) fn compiler_inputs_changed_since(&self, revision: u64) -> bool {
+        self.project_inputs_revision.load(Ordering::Acquire) > revision
+    }
+
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.ended.notify_waiters();
@@ -355,6 +363,13 @@ impl AlLsp {
         use ProjectPass::{Disk, Idle, Native, Refresh};
 
         let mut slot = self.project_semantic_task.lock().await;
+        if !matches!(change, ProjectChange::Edit { compiler: false }) {
+            // Record the change even when a pending save absorbs the edit.
+            // An older per-file compile may return after that save finishes.
+            self.session
+                .project_inputs_revision
+                .store(self.workspace.generation_revision(), Ordering::Release);
+        }
         let pending_pass = slot
             .as_ref()
             .filter(|check| check.pending.is_some())
@@ -2197,11 +2212,11 @@ impl LanguageServer for AlLsp {
             // or close can always cancel this exact snapshot.
             self.queue_diagnostics(uri, Some((text, version, diagnostics::FileTrigger::Open)))
                 .await;
-            drop(generation);
             if let Some(change) = project {
                 self.queue_project_check(PROJECT_EDIT_DEBOUNCE, change)
                     .await;
             }
+            drop(generation);
         } else {
             drop(generation);
             tracing::error!(uri = %uri, "did_open document disappeared before diagnostics snapshot");
@@ -2308,13 +2323,15 @@ impl LanguageServer for AlLsp {
                         project_edit(&config, &uri, edit_scope),
                     )
                 };
+                // A compiler applying results under a generation read lock
+                // must also see the replacement pass for this declaration.
+                if let Some(change) = project {
+                    self.queue_project_check(PROJECT_EDIT_DEBOUNCE, change)
+                        .await;
+                }
                 drop(generation);
                 if trigger == al_project::config::DiagnosticsTrigger::Continuous {
                     self.schedule_diagnostics(uri).await;
-                    if let Some(change) = project {
-                        self.queue_project_check(PROJECT_EDIT_DEBOUNCE, change)
-                            .await;
-                    }
                 } else {
                     // Cancel any lingering debounced task for THIS document from
                     // a previous Continuous session. Other documents' pending
@@ -2508,18 +2525,19 @@ impl LanguageServer for AlLsp {
                 self.semantic_diagnostic_cache.lock().await.remove(&uri);
                 diagnostics::publish_clear(&self.workspace, &self.client, uri.clone()).await;
             }
+            if scope == al_project::config::DiagnosticsScope::Project
+                && (!unchanged || opened_unlike_index)
+            {
+                // Reverting to disk can also change another file's errors.
+                self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
+                    .await;
+            }
             drop(generation);
             if let Some(message) = error_message {
                 self.client.show_message(MessageType::ERROR, message).await;
             }
             if scope == al_project::config::DiagnosticsScope::Project {
                 diagnostics::publish_workspace_diagnostics(self).await;
-                // A close drops unsaved text, so the file's findings come from
-                // disk again.
-                if !unchanged || opened_unlike_index {
-                    self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
-                        .await;
-                }
             }
         } else {
             al_workspace::on_document_close(&self.workspace, &uri);

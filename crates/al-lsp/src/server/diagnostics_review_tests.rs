@@ -279,10 +279,86 @@ async fn file_compilation(server: &AlServer) -> FilePass {
         vec![],
         Box::new(FileCompilation {
             diagnostics: vec![Diagnostic::default()],
+            project_revision: Some(server.workspace.generation_revision()),
             packages: server.workspace.package_revision(),
             config: server.workspace.config.read().await.clone(),
         }),
     )
+}
+
+#[cfg(feature = "semantic")]
+#[tokio::test]
+async fn late_compilations_cannot_add_obsolete_errors_to_untouched_callers() {
+    let (service, _socket) = LspService::new(crate::server::AlLsp::new);
+    let server = service.inner();
+    let _running = server.project_semantic_running.lock().await;
+    let workspace = &server.workspace;
+    {
+        let mut config = workspace.config.write().await;
+        config.diagnostics_scope = al_project::config::DiagnosticsScope::Project;
+        config.diagnostics_trigger = al_project::config::DiagnosticsTrigger::Continuous;
+        config.enable_code_analysis = true;
+        config.background_code_analysis = true;
+        config.code_analyzers.clear();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let uri = |name: &str| Url::from_file_path(dir.path().join(name)).unwrap();
+    let caller = uri("Closed.al");
+    let open = uri("Open.al");
+    let provider = uri("Prices.al");
+    let call = "procedure Read() var P: Codeunit Prices; begin P.Forecast(); end;";
+    workspace.file_index.add_file(
+        caller.to_file_path().unwrap(),
+        format!("codeunit 50101 Closed {{ {call} }}"),
+    );
+    open_file(
+        server,
+        &open,
+        &format!("codeunit 50102 Opened {{ {call} }}"),
+    );
+    let source = "codeunit 50100 Prices\n{\n    procedure Delivery(): Integer\n    begin\n        exit(1);\n    end;\n}";
+    open_file(server, &provider, source);
+    let edit = |version, text| {
+        server.did_change(DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier::new(provider.clone(), version),
+            content_changes: vec![TextDocumentContentChangeEvent {
+                text,
+                range: None,
+                range_length: None,
+            }],
+        })
+    };
+    let state = server.diagnostic_publication_state();
+    let cache = &state.semantic_cache;
+    let entries = [compiler_entry(&caller, "AL0132")];
+    // An edit inside the body doesn't start another compiler pass.
+    // Keep the original result for the caller in that case.
+    let first = compilation_snapshot(server, dir.path()).await;
+    let body = source.replace("exit(1)", "exit(2)");
+    edit(2, body.clone()).await;
+    assert!(first.apply(server, &entries, None).await);
+    assert_eq!(cache.lock().await[&caller].diagnostics.len(), 1);
+    cache.lock().await.clear();
+
+    // Repair the public name while the compiler is running, then keep
+    // typing. Only a pass that already saw the repair may answer.
+    let stale = compilation_snapshot(server, dir.path()).await;
+    let file = file_compilation(server).await;
+    let fixed = body.replace("Delivery", "Forecast");
+    edit(3, fixed.clone()).await;
+    let current = compilation_snapshot(server, dir.path()).await;
+    edit(4, fixed.replace("exit(2)", "exit(3)")).await;
+    assert!(!stale.apply(server, &entries, None).await);
+    assert!(!cache.lock().await.contains_key(&caller));
+    assert!(current.apply(server, &[], None).await);
+    assert!(cache.lock().await[&caller].diagnostics.is_empty());
+
+    // A separate document check can finish even later, after the
+    // replacement project pass. Its buffer and version never changed.
+    let text = workspace.documents.get_text_arc(&open).unwrap();
+    assert!(!publish_if_current(workspace, &server.client, &state, &open, &text, 1, file).await);
+    assert!(cache.lock().await[&open].diagnostics.is_empty());
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

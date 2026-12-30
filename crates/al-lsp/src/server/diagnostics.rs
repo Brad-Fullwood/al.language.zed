@@ -171,7 +171,7 @@ pub(crate) async fn compute_diagnostics(
         .collect();
 
     if let Some(output) = run_semantic_analysis(server, uri, text).await {
-        if output.is_current(&server.workspace).await {
+        if output.is_current(&server.workspace, &server.session).await {
             merge_semantic(&mut diagnostics, &output.diagnostics);
         }
     }
@@ -1461,7 +1461,7 @@ async fn publish_if_current(
             // Config changes clear the compiler cache. Check *after* taking
             // its lock so an older pass cannot refill it after a clear.
             let mut cache = state.semantic_cache.lock().await;
-            if !output.is_current(workspace).await
+            if !output.is_current(workspace, &state.session).await
                 || !snapshot_is_current(workspace, uri, text, client_version)
             {
                 return false;
@@ -1580,15 +1580,25 @@ pub(crate) fn snapshot_is_current(
 /// The buffer version alone cannot identify compiler output. A settings
 /// change or package refresh can invalidate it without changing the buffer.
 struct FileCompilation {
+    /// Only a file compiled with the project's other buffers depends on
+    /// their declarations. A standalone symbol document has no such input.
+    project_revision: Option<u64>,
     packages: u64,
     config: al_project::config::AlConfig,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl FileCompilation {
-    async fn is_current(&self, workspace: &al_workspace::Workspace) -> bool {
+    async fn is_current(
+        &self,
+        workspace: &al_workspace::Workspace,
+        session: &LspSessionState,
+    ) -> bool {
         let current = workspace.config.read().await;
         workspace.package_revision() == self.packages
+            && !self
+                .project_revision
+                .is_some_and(|revision| session.compiler_inputs_changed_since(revision))
             && super::lsp::same_settings(&current, &self.config)
     }
 }
@@ -1619,29 +1629,30 @@ async fn run_semantic_analysis(
         let config = workspace.config.read().await;
         (config.clone(), workspace.package_revision())
     };
-    let diagnostics = if !config.enable_code_analysis || !config.background_code_analysis {
-        Vec::new()
-    } else {
-        match ready? {
-            Ok(()) => analyze_file(server, uri, text, &config).await?,
+    let mut output = Box::new(FileCompilation {
+        packages,
+        config,
+        project_revision: None,
+        diagnostics: Vec::new(),
+    });
+    if output.config.enable_code_analysis && output.config.background_code_analysis {
+        output.diagnostics = match ready? {
+            Ok(()) => analyze_file(server, uri, text, &mut output).await?,
             Err(error) => vec![semantic_pipeline_diagnostic(format!(
                 "Microsoft semantic analysis could not start because workspace initialization failed: {error}"
             ))],
-        }
-    };
-    Some(Box::new(FileCompilation {
-        packages,
-        config,
-        diagnostics,
-    }))
+        };
+    }
+    Some(output)
 }
 
 async fn analyze_file(
     server: &AlServer,
     uri: &Url,
     text: &str,
-    analyzer_config: &al_project::config::AlConfig,
+    output: &mut FileCompilation,
 ) -> Option<Vec<Diagnostic>> {
+    let analyzer_config = &output.config;
     let file_path = match uri.to_file_path() {
         Ok(path) => path,
         Err(()) => {
@@ -1690,10 +1701,14 @@ async fn analyze_file(
     // Inside its project, the file is compiled with the project's other files
     // and dependencies. A file outside it (a rendered symbol file, for one) is
     // compiled alone.
+    let revision = server.workspace.generation_revision();
     let project_context =
         al_workspace::semantic_project_context(&server.workspace, &file_path).await;
     let (project_root, open_documents) = match project_context {
-        Some(context) => (Some(context.root), context.open_documents),
+        Some(context) => {
+            output.project_revision = Some(revision);
+            (Some(context.root), context.open_documents)
+        }
         None => (None, Vec::new()),
     };
 
@@ -2623,7 +2638,11 @@ impl CompilationSnapshot {
         let workspace = &server.workspace;
         let _generation = workspace.generation_lock.read().await;
         if server.session.is_cancelled()
+            // A changed declaration can invalidate errors in untouched
+            // callers. Keep the last verified list until the queued pass
+            // replaces it. Body-only edits still get the first project pass.
             || (restored && workspace.generation_revision() != self.revision)
+            || server.session.compiler_inputs_changed_since(self.revision)
             || workspace.package_revision() != self.packages
             || !super::lsp::same_settings(&*workspace.config.read().await, &self.config)
         {
