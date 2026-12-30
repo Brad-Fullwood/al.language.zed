@@ -94,6 +94,13 @@ async fn type_through_overloads_while_previous_editor_requests_are_in_flight() {
             "Due: Date",
         ),
         (
+            "ReviewPosting(this.IsDelayed, |0D|);",
+            "Del",
+            "DeliveryDate",
+            1,
+            "ShipDate: Date",
+        ),
+        (
             "Schedule(|0D|, DeliveryDate + 1);",
             "Del",
             "DeliveryDate",

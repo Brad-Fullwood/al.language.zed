@@ -62,6 +62,10 @@ replace_value writable 'SetFlag(' 'InvoiceReady' 'Del' 'DeliveryAllowed'
 replace_value literal 'CheckFlag(' 'false' 'tr' 'true'
 replace_value customer 'Route(Cust, ' 'InvoiceReady' 'Del' 'DeliveryAllowed'
 replace_value date 'Route(true, ' 'Today()' 'Del' 'DeliveryDate'
+# Even without parentheses this.IsDelayed is a call, so it cannot be
+# passed by reference. Then replace the method and check the added ().
+replace_value byvalue 'ReviewPosting(this.IsDelayed, ' '0D' 'Del' 'DeliveryDate'
+replace_value bycall 'ReviewPosting(this.' IsDelayed IsS 'IsShipmentReady()' ', DeliveryDate);'
 # Select the first argument only. The expression beyond the comma selects
 # the overload, even when an inner call has its own parentheses.
 replace_value offset 'Schedule(' '0D' 'Del' 'DeliveryDate' ', DeliveryDate + 1);'

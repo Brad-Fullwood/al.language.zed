@@ -8,7 +8,7 @@ use crate::resolution::{
     calls::ProcedureLookup,
     members,
     type_text::{parse_type_expr, split_array_element},
-    ResolvedType,
+    ResolvedMemberKind, ResolvedType,
 };
 use al_emit::type_text::TypeShape;
 use al_syntax::IdentifierText;
@@ -42,6 +42,15 @@ impl CallContext<'_> {
     }
 
     pub(crate) fn resolve_chain(&self, receiver: Receiver<'_>) -> Resolved {
+        Ok(self.chain_value(receiver)?.map(|(ty, _)| ty))
+    }
+
+    /// Return the type and whether the final access denotes storage. AL
+    /// lets a field and a parameterless method have identical dot syntax.
+    pub(super) fn chain_value(
+        &self,
+        receiver: Receiver<'_>,
+    ) -> Result<Option<(ResolvedType, bool)>, WorkspaceStateError> {
         let Receiver { postfix, end } = receiver;
         let mut cursor = postfix.walk();
         let mut parts = postfix
@@ -55,18 +64,21 @@ impl CallContext<'_> {
         // Scope resolution has its own rules for Enum::Type::Value and
         // options. Only split a real scope suffix, never a literal "::".
         if parts.peek().is_some_and(|n| n.kind() == "scope_suffix") {
-            return self.resolve_text(receiver.text(self.text).unwrap_or_default());
+            let ty = self.resolve_text(receiver.text(self.text).unwrap_or_default())?;
+            return Ok(ty.map(|ty| (ty, false)));
         }
         let call = parts.next_if(|n| n.kind() == "call_suffix");
         let Some(mut ty) = self.primary_type(value, call)? else {
             return Ok(None);
         };
+        let mut writable = false;
         for suffix in parts {
             if suffix.kind() == "index_suffix" {
                 let Some((_, element)) = split_array_element(&ty.type_name) else {
                     return Ok(None);
                 };
                 ty = parse_type_expr(element);
+                writable = true;
                 continue;
             }
             let Some(member) = suffix.child_by_field_name("member") else {
@@ -83,9 +95,10 @@ impl CallContext<'_> {
                     return Ok(None);
                 };
                 ty = next;
+                writable = false;
                 continue;
             }
-            let Some(next) = members::resolve_member_at(
+            let Some(member) = members::resolve_member_at(
                 self.workspace,
                 self.uri,
                 &ty,
@@ -93,12 +106,19 @@ impl CallContext<'_> {
                 ProcedureLookup::Call(None),
                 Some(self.position),
             )?
-            .and_then(|member| member.type_info) else {
+            else {
                 return Ok(None);
             };
+            let Some(next) = member.type_info else {
+                return Ok(None);
+            };
+            writable = matches!(
+                member.kind,
+                ResolvedMemberKind::Field { .. } | ResolvedMemberKind::Variable { .. }
+            );
             ty = next;
         }
-        Ok(Some(ty))
+        Ok(Some((ty, writable)))
     }
 
     fn primary_type(&self, value: Node<'_>, call: Option<Node<'_>>) -> Resolved {

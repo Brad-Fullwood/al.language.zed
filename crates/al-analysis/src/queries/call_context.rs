@@ -544,21 +544,26 @@ impl<'a> CallContext<'a> {
         // infer_expression models scalar operators. Preserve a whole array
         // returned by the resolver without resolving its receiver twice.
         let array = Cell::new(None);
+        let writable = Cell::new(false);
         let mut ty = TypeShape::infer_expression(expression, self.text.as_bytes(), |postfix| {
-            let ty = self.postfix_type(postfix)?;
-            if !ty.dimensions.is_empty() && postfix.byte_range() == range {
-                array.set(Some(ty));
-                return None;
+            let value = self.postfix_value(postfix)?;
+            // A variable inside a larger expression, even (Flag), cannot
+            // be passed by reference. Only a whole postfix can be storage.
+            if postfix.byte_range() == range {
+                writable.set(value.writable);
+                if !value.ty.dimensions.is_empty() {
+                    array.set(Some(value.ty));
+                    return None;
+                }
             }
-            Some(ty)
+            Some(value.ty)
         })
         .or_else(|| array.take())?;
         self.qualify_subject(&mut ty);
-        let operand = expression.named_child(0)?.named_child(0)?;
-        let writable = expression.named_child_count() == 1
-            && operand.kind() == "postfix_expression"
-            && self.has_storage(operand);
-        Some(Argument { ty, writable })
+        Some(Argument {
+            ty,
+            writable: writable.get(),
+        })
     }
 
     /// alc AL0193 relates the two CopyArray arguments, although their
@@ -573,26 +578,11 @@ impl<'a> CallContext<'a> {
         (!value.dimensions.is_empty()).then(|| value.to_text())
     }
 
-    fn has_storage(&self, postfix: Node<'_>) -> bool {
-        let Some(last) = postfix.named_child(postfix.named_child_count().saturating_sub(1)) else {
-            return false;
-        };
-        match last.kind() {
-            "member_suffix" | "index_suffix" => true,
-            "primary_expression" => last
-                .named_child(0)
-                .filter(|n| matches!(n.kind(), "name" | "type_keyword"))
-                .and_then(|n| n.utf8_text(self.text.as_bytes()).ok())
-                .is_some_and(|raw| {
-                    self.resolver
-                        .resolve_type(&raw.unquote_identifier(), self.position.into())
-                        .is_some()
-                }),
-            _ => false,
-        }
+    pub(super) fn postfix_type(&self, postfix: Node<'_>) -> Option<TypeShape> {
+        self.postfix_value(postfix).map(|value| value.ty)
     }
 
-    pub(super) fn postfix_type(&self, postfix: Node<'_>) -> Option<TypeShape> {
+    fn postfix_value(&self, postfix: Node<'_>) -> Option<Argument> {
         // Preserve the distinction between an explicitly qualified type
         // and a single name that happens to contain a dot.
         let value = postfix.named_child(0)?.named_child(0)?;
@@ -603,30 +593,36 @@ impl<'a> CallContext<'a> {
                 .resolver
                 .resolve_type(&raw.unquote_identifier(), self.position.into())
             {
-                return Some(TypeShape::parse(
-                    &resolution::type_text::variable_type_detail(&var),
-                ));
+                return Some(Argument {
+                    ty: TypeShape::parse(&resolution::type_text::variable_type_detail(&var)),
+                    writable: var.scope != al_syntax::VariableScope::SelfImplicit,
+                });
             }
         }
-        let ty = if let Some(ty) = self.parameterless_value(postfix) {
-            ty
+        let (ty, writable) = if let Some(ty) = self.parameterless_value(postfix) {
+            (ty, false)
         } else if alone && matches!(value.kind(), "name" | "type_keyword") {
             // A static receiver such as ErrorInfo is not itself a value.
             if value.kind() == "type_keyword" {
                 return None;
             }
-            self.resolve_text(self.text.get(value.byte_range())?)
-                .ok()??
+            let ty = self
+                .resolve_text(self.text.get(value.byte_range())?)
+                .ok()??;
+            (ty, false)
         } else {
-            self.resolve_chain(resolution::access_path::Receiver {
+            self.chain_value(resolution::access_path::Receiver {
                 postfix,
                 end: postfix.end_byte(),
             })
             .ok()??
         };
-        Some(TypeShape::parse(
-            &resolution::type_text::format_type_detail(&ty.type_name, ty.type_subtype.as_deref()),
-        ))
+        let detail =
+            resolution::type_text::format_type_detail(&ty.type_name, ty.type_subtype.as_deref());
+        Some(Argument {
+            ty: TypeShape::parse(&detail),
+            writable,
+        })
     }
 }
 

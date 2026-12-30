@@ -1400,6 +1400,52 @@ codeunit 50111 Queue
     }
 
     #[test]
+    fn optional_call_parentheses_do_not_make_a_method_result_writable() {
+        let ws = member_workspace();
+        // The table fixture supplies IsLate. IsEmpty and GuiAllowed come
+        // from the editor's offline Record and System method catalogues.
+        let (version, types) = al_semantic::cache::offline_builtins().unwrap();
+        al_workspace::set_builtins(&ws, types, &version);
+        let declarations = r#"
+    local procedure CanPost(): Boolean begin exit(true); end;
+    local procedure Plan(var Flag: Boolean; DueDate: Date) begin end;
+    local procedure Plan(Flag: Boolean; Ready: Boolean) begin end;
+    local procedure Pick(DueDate: Date; var Flag: Boolean) begin end;
+    local procedure Pick(Ready: Boolean; Flag: Boolean) begin end;"#;
+        // Check both sides of the caret. A writable source leaves both
+        // overloads available. A function result rules out the Date choice.
+        for (expression, writable) in [
+            ("this.CanPost", false),
+            ("this. /* comment */ CanPost", false),
+            ("this.CanPost()", false),
+            ("Cust.IsLate", false),
+            ("Cust.IsLate()", false),
+            ("Cust.IsEmpty", false),
+            ("System.GuiAllowed", false),
+            ("(Enabled)", false),
+            ("not Enabled", false),
+            ("Enabled", true),
+            ("Flags[1]", true),
+            (r#"Cust."On Hold""#, true),
+        ] {
+            for call in [
+                format!("Plan({expression}, |)"),
+                format!("Pick(|, {expression})"),
+            ] {
+                let items = complete_with_variables(
+                    &ws,
+                    &call,
+                    declarations,
+                    "Flags: array[2] of Boolean;",
+                );
+                let names = labels(&items);
+                assert!(names.contains(&"Enabled"), "{call}: {names:?}");
+                assert_eq!(names.contains(&"Due"), writable, "{call}: {names:?}");
+            }
+        }
+    }
+
+    #[test]
     fn codeunit_and_interface_results_match_the_argument_even_before_existing_parentheses() {
         use crate::resolution::test_support::workspace_with;
         use al_symbols::{MethodSymbol, ObjectKind, SymbolEntry};

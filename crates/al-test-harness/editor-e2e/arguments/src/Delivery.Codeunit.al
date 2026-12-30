@@ -29,6 +29,7 @@ codeunit 50110 "Delivery Review"
         CheckFlag(false);
         Route(Cust, InvoiceReady);
         Route(true, Today());
+        ReviewPosting(this.IsDelayed, 0D);
         Schedule(0D, DeliveryDate + 1);
         Schedule(false, DeliveryDate - Today());
         Schedule(0D, this.IssueDate() + /* working days */ 2);
@@ -85,6 +86,14 @@ codeunit 50110 "Delivery Review"
     end;
 
     local procedure Route(Recipient: Record Customer; Allowed: Boolean)
+    begin
+    end;
+
+    local procedure ReviewPosting(var Delayed: Boolean; Notify: Boolean)
+    begin
+    end;
+
+    local procedure ReviewPosting(Delayed: Boolean; ShipDate: Date)
     begin
     end;
 
