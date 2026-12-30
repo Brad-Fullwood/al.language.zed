@@ -1577,3 +1577,121 @@ codeunit 50103 Driver {
 }"#;
     assert!(writer_calls(source, "1", "39").is_empty());
 }
+
+#[test]
+fn caller_values_respect_literal_syntax_and_the_outer_receiver() {
+    let source = r#"table 50100 Goods { fields { field(1; Qty; Integer) {} field(2; Price; Integer) {} } }
+codeunit 50101 Worker {
+    local procedure "2026"(): Integer var G: Record Goods; begin G.Qty := 1; exit(7); end;
+    local procedure Price(): Integer var G: Record Goods; begin G.Qty := 1; exit(7); end;
+    procedure Go(H: Codeunit Helper; G: Record Goods)
+    begin
+        Message('%1', 2026);
+        Message('%1', "2026"());
+        H.Validate(Price);
+        H.Validate(Price());
+        G.Validate(Price, 5);
+    end;
+}
+codeunit 50102 Helper { procedure Validate(N: Integer) begin end; }"#;
+    assert_eq!(
+        writer_calls(source, "1", "39"),
+        [(8, 23, 3), (9, 20, 4), (10, 20, 4)]
+    );
+}
+
+#[test]
+fn caller_chain_requires_a_unique_factory() {
+    let source = r#"table 50100 Goods { fields { field(1; Qty; Integer) {} } }
+codeunit 50101 Worker {
+    procedure Save(G: Record Goods) begin G.Qty := 1; end;
+}
+codeunit 50102 Factory { procedure Pick(): Codeunit Worker var W: Codeunit Worker; begin exit(W); end; }
+codeunit 50103 Driver {
+    procedure Go(G: Record Goods; F: Codeunit Factory)
+    begin
+        F.Pick().Save(G);
+    end;
+}"#;
+    assert_eq!(writer_calls(source, "1", "39"), [(9, 18, 3)]);
+    let ambiguous = format!(
+        "{source}\ncodeunit 50104 Factory {{ procedure Pick(): Codeunit Driver var D: Codeunit Driver; begin exit(D); end; }}"
+    );
+    assert!(writer_calls(&ambiguous, "1", "39").is_empty());
+}
+
+#[test]
+fn caller_bare_table_method_checks_competing_extensions() {
+    let source = r#"table 50100 Goods {
+    fields { field(1; Qty; Integer) {} }
+    procedure Save(T: Text) begin end;
+}
+tableextension 50101 Additional extends Goods {
+    procedure Save(N: Integer) begin Rec.Qty := N; end;
+    procedure Go()
+    begin
+        Save('abc');
+        Rec.Save('abc');
+    end;
+}"#;
+    assert!(writer_calls(source, "2", "23").is_empty());
+    assert_eq!(
+        writer_calls(
+            &source
+                .replace("Save(T: Text)", "Save()")
+                .replace("Save('abc')", "Save(1)"),
+            "2",
+            "23"
+        ),
+        [(9, 9, 6), (10, 13, 6)]
+    );
+}
+
+#[test]
+fn caller_qualified_and_literal_dotted_receivers_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        (
+            "Goods.al",
+            "namespace Alpha;\ntable 50100 Goods { fields { field(1; Qty; Integer) {} } }",
+        ),
+        (
+            "Alpha.al",
+            r#"namespace Alpha;
+codeunit 50101 "Beta.Worker" { procedure Save(G: Record Goods) begin G.Qty := 1; end; }"#,
+        ),
+        (
+            "Beta.al",
+            "namespace Beta; using Alpha; codeunit 50102 Worker { procedure Save(G: Record Goods) begin G.Qty := 2; end; }",
+        ),
+        (
+            "Caller.al",
+            r#"namespace Client;
+using Alpha;
+codeunit 50103 Driver {
+    procedure Go(G: Record Goods; Qualified: Codeunit Beta.Worker; Quoted: Codeunit "Beta.Worker")
+    begin
+        Qualified.Save(G);
+        Quoted.Save(G);
+    end;
+}"#,
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), source).unwrap();
+    }
+    let output = journey_in(
+        dir.path(),
+        &["Goods.al", "2", "39", "--source-dir", "."],
+        &["--callers", "--compact"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let edges = graph["callers"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{graph}");
+    for (edge, file) in edges.iter().zip(["Beta.al", "Alpha.al"]) {
+        assert_eq!(
+            reported_file(&edge["writer"]),
+            dir.path().join(file).canonicalize().unwrap()
+        );
+    }
+}

@@ -6,7 +6,9 @@ use crate::queries::{
 };
 use crate::resolution::{
     access_path::{member_receiver, Receiver},
+    calls::CallSyntax,
     workspace_objects::{declared_object, unique_table_field},
+    ResolvedType,
 };
 use al_syntax::{
     binding::{
@@ -256,13 +258,15 @@ fn caller(
     writers: &Writers,
     indexed: &HashMap<usize, Url>,
 ) -> Option<Caller> {
-    use crate::resolution::{access_target, calls::CallSyntax, AccessTarget};
     let bytes = ctx.text.as_bytes();
     let member = match node.kind() {
         "member_call_suffix" | "member_suffix" => node.child_by_field_name("member")?,
         "primary_expression" => node.named_child(0)?,
         _ => return None,
     };
+    if !al_syntax::binding::is_identifier_occurrence(member) {
+        return None;
+    }
     let syntax = CallSyntax::at(member);
     let count = syntax.argument_count()?;
     let name = al_syntax::node_text_clean(member, bytes)?;
@@ -272,45 +276,56 @@ fn caller(
     }
     let start = al_syntax::ts_range_to_syntax(&member.range(), bytes).start;
     ctx.position = start.into();
+    let owner = ancestors(node).find(|n| n.kind() == "object_declaration")?;
     // Definition's final workspace-wide name fallback is unsafe for edges.
     let target: (Url, Position) = if node.kind() == "primary_expression" {
-        if field_argument(member, bytes).is_some()
-            || with_records(member).next().is_some()
+        if field_argument(member, bytes).is_some() {
+            // Validate and SetRange can also be ordinary codeunit procedures.
+            // Accept a value argument only on a proven non-record method.
+            let args = ancestors(member).find(|n| n.kind() == "argument_list")?;
+            let method = args.parent()?.child_by_field_name("member")?;
+            let receiver = checked_receiver(ctx, method, indexed)?;
+            if receiver.type_name.is_identifier("Record") {
+                return None;
+            }
+            member_call(
+                ctx,
+                &receiver,
+                &al_syntax::node_text_clean(method, bytes)?,
+                CallSyntax::at(method).argument_count()?,
+                indexed,
+            )?;
+        }
+        if with_records(member).next().is_some()
             || (!syntax.is_explicit() && ctx.resolver.resolve_type(&name, start).is_some())
         {
             return None;
         }
-        let range = crate::queries::definition::find_same_file_procedure_decl(
-            ctx.tree,
-            bytes,
-            &name,
-            member,
-            Some(count),
-        )
-        .ok()??;
-        (
-            ctx.uri.clone(),
-            al_syntax::ts_range_to_syntax(&range, bytes).start.into(),
-        )
+        if is_table(owner) {
+            let receiver = ResolvedType {
+                type_name: "Record".into(),
+                type_subtype: Some(table_name(owner, bytes)?),
+            };
+            member_call(ctx, &receiver, &name, count, indexed)?
+        } else {
+            let range = crate::queries::definition::find_same_file_procedure_decl(
+                ctx.tree,
+                bytes,
+                &name,
+                member,
+                Some(count),
+            )
+            .ok()??;
+            (
+                ctx.uri.clone(),
+                al_syntax::ts_range_to_syntax(&range, bytes).start.into(),
+            )
+        }
     } else {
-        unique_receiver(ctx, member)?;
-        let AccessTarget::Member { receiver, .. } = access_target(
-            ctx.workspace,
-            ctx.uri,
-            ctx.text,
-            ctx.tree,
-            &ctx.resolver,
-            member,
-            ctx.position,
-        )
-        .ok()??
-        else {
-            return None;
-        };
+        let receiver = checked_receiver(ctx, member, indexed)?;
         member_call(ctx, &receiver, &name, count, indexed)?
     };
     let writer = writers.get(&(target.0, target.1.line, target.1.character))?;
-    let owner = ancestors(node).find(|n| n.kind() == "object_declaration")?;
     if !writer.arity.contains(&count) {
         return None;
     }
@@ -329,6 +344,72 @@ fn caller(
         procedure: al_syntax::node_text_clean(proc.child_by_field_name("name")?, bytes)?,
         writer: writer.clone(),
     })
+}
+
+// Chain inference can use the first available signature. Require each
+// intermediate source call to resolve uniquely before trusting its result.
+fn checked_receiver(
+    ctx: &CallContext<'_>,
+    member: Node<'_>,
+    indexed: &HashMap<usize, Url>,
+) -> Option<ResolvedType> {
+    unique_receiver(ctx, member)?;
+    let chain = Receiver::before_member(member)?;
+    let bytes = ctx.text.as_bytes();
+    let root = chain.postfix.named_child(0)?;
+    let prefix_type = |prefix: Receiver<'_>| {
+        let mut ty = ctx.resolve_chain(prefix).ok()??;
+        if prefix.end != root.end_byte() {
+            return Some(ty);
+        }
+        let name = al_syntax::node_text_clean(root, bytes)?;
+        let Some(decl) = ctx.resolver.resolve_type(&name, ctx.position.into()) else {
+            return Some(ty);
+        };
+        let Some(subtype) = decl.type_subtype.as_deref().filter(|s| s.contains('.')) else {
+            return Some(ty);
+        };
+        // receiver_targets tries a literal dotted name first. Preserve the
+        // grammar's distinction between A.B and "A.B" in that lookup.
+        if decl.subtype_is_qualified {
+            let (ns, short) = crate::resolution::type_text::split_last(subtype, ".")?;
+            let short = short.trim().unquote_identifier();
+            declared_object(
+                ctx.workspace,
+                ctx.uri,
+                &short,
+                &ty.type_name,
+                Some(ns.trim()),
+            )?;
+            ty.type_subtype = Some(format!(
+                r#"{}."{}""#,
+                ns.trim(),
+                al_project::scaffold::al_escape_name(&short)
+            ));
+        } else {
+            declared_object(ctx.workspace, ctx.uri, subtype, &ty.type_name, None)?;
+        }
+        Some(ty)
+    };
+    let mut cursor = chain.postfix.walk();
+    for part in chain
+        .postfix
+        .named_children(&mut cursor)
+        .take_while(|n| n.end_byte() <= chain.end)
+    {
+        if part.kind() == "member_call_suffix" {
+            let method = part.child_by_field_name("member")?;
+            let receiver = prefix_type(Receiver::before_member(method)?)?;
+            member_call(
+                ctx,
+                &receiver,
+                &al_syntax::node_text_clean(method, bytes)?,
+                CallSyntax::at(method).argument_count()?,
+                indexed,
+            )?;
+        }
+    }
+    prefix_type(chain)
 }
 
 // Navigation may take the first member it finds. A call needs one visible
