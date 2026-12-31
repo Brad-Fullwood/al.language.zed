@@ -1058,7 +1058,7 @@ codeunit 50111 Queue
     }
 
     #[test]
-    fn whole_values_keep_the_overload_that_can_be_called_without_arguments() {
+    fn empty_parentheses_keep_only_methods_without_required_arguments() {
         let ws = Workspace::new();
         let declarations = r#"local procedure QuoteDate(Basis: Date): Date begin exit(Basis); end;
             local procedure QuoteDate(): Date begin exit(Today()); end;
@@ -1066,9 +1066,8 @@ codeunit 50111 Queue
             local procedure "Carrier's (Due)"(Basis: Date): Date begin exit(Basis); end;
             local procedure Estimate(Basis: Date): Date begin exit(Basis); end;"#;
         for call in [
-            "PickDate(|)",
             "PickDate(Qu|oteDate())",
-            "Due := this.|",
+            "Due := this.|()",
             "Due := this.Qu|oteDate(/* keep */)",
         ] {
             let items = complete_indexed(&ws, call, declarations);
@@ -1084,6 +1083,8 @@ codeunit 50111 Queue
         }
         for call in [
             "this.|",
+            "PickDate(|)",
+            "Due := this.|",
             "PickDate(this.|(Due))",
             "PickDate(this.E|stimate(Due))",
         ] {
@@ -1177,13 +1178,17 @@ codeunit 50111 Queue
         for expr in ["PickText(|)", "CaptionText := |"] {
             let values = complete(&ws, expr);
             let names = labels(&values);
-            for text in ["CaptionText", "DescriptionLabel", "ShipCode", "UserId"] {
+            for text in [
+                "CaptionText",
+                "DescriptionLabel",
+                "ShipCode",
+                "Format",
+                "UserId",
+            ] {
                 assert!(names.contains(&text), "{expr}: {text} in {names:?}");
             }
             assert!(
-                !names.contains(&"Format")
-                    && !names.contains(&"Message")
-                    && !names.contains(&"Amount"),
+                !names.contains(&"Message") && !names.contains(&"Amount"),
                 "{expr}"
             );
         }
@@ -1505,11 +1510,14 @@ codeunit 50111 Queue
             let items = complete(&ws, call);
             assert!(labels(&items).contains(&"ReadSlot"), "{call}");
         }
-        let items = complete(&ws, "Amount := |");
+        let bare = complete(&ws, "Amount := |");
+        let empty = complete(&ws, "Amount := |()");
         for name in ["ReadSlot", "NeedsInput"] {
-            assert!(!labels(&items).contains(&name), "{name}");
+            assert!(labels(&bare).contains(&name), "{name}");
+            assert!(!labels(&empty).contains(&name), "{name}()");
         }
-        assert!(labels(&items).contains(&"Ambiguous"));
+        assert!(labels(&bare).contains(&"Ambiguous"));
+        assert!(labels(&empty).contains(&"Ambiguous"));
         let declarations = "local procedure Route(CountArg: Integer; Size: Integer) begin end;
                             local procedure Route(Flag: Boolean; Planned: Date) begin end;";
         for (expr, expected) in [

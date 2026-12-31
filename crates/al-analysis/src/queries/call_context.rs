@@ -415,7 +415,8 @@ impl<'a> CallContext<'a> {
     }
 
     /// Infer surviving operands once, even for a Record with hundreds
-    /// of methods. For a bare name or () check just the required count.
+    /// of methods. For () check just the required count. A name without
+    /// parentheses accepts every method: its arguments come next.
     pub(super) fn accepts_edit(
         &self,
         edit: Option<&ValueEdit<'_>>,
@@ -423,9 +424,11 @@ impl<'a> CallContext<'a> {
         use resolution::completion::Callable;
         let arguments = edit
             .and_then(|edit| edit.arguments.as_deref())
-            .map(|ranges| self.infer_arguments(ranges))
-            .unwrap_or_default();
+            .map(|ranges| self.infer_arguments(ranges));
         move |method| {
+            let Some(arguments) = &arguments else {
+                return true;
+            };
             if arguments.is_empty() {
                 return match method {
                     Callable::Source(_, declaration) => declaration
@@ -437,7 +440,7 @@ impl<'a> CallContext<'a> {
             }
             let signature = super::signature::for_candidate(method);
             signature.accepts_arity(arguments.len())
-                && self.score_signature(&arguments, &signature).is_some()
+                && self.score_signature(arguments, &signature).is_some()
         }
     }
 

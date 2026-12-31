@@ -440,7 +440,7 @@ codeunit 50164 "Review Stock"
         .await;
     let mut labels = completion_labels(&items);
     labels.sort_unstable();
-    assert_eq!(labels, ["Allocation", "CurrentStage"]);
+    assert_eq!(labels, ["Allocation", "CurrentStage", "GetStage"]);
     line.accept_value(
         "Header.Allocation := Header.Allocation::",
         "",
