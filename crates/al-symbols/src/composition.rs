@@ -84,37 +84,133 @@ pub fn get_composed_for_base(
         })
         .collect();
 
-    Some(compose(base, relevant_extensions))
+    Some(compose(index, base, relevant_extensions))
+}
+
+/// Share the cached view unless a caller must omit an extension (for
+/// instance, the editor uses live source for workspace extensions).
+/// Reuse normal composition so field conflicts and bound enum types
+/// stay consistent even after filtering.
+pub fn with_visible_extensions(
+    index: &SymbolIndex,
+    entry: Arc<SymbolEntry>,
+    visible: impl Fn(&SymbolEntry) -> bool,
+) -> Arc<ComposedObject> {
+    let Some(view) = index.get_composed_for_entry(&entry) else {
+        return Arc::new(compose(index, entry, Vec::new()));
+    };
+    let Some(first) = view.extensions.iter().position(|ext| !visible(ext)) else {
+        return view;
+    };
+    let mut extensions = view.extensions[..first].to_vec();
+    extensions.extend(
+        view.extensions[first + 1..]
+            .iter()
+            .filter(|ext| visible(ext))
+            .cloned(),
+    );
+    Arc::new(compose(index, entry, extensions))
 }
 
 fn is_workspace_entry(entry: &SymbolEntry) -> bool {
     super::source_availability::is_workspace_package(&entry.package)
 }
 
+/// An app can publish two parameters named StageKind that come from different
+/// dependencies. Bind by module and enum ID when composing the loaded packages,
+/// before sorting fields or mixing in another extension's methods.
+fn qualify_member_types(
+    index: &SymbolIndex,
+    entry: &SymbolEntry,
+    fields: &mut [crate::model::FieldSymbol],
+    methods: &mut [crate::model::MethodSymbol],
+) {
+    use crate::model::{DeclaredType, MemberType, SubtypeJson};
+    let namespace_for = |sub: &SubtypeJson| {
+        let owner = match &sub.module_id {
+            Some(id) => {
+                super::index::package_identity_key(&al_types::app_json::normalized_guid(id)?, "")
+            }
+            None => index.package_key_of(entry)?,
+        };
+        let declaration = index
+            .get_by_id(ObjectKind::Enum, sub.id?)
+            .into_iter()
+            .find(|candidate| {
+                !candidate.synthetic
+                    && !candidate.namespace.is_empty()
+                    && candidate.name.is_identifier(&sub.name)
+                    && index
+                        .package_key_of(candidate)
+                        .is_some_and(|key| key == owner)
+            })?;
+        Some(std::borrow::Cow::Owned(declaration.namespace.clone()))
+    };
+    for external in &entry.external_types {
+        let dest = match external.member {
+            MemberType::Field(i) => fields.get_mut(i).map(|field| &mut field.type_name),
+            MemberType::Return(i) => methods
+                .get_mut(i)
+                .and_then(|method| method.return_type.as_mut()),
+            MemberType::Parameter(i, j) => methods
+                .get_mut(i)
+                .and_then(|method| method.parameters.get_mut(j))
+                .map(|param| &mut param.type_name),
+        };
+        if let Some(dest) = dest {
+            *dest = DeclaredType(&external.definition, &namespace_for).to_string();
+        }
+    }
+}
+
 /// Compose a base object with a set of extensions.
 ///
 /// Takes `Arc<SymbolEntry>` for both base and extensions so the composed
 /// struct can hold references without cloning the full symbol data.
-fn compose(base: Arc<SymbolEntry>, extensions: Vec<Arc<SymbolEntry>>) -> ComposedObject {
-    let mut all_fields = base.fields.clone();
-    let mut all_methods = base.methods.clone();
-    let mut all_controls = base.controls.clone();
-    let mut all_enum_values = base.enum_values.clone();
+fn compose(
+    index: &SymbolIndex,
+    base: Arc<SymbolEntry>,
+    extensions: Vec<Arc<SymbolEntry>>,
+) -> ComposedObject {
+    let mut all_fields = Vec::with_capacity(base.fields.len());
+    let mut all_methods = Vec::with_capacity(base.methods.len());
+    let mut all_controls = Vec::with_capacity(base.controls.len());
+    let mut all_enum_values = Vec::with_capacity(base.enum_values.len());
 
-    for ext in &extensions {
-        all_fields.extend(ext.fields.iter().cloned());
-        all_methods.extend(ext.methods.iter().cloned());
-        all_controls.extend(ext.controls.iter().cloned());
-        all_enum_values.extend(ext.enum_values.iter().cloned());
+    for entry in std::iter::once(&base).chain(&extensions) {
+        let start_field = all_fields.len();
+        let start_method = all_methods.len();
+        all_fields.extend(entry.fields.iter().cloned());
+        all_methods.extend(entry.methods.iter().cloned());
+        all_controls.extend(entry.controls.iter().cloned());
+        all_enum_values.extend(entry.enum_values.iter().cloned());
+        if !entry.external_types.is_empty() {
+            qualify_member_types(
+                index,
+                entry,
+                &mut all_fields[start_field..],
+                &mut all_methods[start_method..],
+            );
+        }
     }
 
     all_fields.sort_by_key(|f| f.id);
 
-    // Defensive de-duplication. AL requires both field IDs and field names to be
-    // unique in a composed object. A malformed/conflicting dependency must not
-    // leak ambiguous fields into completion, hover, or generated outlines. The
-    // stable ID sort keeps the base/first-loaded declaration as the survivor.
+    // An app may keep a Moved or Removed declaration for a field now
+    // supplied by a different app. Prefer the replacement regardless of
+    // load order. Keep unreplaced fields for diagnostics and navigation.
+    // The stable ID sort still breaks ties between active declarations.
     {
+        let retired: Vec<_> = all_fields
+            .extract_if(.., |field| {
+                field
+                    .properties
+                    .iter()
+                    .any(crate::PropertyValue::is_unavailable)
+            })
+            .collect();
+        let had_retired = !retired.is_empty();
+        all_fields.extend(retired);
         let before = all_fields.len();
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_names = std::collections::HashSet::new();
@@ -128,6 +224,9 @@ fn compose(base: Arc<SymbolEntry>, extensions: Vec<Arc<SymbolEntry>>) -> Compose
                 true
             }
         });
+        if had_retired {
+            all_fields.sort_by_key(|f| f.id);
+        }
         if all_fields.len() != before {
             tracing::warn!(
                 base = %base.name,
@@ -201,6 +300,7 @@ mod tests {
             permissions: Vec::new(),
             variables: Vec::new(),
             data_item_tables: Vec::new(),
+            external_types: Vec::new(),
         }
     }
 
@@ -230,6 +330,7 @@ mod tests {
             permissions: Vec::new(),
             variables: Vec::new(),
             data_item_tables: Vec::new(),
+            external_types: Vec::new(),
         }
     }
 
@@ -269,6 +370,7 @@ mod tests {
             permissions: Vec::new(),
             variables: Vec::new(),
             data_item_tables: Vec::new(),
+            external_types: Vec::new(),
         }
     }
 
@@ -300,6 +402,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ),
             make_table_ext(
@@ -319,6 +422,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ),
             make_table_ext(
@@ -376,6 +480,61 @@ mod tests {
         assert_eq!(composed.all_fields.len(), 2);
         let custom_count = composed.all_fields.iter().filter(|f| f.id == 50100).count();
         assert_eq!(custom_count, 1, "duplicate field id must appear once");
+    }
+
+    #[test]
+    fn live_field_replaces_a_retired_declaration_regardless_of_id_or_order() {
+        let field = |id, name: &str, state: Option<&str>| FieldSymbol {
+            id,
+            name: name.into(),
+            type_name: if state.is_some() { "Date" } else { "Code[20]" }.into(),
+            properties: state
+                .into_iter()
+                .map(|state| PropertyValue {
+                    name: "ObsoleteState".into(),
+                    value: state.into(),
+                })
+                .collect(),
+        };
+        let base = make_table(
+            18,
+            "Customer",
+            vec![
+                field(1, "Code", Some("Moved")),
+                field(2, "Legacy", Some("Removed")),
+                field(3, "Deleted", Some("Removed")),
+                field(4, "Keep", None),
+            ],
+            Vec::new(),
+        );
+        let extension = make_table_ext(
+            50101,
+            "Shipping",
+            "Customer",
+            vec![
+                field(5, "CODE", None),
+                field(2, "Shipping Code", None),
+                field(4, "Old Keep", Some("Moved")),
+            ],
+            Vec::new(),
+        );
+        let index = SymbolIndex::new();
+        index.add_entries(&[base, extension]);
+        let composed = get_composed(&index, ObjectKind::Table, "Customer").unwrap();
+        let fields: Vec<_> = composed
+            .all_fields
+            .iter()
+            .map(|f| (f.id, f.name.as_str(), f.type_name.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (2, "Shipping Code", "Code[20]"),
+                (3, "Deleted", "Date"),
+                (4, "Keep", "Code[20]"),
+                (5, "CODE", "Code[20]"),
+            ]
+        );
     }
 
     #[test]
@@ -467,10 +626,12 @@ mod tests {
                 "Status",
                 vec![
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 0,
                         name: "Open".into(),
                     },
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 1,
                         name: "Released".into(),
                     },
@@ -481,6 +642,7 @@ mod tests {
                 "Status Ext",
                 "Status",
                 vec![EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 10,
                     name: "Custom".into(),
                 }],
@@ -501,6 +663,7 @@ mod tests {
                 50_100,
                 "Status",
                 vec![EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 0,
                     name: "Open".into(),
                 }],
@@ -511,14 +674,17 @@ mod tests {
                 "Status",
                 vec![
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 0,
                         name: "Duplicate Ordinal".into(),
                     },
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 10,
                         name: "open".into(),
                     },
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 11,
                         name: "Closed".into(),
                     },
@@ -604,6 +770,7 @@ mod tests {
 
         let with_dup = log_of(|| {
             let _ = compose(
+                &SymbolIndex::new(),
                 Arc::new(base.clone()),
                 vec![Arc::new(ext_a.clone()), Arc::new(ext_b)],
             );
@@ -614,7 +781,7 @@ mod tests {
         );
 
         let without_dup = log_of(|| {
-            let _ = compose(Arc::new(base), vec![Arc::new(ext_a)]);
+            let _ = compose(&SymbolIndex::new(), Arc::new(base), vec![Arc::new(ext_a)]);
         });
         assert!(
             without_dup.is_empty(),
@@ -628,6 +795,7 @@ mod tests {
             50_100,
             "Status",
             vec![EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: 0,
                 name: "Open".into(),
             }],
@@ -637,6 +805,7 @@ mod tests {
             "Status Ext",
             "Status",
             vec![EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: 0,
                 name: "Duplicate Ordinal".into(),
             }],
@@ -646,13 +815,18 @@ mod tests {
             "Status Ext 2",
             "Status",
             vec![EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: 10,
                 name: "Closed".into(),
             }],
         );
 
         let with_dup = log_of(|| {
-            let _ = compose(Arc::new(base.clone()), vec![Arc::new(dup_ext)]);
+            let _ = compose(
+                &SymbolIndex::new(),
+                Arc::new(base.clone()),
+                vec![Arc::new(dup_ext)],
+            );
         });
         assert!(
             with_dup.contains("WARN") && with_dup.contains("dropped enum value"),
@@ -660,7 +834,11 @@ mod tests {
         );
 
         let without_dup = log_of(|| {
-            let _ = compose(Arc::new(base), vec![Arc::new(clean_ext)]);
+            let _ = compose(
+                &SymbolIndex::new(),
+                Arc::new(base),
+                vec![Arc::new(clean_ext)],
+            );
         });
         assert!(
             without_dup.is_empty(),
@@ -819,6 +997,7 @@ mod tests {
                 attributes: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
         )];
 
@@ -840,6 +1019,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ));
         }
@@ -983,6 +1163,7 @@ mod tests {
                 attributes: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }];
 
             if workspace_first {

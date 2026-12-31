@@ -281,6 +281,9 @@ pub struct MethodSymbol {
     /// Internal methods remain callable within the app and by its friends.
     #[serde(default)]
     pub is_internal: bool,
+    /// Protected procedures are not ordinary instance members, even for a friend.
+    #[serde(default)]
+    pub is_protected: bool,
 }
 
 impl fmt::Display for MethodSymbol {
@@ -325,6 +328,25 @@ pub struct PropertyValue {
     pub name: String,
     #[serde(default)]
     pub value: String,
+}
+
+impl PropertyValue {
+    /// AL0432 still permits references to a symbol pending removal.
+    pub fn is_pending(&self) -> bool {
+        is_pending(&self.name, &self.value)
+    }
+
+    /// A vacated name may have a replacement in a different extension.
+    /// Pending and PendingMove declarations still accept references.
+    pub fn is_unavailable(&self) -> bool {
+        self.name.eq_ignore_ascii_case("ObsoleteState")
+            && (self.value.eq_ignore_ascii_case("Removed")
+                || self.value.eq_ignore_ascii_case("Moved"))
+    }
+}
+
+fn is_pending(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("ObsoleteState") && value.eq_ignore_ascii_case("Pending")
 }
 
 /// One permission-set grant in the normalized `SymbolReference.json` form.
@@ -380,6 +402,10 @@ pub struct ControlSymbol {
 pub struct EnumValueSymbol {
     pub ordinal: i32,
     pub name: String,
+    /// Keep the warning flag through enum composition, without retaining
+    /// captions and translations from every value in the package.
+    #[serde(default)]
+    pub is_obsolete: bool,
 }
 
 /// Derives `Default` for test construction with struct update syntax:
@@ -432,9 +458,21 @@ pub struct SymbolEntry {
     /// document order, nested ones included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_item_tables: Vec<String>,
+    /// Only member types that refer to an enum from another app. Keep their
+    /// original descriptors so a cached package does not pin a dependency's
+    /// namespace, which can change independently of this package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_types: Vec<ExternalMemberType>,
 }
 
 impl SymbolEntry {
+    /// Platform types such as DataScope are indexed as enums for value
+    /// lookup. Just like synthesized Options they have no AL enum object
+    /// to reference after the Enum keyword or Enum:: qualifier.
+    pub fn is_declared_object(&self) -> bool {
+        !self.synthetic && (self.kind != ObjectKind::Enum || self.id != -1)
+    }
+
     /// Bytes owned by this symbol allocation, including the `SymbolEntry`
     /// itself and every string/vector allocation reachable only through it.
     /// Shared-index pointers and hash-table storage are reported separately by
@@ -533,6 +571,12 @@ impl SymbolEntry {
             + keys
             + properties(&self.properties, self.properties.capacity())
             + self.permissions.capacity() * std::mem::size_of::<PermissionSymbol>()
+            + self.external_types.capacity() * std::mem::size_of::<ExternalMemberType>()
+            + self
+                .external_types
+                .iter()
+                .map(|t| t.definition.heap_bytes())
+                .sum::<usize>()
             + self.variables.capacity() * std::mem::size_of::<VariableSymbol>()
             + self
                 .variables
@@ -550,6 +594,8 @@ pub struct SymbolPackage {
     pub name: String,
     pub publisher: String,
     pub version: String,
+    /// Root module grants from SymbolReference.json, independent of namespace.
+    pub internals_visible_to: Vec<al_types::app_json::InternalsVisibleTo>,
     pub objects: Vec<SymbolEntry>,
     /// Number of objects this package contributed. Survives the
     /// `mem::take(&mut objects)` move into the index — callers reading
@@ -619,6 +665,8 @@ pub struct ComposedObject {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct SymbolReferenceJson {
+    #[serde(alias = "InternalsVisibleToModules")]
+    pub internals_visible_to: Vec<al_types::app_json::InternalsVisibleTo>,
     /// One namespace path segment for nested namespace containers. The root
     /// document also has a `Name` (the app name), so callers deliberately
     /// ignore this field on the root and consume it only while descending
@@ -754,6 +802,8 @@ pub(crate) struct MethodJson {
     pub is_local: bool,
     #[serde(alias = "IsInternal", default)]
     pub is_internal: bool,
+    #[serde(alias = "IsProtected", default)]
+    pub is_protected: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -766,7 +816,20 @@ pub(crate) struct ParameterJson {
     pub is_var: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalMemberType {
+    pub(crate) member: MemberType,
+    pub(crate) definition: TypeDefJson,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum MemberType {
+    Field(usize),
+    Parameter(usize, usize),
+    Return(usize),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TypeDefJson {
     #[serde(alias = "Name", default)]
     pub name: String,
@@ -781,18 +844,21 @@ pub(crate) struct TypeDefJson {
     pub option_members: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubtypeJson {
     #[serde(alias = "Name", default)]
     pub name: String,
     #[serde(alias = "Id", default)]
     pub id: Option<i32>,
+    #[serde(alias = "ModuleId", default)]
+    pub module_id: Option<String>,
 }
 
 /// SymbolReference stores the namespace on the enum declaration, not its
 /// uses. Match both ID and decoded name before writing a qualified type.
 type EnumOwners = std::collections::HashMap<i32, (String, String)>;
-struct DeclaredType<'a>(&'a TypeDefJson, &'a EnumOwners);
+type EnumNamespace<'a> = dyn Fn(&SubtypeJson) -> Option<std::borrow::Cow<'a, str>> + 'a;
+pub(crate) struct DeclaredType<'a>(pub &'a TypeDefJson, pub &'a EnumNamespace<'a>);
 
 impl TypeDefJson {
     /// SymbolReference splits AL types across several properties. Reuse
@@ -805,13 +871,54 @@ impl TypeDefJson {
         {
             return self.name;
         }
-        DeclaredType(&self, owners).to_string()
+        DeclaredType(&self, &|sub| {
+            if sub.module_id.is_some() {
+                return None;
+            }
+            owners
+                .get(&sub.id?)
+                .filter(|(name, _)| name.is_identifier(&sub.name))
+                .map(|(_, namespace)| std::borrow::Cow::Borrowed(namespace.as_str()))
+        })
+        .to_string()
+    }
+
+    fn references_external_enum(&self) -> bool {
+        (self.name.eq_ignore_ascii_case("Enum")
+            && self
+                .subtype
+                .as_ref()
+                .is_some_and(|s| s.module_id.is_some() && s.id.is_some()))
+            || self
+                .type_arguments
+                .iter()
+                .any(Self::references_external_enum)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.name.capacity()
+            + self.subtype.as_ref().map_or(0, |s| {
+                s.name.capacity() + s.module_id.as_ref().map_or(0, String::capacity)
+            })
+            + std::mem::size_of_val(&*self.array_dimensions)
+            + std::mem::size_of_val(&*self.type_arguments)
+            + self
+                .type_arguments
+                .iter()
+                .map(Self::heap_bytes)
+                .sum::<usize>()
+            + self.option_members.capacity() * std::mem::size_of::<String>()
+            + self
+                .option_members
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
     }
 }
 
 impl fmt::Display for DeclaredType<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self(ty, owners) = *self;
+        let Self(ty, namespace_for) = *self;
         if let Some((first, rest)) = ty.array_dimensions.split_first() {
             write!(f, "array[{first}")?;
             for dimension in rest {
@@ -832,12 +939,12 @@ impl fmt::Display for DeclaredType<'_> {
             }
         }
         if let Some(sub) = ty.subtype.as_ref().filter(|s| !s.name.is_empty()) {
-            let namespace = sub
-                .id
-                .filter(|_| ty.name.eq_ignore_ascii_case("Enum"))
-                .and_then(|id| owners.get(&id))
-                .filter(|(name, _)| name.is_identifier(&sub.name));
-            if let Some((_, owner)) = namespace {
+            if let Some(owner) = ty
+                .name
+                .eq_ignore_ascii_case("Enum")
+                .then(|| namespace_for(sub))
+                .flatten()
+            {
                 write!(f, " {owner}.\"{}\"", sub.name.replace('"', "\"\""))?;
             } else if sub.name.contains('"') {
                 write!(f, " \"{}\"", sub.name.replace('"', "\"\""))?;
@@ -846,9 +953,9 @@ impl fmt::Display for DeclaredType<'_> {
             }
         }
         if let Some((first, rest)) = ty.type_arguments.split_first() {
-            write!(f, " of [{}", DeclaredType(first, owners))?;
+            write!(f, " of [{}", DeclaredType(first, namespace_for))?;
             for argument in rest {
-                write!(f, ", {}", DeclaredType(argument, owners))?;
+                write!(f, ", {}", DeclaredType(argument, namespace_for))?;
             }
             f.write_str("]")?;
         }
@@ -966,6 +1073,8 @@ pub(crate) struct EnumValueJson {
     pub ordinal: i32,
     #[serde(alias = "Name", default)]
     pub name: String,
+    #[serde(alias = "Properties", default)]
+    pub properties: Vec<PropertyJson>,
 }
 
 impl SymbolReferenceJson {
@@ -1146,6 +1255,7 @@ fn synthesize_option_enums(
             .enumerate()
             .filter(|(_, member)| !member.is_empty())
             .map(|(i, member)| EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: i as i32,
                 name: member.clone(),
             })
@@ -1193,6 +1303,28 @@ pub(crate) fn without_target_app_id(target: &str) -> &str {
 }
 
 impl ObjectJson {
+    fn external_types(&self) -> Vec<ExternalMemberType> {
+        let mut types = Vec::new();
+        let mut record = |member, ty: &Option<TypeDefJson>| {
+            if let Some(definition) = ty.as_ref().filter(|t| t.references_external_enum()) {
+                types.push(ExternalMemberType {
+                    member,
+                    definition: definition.clone(),
+                });
+            }
+        };
+        for (i, field) in self.fields.iter().enumerate() {
+            record(MemberType::Field(i), &field.type_definition);
+        }
+        for (i, method) in self.methods.iter().enumerate() {
+            record(MemberType::Return(i), &method.return_type);
+            for (j, parameter) in method.parameters.iter().enumerate() {
+                record(MemberType::Parameter(i, j), &parameter.type_definition);
+            }
+        }
+        types
+    }
+
     fn into_entry(
         self,
         kind: ObjectKind,
@@ -1200,6 +1332,7 @@ impl ObjectJson {
         namespace: &str,
         owners: &EnumOwners,
     ) -> SymbolEntry {
+        let external_types = self.external_types();
         let mut data_item_tables = Vec::new();
         for item in self.data_items {
             item.collect_tables(&mut data_item_tables);
@@ -1258,6 +1391,7 @@ impl ObjectJson {
             implements: self.implements,
             namespace: namespace.to_string(),
             data_item_tables,
+            external_types,
         }
     }
 }
@@ -1275,6 +1409,7 @@ impl MethodJson {
             attributes: self.attributes.into_iter().map(|a| a.into_attr()).collect(),
             is_local: self.is_local,
             is_internal: self.is_internal,
+            is_protected: self.is_protected,
         }
     }
 }
@@ -1371,6 +1506,10 @@ impl EnumValueJson {
         EnumValueSymbol {
             ordinal: self.ordinal,
             name: self.name,
+            is_obsolete: self
+                .properties
+                .iter()
+                .any(|p| is_pending(&p.name, &p.value)),
         }
     }
 }
@@ -1723,6 +1862,7 @@ mod tests {
             permissions: vec![],
             variables: vec![],
             data_item_tables: vec![],
+            external_types: Vec::new(),
         };
         assert!(entry.extends.is_none());
         assert!(entry.methods.is_empty());
@@ -1751,6 +1891,7 @@ mod tests {
             attributes: vec![],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         };
         assert_eq!(
             format!("{}", method),
@@ -1767,6 +1908,7 @@ mod tests {
             attributes: vec![],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         };
         assert_eq!(format!("{}", method), "NoReturn()");
     }
@@ -2051,10 +2193,12 @@ mod tests {
             controls: vec![],
             enum_values: vec![
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 0,
                     name: "None".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 1,
                     name: "Active".to_string(),
                 },
@@ -2064,6 +2208,7 @@ mod tests {
             permissions: vec![],
             variables: vec![],
             data_item_tables: vec![],
+            external_types: Vec::new(),
         };
         let json = serde_json::to_string(&entry).unwrap();
         let deserialized: SymbolEntry = serde_json::from_str(&json).unwrap();
@@ -2126,6 +2271,7 @@ mod tests {
     #[test]
     fn package_dependency_matching_uses_guid_and_minimum_version() {
         let package = SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: "ABC-123".into(),
             name: "Library".into(),
             publisher: "Contoso".into(),

@@ -37,7 +37,7 @@ pub(crate) struct CompletionCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompletionCandidateKind {
     Variable,
-    Method,
+    Method { accepts_call: bool },
     Field,
     EnumMember,
 }
@@ -205,7 +205,7 @@ pub(crate) fn completion_items_for_receiver(
     workspace: &Workspace,
     receiver: &ResolvedType,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, None, MemberList::Instance)
+    member_items(workspace, receiver, None, MemberList::Instance, |_| true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,7 +231,25 @@ pub(crate) fn field_items(
     receiver: &ResolvedType,
     caller: (&url::Url, Position),
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, Some(caller), MemberList::Fields)
+    member_items(
+        workspace,
+        receiver,
+        Some(caller),
+        MemberList::Fields,
+        |_| true,
+    )
+}
+
+/// Match against declarations while they are available. Re-resolving by
+/// label here loses overloads and repeats the whole receiver lookup.
+#[derive(Clone, Copy)]
+pub(crate) enum Callable<'a> {
+    Source(
+        &'a al_syntax::SyntaxDocumentSymbol,
+        Option<tree_sitter::Node<'a>>,
+    ),
+    Package(&'a al_symbols::MethodSymbol),
+    Builtin(super::globals::Function<'a>),
 }
 
 pub(crate) fn member_items(
@@ -239,6 +257,7 @@ pub(crate) fn member_items(
     receiver: &ResolvedType,
     caller: Option<(&url::Url, Position)>,
     list: MemberList,
+    accepts: impl Fn(Callable<'_>) -> bool,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
     let fields_only = list == MemberList::Fields;
     tracing::debug!(
@@ -297,25 +316,21 @@ pub(crate) fn member_items(
                     });
                 }
             }
-            for child in source.procedures(None) {
+            for (child, declaration) in source.procedures(None, Some(&lines)) {
                 workspace_symbols += 1;
                 let documentation =
                     doc_comment_at(&lines, child.selection_range.start.line as usize)
                         .map(|d| format_xml_doc(&d));
                 items.push(CompletionCandidate {
                     label: child.name.clone(),
-                    kind: CompletionCandidateKind::Method,
+                    kind: CompletionCandidateKind::Method {
+                        accepts_call: accepts(Callable::Source(child, declaration)),
+                    },
                     detail: child.detail.as_ref().map(|detail| {
                         // Workspace signatures reflect the written declaration.
                         // AL supplies the implicit Boolean in compiled symbols.
                         if detail.ends_with(')')
-                            && al_syntax::find_node_at_position(
-                                source.tree,
-                                source.text,
-                                child.selection_range.start,
-                            )
-                            .and_then(|node| al_syntax::binding::outermost_name(node).parent())
-                            .is_some_and(|procedure| {
+                            && declaration.is_some_and(|procedure| {
                                 al_insight::calls::procedure_attribute_nodes(
                                     procedure,
                                     source.text.as_bytes(),
@@ -341,26 +356,27 @@ pub(crate) fn member_items(
         } else {
             symbol_package_proc_docs(workspace, subtype, &receiver.type_name, uri)
         };
-        for members in composed_members_for(workspace, subtype, &receiver.type_name, uri) {
-            for method in &members.methods {
-                if fields_only || method.is_local || method.is_internal {
-                    continue;
+        for members in composed_members_for(workspace, subtype, &receiver.type_name, caller) {
+            if !fields_only {
+                for method in members.methods() {
+                    index_methods += 1;
+                    items.push(CompletionCandidate {
+                        label: method.name.clone(),
+                        kind: CompletionCandidateKind::Method {
+                            accepts_call: accepts(Callable::Package(method)),
+                        },
+                        detail: Some(format_method_signature(
+                            method.name.as_str(),
+                            &method.parameters,
+                            method.return_type.as_deref(),
+                        )),
+                        documentation: proc_doc(&pkg_docs, &method.name),
+                        insert_text: None,
+                        sort_text: None,
+                    });
                 }
-                index_methods += 1;
-                items.push(CompletionCandidate {
-                    label: method.name.clone(),
-                    kind: CompletionCandidateKind::Method,
-                    detail: Some(format_method_signature(
-                        method.name.as_str(),
-                        &method.parameters,
-                        method.return_type.as_deref(),
-                    )),
-                    documentation: proc_doc(&pkg_docs, &method.name),
-                    insert_text: None,
-                    sort_text: None,
-                });
             }
-            for field in &members.fields {
+            for field in members.fields() {
                 index_fields += 1;
                 items.push(CompletionCandidate {
                     label: field.name.clone(),
@@ -423,14 +439,15 @@ pub(crate) fn member_items(
             component: "semantic_cache",
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
-        let target = caller
-            .map(|(uri, _)| super::target_for(workspace, uri))
-            .unwrap_or_default();
-        for method in builtin_methods(builtin, receiver, target) {
+        for method in builtin_methods(workspace, caller.map(|(uri, _)| uri), builtin, receiver) {
             builtin_count += 1;
             items.push(CompletionCandidate {
                 label: method.name.clone(),
-                kind: CompletionCandidateKind::Method,
+                kind: CompletionCandidateKind::Method {
+                    accepts_call: accepts(Callable::Builtin(super::globals::Function::Compiler(
+                        &method,
+                    ))),
+                },
                 detail: Some(format_builtin_signature(&method)),
                 documentation: if method.documentation.is_empty() {
                     None
@@ -457,7 +474,7 @@ pub(crate) fn member_items(
             builtin_count += 1;
             items.push(CompletionCandidate {
                 label: name.clone(),
-                kind: CompletionCandidateKind::Method,
+                kind: CompletionCandidateKind::Method { accepts_call: true },
                 detail: Some("Record method".to_string()),
                 documentation: None,
                 insert_text: None,
@@ -567,7 +584,7 @@ pub(crate) fn enum_completion_items(
     };
     visit_receiver_sources(workspace, &receiver, caller, |source| {
         for child in source.children() {
-            if AlSymbolKind::from(child.kind) != AlSymbolKind::EnumMember {
+            if AlSymbolKind::from(child.kind) != AlSymbolKind::EnumMember || child.name.is_empty() {
                 continue;
             }
             workspace_values += 1;
@@ -584,9 +601,12 @@ pub(crate) fn enum_completion_items(
 
     // Package composition may still contain workspace values from before
     // an edit. Use the same filtered view as member hover and completion.
-    for value in composed_members_for(workspace, enum_name, "Enum", caller.map(|(uri, _)| uri))
-        .into_iter()
-        .flat_map(|members| members.enum_values)
+    for value in composed_members_for(workspace, enum_name, "Enum", caller)
+        .iter()
+        .flat_map(|members| members.enum_values())
+        // The compiler omits Name for gaps in published enums. A single
+        // space is a real quoted identifier.
+        .filter(|value| !value.name.is_empty())
     {
         index_values += 1;
         items.push(CompletionCandidate {
@@ -724,6 +744,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ),
         ]);
@@ -891,6 +912,31 @@ enumextension 51102 Wrong extends Shape {{ value(51102; Circle) {{ }} }}"#
             &ws, &uri, "Priority", "Enum", None
         )
         .is_none());
+    }
+
+    #[test]
+    fn unnamed_enum_ordinals_are_not_values_but_a_space_is() {
+        let ws = workspace_with(vec![
+            enum_entry(50000, "Phase", vec![enum_value("", 0), enum_value(" ", 1)]),
+            enum_ext_entry(
+                50001,
+                "Extra",
+                "Phase",
+                vec![enum_value("", 2), enum_value("Done", 3)],
+            ),
+        ]);
+        let items = enum_completion_items(
+            &ws,
+            &ResolvedType {
+                type_name: "Enum".into(),
+                type_subtype: Some("Phase".into()),
+            },
+        );
+        assert_eq!(items.len(), 2);
+        let space = items.iter().find(|item| item.label == " ").unwrap();
+        assert_eq!(space.insert_text.as_deref(), Some(r#"" ""#));
+        assert_eq!(space.detail.as_deref(), Some("value(1)"));
+        assert!(items.iter().any(|item| item.label == "Done"));
     }
 
     #[test]

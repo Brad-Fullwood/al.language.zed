@@ -836,6 +836,7 @@ mod tests {
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }
     }
 
@@ -999,6 +1000,7 @@ mod tests {
                 attributes: vec![],
                 is_local: true,
                 is_internal: false,
+                is_protected: false,
             }],
         );
         let new_cu = make_codeunit("My CU", vec![]);
@@ -1044,6 +1046,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, n)| EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: i as i32,
                     name: n.to_string(),
                 })
@@ -1274,6 +1277,7 @@ mod tests {
             id: 50100,
             name: "Published Status".to_string(),
             enum_values: vec![EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: 1,
                 name: "Open".to_string(),
             }],
@@ -1281,6 +1285,7 @@ mod tests {
         };
         let current_enum = SymbolEntry {
             enum_values: vec![EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: 5,
                 name: "Open".to_string(),
             }],

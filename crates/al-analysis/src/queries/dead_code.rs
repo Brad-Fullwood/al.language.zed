@@ -2761,6 +2761,7 @@ codeunit 50101 Listeners {
                 name: "OnOld".into(),
                 is_local: true,
                 is_internal: false,
+                is_protected: false,
                 parameters: vec![],
                 return_type: None,
                 attributes: vec![al_symbols::AttributeSymbol {

@@ -1,7 +1,7 @@
 //! The caches derived from the entries: composed objects, the event catalog,
 //! source paths and package availability.
 
-use super::{fold_name, package_identity_key, SymbolIndex};
+use super::{fold_name, package_identity_key, IndexedPackage, SymbolIndex};
 use super::{read_derived_cache, write_derived_cache};
 use crate::events;
 use crate::model::{ObjectKind, SymbolEntry};
@@ -173,18 +173,25 @@ impl SymbolIndex {
         if self.composed_cache.is_empty() {
             return;
         }
-        let affected: std::collections::HashSet<String> = entries
-            .flat_map(|entry| {
-                [
-                    Some(entry.name.identifier_key()),
-                    entry.extends.as_deref().map(str::to_lowercase),
-                ]
-            })
-            .flatten()
-            .collect();
+        let mut affected = std::collections::HashSet::new();
+        let mut enums_added = false;
+        for entry in entries {
+            affected.insert(entry.name.identifier_key());
+            if let Some(base) = entry.extends.as_deref() {
+                affected.insert(base.to_lowercase());
+            }
+            enums_added |= entry.kind == ObjectKind::Enum && !entry.synthetic;
+        }
         if !affected.is_empty() {
-            self.composed_cache
-                .retain(|key, _| !affected.contains(&key.name));
+            self.composed_cache.retain(|key, view| {
+                // A later package batch may supply the enum used by a field
+                // of an already composed, differently named table.
+                !affected.contains(&key.name)
+                    && !(enums_added
+                        && std::iter::once(&view.base)
+                            .chain(&view.extensions)
+                            .any(|entry| !entry.external_types.is_empty()))
+            });
         }
     }
 
@@ -269,9 +276,9 @@ impl SymbolIndex {
         for entry in self.all.iter() {
             let indexed = entry.value();
             if !indexed.arc.synthetic {
-                let summary = match by_identity.get_mut(&indexed.package_key) {
+                let summary = match by_identity.get_mut(&indexed.package.key) {
                     Some(summary) => summary,
-                    None => by_identity.entry(indexed.package_key.clone()).or_default(),
+                    None => by_identity.entry(indexed.package.key.clone()).or_default(),
                 };
                 summary.record(indexed.availability);
             }
@@ -351,11 +358,25 @@ impl SymbolIndex {
     /// The package identity key (`id:<guid>` or `name:<name>`) of the indexed
     /// record holding `entry`, found by address.
     pub(crate) fn package_key_of(&self, entry: &SymbolEntry) -> Option<String> {
+        self.package_of(entry).map(|p| p.key.clone())
+    }
+
+    /// A grant applies only to entries from the declaring package.
+    pub fn internals_visible_to(
+        &self,
+        entry: &SymbolEntry,
+        caller: &al_types::app_json::ModuleIdentity,
+    ) -> bool {
+        self.package_of(entry)
+            .is_some_and(|p| p.friends.contains(caller))
+    }
+
+    fn package_of(&self, entry: &SymbolEntry) -> Option<Arc<IndexedPackage>> {
         let seq = *self.by_address.get(&(std::ptr::from_ref(entry) as usize))?;
         self.all
             .get(&seq)
             .filter(|indexed| std::ptr::eq(indexed.arc.as_ref(), entry))
-            .map(|indexed| indexed.package_key.clone())
+            .map(|indexed| Arc::clone(&indexed.package))
     }
 
     /// Return every file-backed package path currently published in the index.
@@ -489,9 +510,61 @@ mod tests {
     }
 
     #[test]
+    fn friend_grants_follow_the_package_that_declares_an_entry() {
+        use al_types::app_json::{InternalsVisibleTo, ModuleIdentity};
+        let index = SymbolIndex::new();
+        let partner = "C18EED3D-478C-416F-867A-7E0824179478";
+        let caller = ModuleIdentity::new(partner, "depot").unwrap();
+        let other_publisher = ModuleIdentity::new(partner, "Vendor").unwrap();
+        let other_id =
+            ModuleIdentity::new("521f3999-b5d7-4e29-8a7e-7c3a111ac8a6", "Depot").unwrap();
+        assert!(ModuleIdentity::new("", "Depot").is_none());
+        assert!(ModuleIdentity::new(partner, "").is_none());
+        let load = |id, grant| {
+            let access = InternalsVisibleTo {
+                id: partner.to_ascii_lowercase(),
+                publisher: "Depot".into(),
+                name: "Original partner name".into(),
+            };
+            index.index_loaded_package(
+                crate::model::SymbolPackage {
+                    app_id: format!("11111111-1111-1111-1111-{id:012}"),
+                    name: "Transit".into(),
+                    publisher: "Distribution".into(),
+                    version: "1.0.0.0".into(),
+                    internals_visible_to: if grant { vec![access] } else { vec![] },
+                    objects: vec![SymbolEntry {
+                        package: "Transit".into(),
+                        ..make_entry(ObjectKind::Table, id, "Route")
+                    }],
+                    object_count: 1,
+                },
+                None,
+                false,
+            );
+        };
+        load(1, true);
+        load(2, false);
+        let entries = index.get_by_name("Route");
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            assert_eq!(index.internals_visible_to(entry, &caller), entry.id == 1);
+            assert!(!index.internals_visible_to(entry, &other_publisher));
+            assert!(!index.internals_visible_to(entry, &other_id));
+        }
+        load(1, false);
+        let current = index.get_by_name("Route");
+        assert_eq!(current.len(), 2);
+        for entry in entries.iter().chain(&current) {
+            assert!(!index.internals_visible_to(entry, &caller));
+        }
+    }
+
+    #[test]
     fn app_path_for_entry_uses_package_key() {
         let index = SymbolIndex::new();
         let package = |app_id: &str, id: i32| crate::model::SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: app_id.to_string(),
             name: "Base Application".to_string(),
             publisher: "Microsoft".to_string(),
@@ -562,6 +635,7 @@ mod tests {
 
         let index = SymbolIndex::new();
         let package = |app_id: &str| crate::model::SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: app_id.to_string(),
             name: "Base Application".to_string(),
             publisher: "Microsoft".to_string(),
@@ -685,6 +759,7 @@ mod tests {
     fn per_package_composed_views_drop_with_their_name() {
         let index = SymbolIndex::new();
         let package = |app_id: &str| crate::model::SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: app_id.to_string(),
             name: "Base Application".to_string(),
             publisher: "Microsoft".to_string(),

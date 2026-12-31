@@ -877,6 +877,8 @@ const DELIVERY_FLAGS: &[&str] = &[
     "DeliveryAllowed",
     "InvoiceReady",
     "IsDelayed",
+    "IsShipmentAddress",
+    "IsShipmentLate",
     "IsShipmentReady",
     r#"Meets "Ready" Criteria"#,
     "false",

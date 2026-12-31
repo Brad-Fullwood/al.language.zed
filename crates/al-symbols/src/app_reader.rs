@@ -238,12 +238,15 @@ fn read_archive<R: Read + Seek>(
     let manifest_name = names.pop().flatten().ok_or(AppReaderError::NoManifest)?;
     let symbol_reference_name = symbol_reference_name.ok_or(AppReaderError::NoSymbolReference)?;
     let manifest = read_named_manifest(&mut archive, manifest_name)?;
-    let objects = read_symbol_reference(&mut archive, symbol_reference_name, &manifest.name)?;
+    let mut reference = read_symbol_reference(&mut archive, symbol_reference_name)?;
+    let internals_visible_to = std::mem::take(&mut reference.internals_visible_to);
+    let objects = reference.into_entries(&manifest.name);
     Ok(SymbolPackage {
         app_id: manifest.app_id,
         name: manifest.name,
         publisher: manifest.publisher,
         version: manifest.version,
+        internals_visible_to,
         object_count: SymbolPackage::declared_object_count(&objects),
         objects,
     })
@@ -543,8 +546,7 @@ fn read_named_manifest<R: Read + Seek>(
 fn read_symbol_reference(
     archive: &mut ZipArchive<impl Read + Seek>,
     sr_name: String,
-    package_name: &str,
-) -> Result<Vec<super::model::SymbolEntry>, AppReaderError> {
+) -> Result<SymbolReferenceJson, AppReaderError> {
     let file = archive.by_name(&sr_name)?;
     if file.size() > MAX_APP_FILE_SIZE {
         return Err(AppReaderError::EntryTooLarge {
@@ -566,8 +568,7 @@ fn read_symbol_reference(
         });
     }
 
-    let sr = parse_symbol_reference_json(&json_bytes)?;
-    Ok(sr.into_entries(package_name))
+    parse_symbol_reference_json(&json_bytes)
 }
 
 fn parse_symbol_reference_json(json_bytes: &[u8]) -> Result<SymbolReferenceJson, AppReaderError> {

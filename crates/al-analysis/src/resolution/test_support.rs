@@ -90,6 +90,7 @@ pub(crate) fn table_ext_entry(
         permissions: Vec::new(),
         variables: Vec::new(),
         data_item_tables: Vec::new(),
+        external_types: Vec::new(),
     }
 }
 
@@ -138,11 +139,13 @@ pub(crate) fn enum_ext_entry(
         permissions: Vec::new(),
         variables: Vec::new(),
         data_item_tables: Vec::new(),
+        external_types: Vec::new(),
     }
 }
 
 pub(crate) fn enum_value(name: &str, ordinal: i32) -> EnumValueSymbol {
     EnumValueSymbol {
+        is_obsolete: false,
         name: name.to_string(),
         ordinal,
     }

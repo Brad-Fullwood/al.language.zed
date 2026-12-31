@@ -31,7 +31,9 @@ use super::model::SymbolPackage;
 /// Version 6 preserves internal method visibility, previously read as public.
 /// Version 7 keeps each Option member list on its declaring field or parameter.
 /// Version 8 binds enum references to their package declaration by ID.
-const CACHE_SCHEMA_VERSION: u32 = 8;
+/// Version 9 retains the module and enum IDs on cross-app members.
+/// Version 10 retains protected methods, friend grants and pending enum values.
+const CACHE_SCHEMA_VERSION: u32 = 10;
 /// A cache serializes the already-capped (200 MB) SymbolReference payload plus
 /// a small header. Refuse pathological/corrupt files before allocating them.
 const MAX_CACHE_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -64,6 +66,8 @@ struct CacheHeader {
     /// Version from NavxManifest.xml. Defaults to empty string on older caches.
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    internals_visible_to: Vec<al_types::app_json::InternalsVisibleTo>,
 }
 
 pub struct SymbolCache {
@@ -154,6 +158,7 @@ impl SymbolCache {
             name: header.package_name.clone(),
             publisher: header.publisher.clone(),
             version: header.version.clone(),
+            internals_visible_to: header.internals_visible_to,
             object_count: SymbolPackage::declared_object_count(&objects),
             objects,
         };
@@ -196,6 +201,7 @@ impl SymbolCache {
             publisher: pkg.publisher.clone(),
             app_id: pkg.app_id.clone(),
             version: pkg.version.clone(),
+            internals_visible_to: pkg.internals_visible_to.clone(),
         };
 
         let header_json = serde_json::to_vec(&header)?;
@@ -474,6 +480,7 @@ mod tests {
         let symbols = r#"{"Tables":[{"Id":1,"Name":"TestTable","Fields":[{"Id":1,"Name":"No.","TypeDefinition":{"Name":"Code"}}]}]}"#;
         let app_path = write_test_app(dir, name, symbols);
         let pkg = SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: "test-id".to_string(),
             name: name.to_string(),
             publisher: "Test".to_string(),
@@ -549,6 +556,117 @@ mod tests {
         old.extend(json);
         old.extend_from_slice(objects);
         fs::write(cache_path, old).unwrap();
+    }
+
+    #[test]
+    fn cached_member_types_follow_the_exact_enum_package_across_reloads() {
+        use crate::index::{package_identity_key, SymbolIndex};
+
+        let dir = TempDir::new().unwrap();
+        let cache = SymbolCache::at(dir.path().join("cache"));
+        let symbols = r#"{
+          "Tables":[{"Id":50001,"Name":"Stock","Fields":[
+            {"Id":6,"Name":"Code","TypeDefinition":{"Name":"Code"}}
+          ]}],
+          "TableExtensions":[{"Id":50002,"Name":"Stock Stages","TargetObject":"Stock",
+            "Fields":[{"Id":3,"Name":"Stage","TypeDefinition":{
+              "Name":"Enum","Subtype":{"ModuleId":"899583B211354640AC3D358959FA589E","Id":50156,"Name":"StageKind"}
+            }}],
+            "Methods":[{"Name":"Resolve","Parameters":[{"Name":"AllStages","TypeDefinition":{
+              "Name":"List","TypeArguments":[{"Name":"Enum","Subtype":{
+                "ModuleId":"899583b2-1135-4640-ac3d-358959fa589e","Id":50156,"Name":"StageKind"
+              }}]
+            }}],"ReturnTypeDefinition":{"Name":"Enum","Subtype":{
+              "ModuleId":"899583b2-1135-4640-ac3d-358959fa589e","Id":50156,"Name":"StageKind"
+            }}}]
+          }]
+        }"#;
+        let path = write_test_app(dir.path(), "Operations", symbols);
+        cache
+            .save(&path, &crate::read_app_file(&path).unwrap())
+            .unwrap();
+        let index = SymbolIndex::new();
+        index.add_entries_owned(cache.load(&path).unwrap().objects);
+        let view = || {
+            index
+                .get_composed_cached(ObjectKind::Table, "Stock")
+                .unwrap()
+        };
+        let load_enum = |app_id: &str, namespace: &str| {
+            index.add_entries_owned_with_key(
+                vec![SymbolEntry {
+                    kind: ObjectKind::Enum,
+                    id: 50156,
+                    name: "StageKind".into(),
+                    package: namespace.into(),
+                    namespace: namespace.into(),
+                    ..Default::default()
+                }],
+                Some(package_identity_key(app_id, namespace)),
+            );
+        };
+        let owner = "899583b2-1135-4640-ac3d-358959fa589e";
+        load_enum("d423947e-b868-4788-8391-abdc7afa812b", "Other");
+        assert_eq!(view().all_fields[0].type_name, r#"Enum "StageKind""#);
+        for namespace in ["Warehouse", "Warehouse.Receiving"] {
+            load_enum(owner, namespace);
+            let expected = format!(r#"Enum {namespace}."StageKind""#);
+            let composed = view();
+            assert_eq!(composed.all_fields[0].type_name, expected);
+            assert_eq!(composed.all_fields[1].type_name, "Code");
+            let method = &composed.all_methods[0];
+            assert_eq!(method.return_type.as_ref(), Some(&expected));
+            assert_eq!(
+                method.parameters[0].type_name,
+                format!("List of [{expected}]")
+            );
+            index.remove_package_entries(namespace);
+        }
+        set_cached_schema(&cache, &path, 8);
+        assert!(cache.load(&path).is_none());
+    }
+
+    #[test]
+    fn protected_methods_and_friend_grants_survive_a_warm_load() {
+        let dir = TempDir::new().unwrap();
+        let cache = SymbolCache::at(dir.path().join("cache"));
+        let symbols = r#"{
+            "InternalsVisibleToModules":[{"AppId":"c18eed3d-478c-416f-867a-7e0824179478","Name":"Carrier","Publisher":"Depot"}],
+            "Namespaces":[{"Name":"Accounts","Tables":[{"Id":50131,"Name":"Routes",
+                "Methods":[{"Name":"Choose","IsProtected":true},{"Name":"Confirm"}]}],
+                "EnumTypes":[{"Id":50132,"Name":"Status","Values":[
+                    {"Name":"Current"},
+                    {"Name":"Old","Ordinal":1,"Properties":[{"Name":"ObsoleteState","Value":"Pending"}]}
+                ]}]}]
+        }"#;
+        let path = write_test_app(dir.path(), "Routes", symbols);
+        let package = crate::read_app_file(&path).unwrap();
+        let grant = &package.internals_visible_to[0];
+        assert_eq!(grant.id, "c18eed3d-478c-416f-867a-7e0824179478");
+        assert_eq!(
+            (grant.name.as_str(), grant.publisher.as_str()),
+            ("Carrier", "Depot")
+        );
+        cache.save(&path, &package).unwrap();
+        let warm = cache.load(&path).unwrap();
+        assert_eq!(warm.internals_visible_to, package.internals_visible_to);
+        let values = &warm
+            .objects
+            .iter()
+            .find(|entry| entry.name == "Status")
+            .unwrap()
+            .enum_values;
+        assert!(!values[0].is_obsolete && values[1].is_obsolete);
+        let methods = &warm
+            .objects
+            .iter()
+            .find(|entry| entry.name == "Routes")
+            .unwrap()
+            .methods;
+        assert!(methods[0].is_protected);
+        assert!(!methods[0].is_internal && !methods[0].is_local && !methods[1].is_protected);
+        set_cached_schema(&cache, &path, 9);
+        assert!(cache.load(&path).is_none());
     }
 
     #[test]

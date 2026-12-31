@@ -51,6 +51,7 @@ fn fixture_symbols(sources: &[(std::path::PathBuf, String)]) -> SymbolIndex {
             return_type: None,
             is_local: false,
             is_internal: false,
+            is_protected: false,
             attributes: vec![al_symbols::AttributeSymbol {
                 name: "IntegrationEvent".to_string(),
                 arguments: vec!["false".to_string(), "false".to_string()],

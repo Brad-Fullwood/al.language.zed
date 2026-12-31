@@ -1232,6 +1232,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
                 MethodSymbol {
                     name: "GetBalance".to_string(),
@@ -1240,6 +1241,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
             ],
             fields: vec![
@@ -1273,18 +1275,22 @@ mod tests {
             package: "Base Application".to_string(),
             enum_values: vec![
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 0,
                     name: "Quote".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 1,
                     name: "Order".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 2,
                     name: "Invoice".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 3,
                     name: "Credit Memo".to_string(),
                 },
@@ -1311,6 +1317,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
                 MethodSymbol {
                     name: "OnAfterPost".to_string(),
@@ -1326,6 +1333,7 @@ mod tests {
                     }],
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
                 MethodSymbol {
                     name: "ValidateHeader".to_string(),
@@ -1338,6 +1346,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: true,
                     is_internal: false,
+                    is_protected: false,
                 },
             ],
             variables: vec![VariableSymbol {
@@ -1723,6 +1732,7 @@ mod tests {
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         };
 
         let sig = render_method_signature(&method);
@@ -1741,6 +1751,7 @@ mod tests {
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         };
 
         let sig = render_method_signature(&method);

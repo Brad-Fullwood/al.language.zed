@@ -1082,6 +1082,7 @@ pub(crate) fn extract_procedure(node: Node, src: &[u8]) -> MethodSymbol {
         attributes,
         is_local: has_modifier(node, src, "local"),
         is_internal: has_modifier(node, src, "internal"),
+        is_protected: has_modifier(node, src, "protected"),
     }
 }
 
@@ -1320,7 +1321,11 @@ fn extract_enum_values(body: Node, src: &[u8]) -> (Vec<EnumValueSymbol>, Vec<Vec
             .or_else(|| child_of_kind(child, "object_body"))
             .map(|b| extract_object_properties(b, src))
             .unwrap_or_default();
-        values.push(EnumValueSymbol { ordinal, name });
+        values.push(EnumValueSymbol {
+            ordinal,
+            name,
+            is_obsolete: value_props.iter().any(PropertyValue::is_pending),
+        });
         props.push(value_props);
     }
     (values, props)

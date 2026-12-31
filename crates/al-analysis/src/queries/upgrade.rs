@@ -482,6 +482,7 @@ mod tests {
                 .collect(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }
     }
 

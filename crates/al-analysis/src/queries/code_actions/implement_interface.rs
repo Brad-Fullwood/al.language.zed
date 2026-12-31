@@ -464,6 +464,7 @@ mod tests {
             permissions: Vec::new(),
             variables: Vec::new(),
             data_item_tables: Vec::new(),
+            external_types: Vec::new(),
         }
     }
 
@@ -479,6 +480,7 @@ mod tests {
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }
     }
 

@@ -45,7 +45,7 @@ pub(super) fn argument_expressions<'tree: 'cursor, 'cursor>(
 /// boundaries so both menus and signatures see the same untouched suffix.
 pub(super) struct ValueEdit<'a> {
     pub before: &'a str,
-    pub called: bool,
+    pub arguments: Option<Vec<Range<usize>>>,
     after: &'a str,
 }
 
@@ -59,13 +59,14 @@ impl<'a> ValueEdit<'a> {
         let name = completion_identifier(rest.split(['\r', '\n']).next()?, column)?;
         let mut suffix = &rest[name.range.end..];
         let mut after = after_trivia(suffix);
-        let called = if let Some(args) = after.strip_prefix('(') {
-            // A nonempty argument list needs its own overload resolution.
-            suffix = after_trivia(args).strip_prefix(')')?;
+        let arguments = if after.starts_with('(') {
+            let (ranges, end) =
+                al_syntax::context::closed_arguments(text, text.len() - after.len())?;
+            suffix = &text[end..];
             after = after_trivia(suffix);
-            true
+            Some(ranges)
         } else {
-            false
+            None
         };
         if !after.is_empty() && !after.starts_with([')', ',', ';']) {
             // An unfinished call can meet the following statement or 'end'.
@@ -86,7 +87,7 @@ impl<'a> ValueEdit<'a> {
         }
         Some(Self {
             before: &text[..start + name.range.start],
-            called,
+            arguments,
             after,
         })
     }
@@ -139,6 +140,13 @@ impl<'a> CallContext<'a> {
 
     pub fn procedures(&self) -> impl Iterator<Item = &SyntaxDocumentSymbol> {
         super::local_procedures(self.symbols(), self.position)
+    }
+
+    pub(super) fn procedure_node(&self, child: &SyntaxDocumentSymbol) -> Option<Node<'_>> {
+        self.resolver
+            .line_index()
+            .node_at_position(self.tree, child.selection_range.start)
+            .and_then(|node| al_syntax::binding::outermost_name(node).parent())
     }
 
     /// Missing arguments or a closing paren can put the caret outside the
@@ -406,6 +414,36 @@ impl<'a> CallContext<'a> {
         matches
     }
 
+    /// Infer surviving operands once, even for a Record with hundreds
+    /// of methods. For () check just the required count. A name without
+    /// parentheses accepts every method: its arguments come next.
+    pub(super) fn accepts_edit(
+        &self,
+        edit: Option<&ValueEdit<'_>>,
+    ) -> impl Fn(resolution::completion::Callable<'_>) -> bool + use<'_, 'a> {
+        use resolution::completion::Callable;
+        let arguments = edit
+            .and_then(|edit| edit.arguments.as_deref())
+            .map(|ranges| self.infer_arguments(ranges));
+        move |method| {
+            let Some(arguments) = &arguments else {
+                return true;
+            };
+            if arguments.is_empty() {
+                return match method {
+                    Callable::Source(_, declaration) => declaration
+                        .and_then(resolution::calls::parameter_counts)
+                        .is_none_or(|counts| counts.contains(&0)),
+                    Callable::Package(method) => method.parameters.is_empty(),
+                    Callable::Builtin(method) => !method.requires_arguments(),
+                };
+            }
+            let signature = super::signature::for_candidate(method);
+            signature.accepts_arity(arguments.len())
+                && self.score_signature(arguments, &signature).is_some()
+        }
+    }
+
     fn infer_arguments(&self, ranges: &[Range<usize>]) -> Vec<Option<Argument>> {
         ranges
             .iter()
@@ -419,26 +457,34 @@ impl<'a> CallContext<'a> {
         signatures: &[SignatureInfo],
         candidates: &[usize],
     ) -> Vec<(usize, usize)> {
-        let mut matches = Vec::new();
-        for &index in candidates {
-            let mut exact = 0;
-            let fits = arguments.iter().enumerate().all(|(position, argument)| {
-                let Some(parameter) = signatures[index].parameter_at(position) else {
-                    return false;
-                };
-                let Some(argument) = argument else {
-                    return true;
-                };
-                let mut expected = TypeShape::parse(&parameter.type_name);
-                self.qualify_subject(&mut expected);
-                exact += usize::from(expected.overload_key() == argument.ty.overload_key());
-                argument.fits(self, parameter, &expected)
-            });
-            if fits {
-                matches.push((index, exact));
-            }
-        }
-        matches
+        candidates
+            .iter()
+            .filter_map(|&index| {
+                self.score_signature(arguments, &signatures[index])
+                    .map(|score| (index, score))
+            })
+            .collect()
+    }
+
+    fn score_signature(
+        &self,
+        arguments: &[Option<Argument>],
+        signature: &SignatureInfo,
+    ) -> Option<usize> {
+        let mut exact = 0;
+        let fits = arguments.iter().enumerate().all(|(position, argument)| {
+            let Some(parameter) = signature.parameter_at(position) else {
+                return false;
+            };
+            let Some(argument) = argument else {
+                return true;
+            };
+            let mut expected = TypeShape::parse(&parameter.type_name);
+            self.qualify_subject(&mut expected);
+            exact += usize::from(expected.overload_key() == argument.ty.overload_key());
+            argument.fits(self, parameter, &expected)
+        });
+        fits.then_some(exact)
     }
 
     /// AssignmentCompatibility belongs to the destination enum. alc permits
@@ -685,32 +731,37 @@ impl Argument {
         if resolution::type_text::split_array_element(&parameter.type_name).is_some() {
             return accepts_array(expected, &self.ty);
         }
-        site.accepts_scalar(expected, &self.ty, conversion)
+        // An earlier argument of unknown type must not rule out an overload.
+        site.scalar_compatibility(expected, &self.ty, conversion) != Some(false)
     }
 }
 
 impl CallContext<'_> {
-    pub(super) fn accepts_scalar(
+    pub(super) fn scalar_compatibility(
         &self,
         expected: &TypeShape,
         actual: &TypeShape,
         conversion: ConversionContext,
-    ) -> bool {
+    ) -> Option<bool> {
         if !actual.dimensions.is_empty() {
             // The offline documentation uses Any for untyped arguments.
-            return expected.keyword().eq_ignore_ascii_case("Joker")
-                || expected.keyword().eq_ignore_ascii_case("Any");
+            return Some(
+                expected.keyword().eq_ignore_ascii_case("Joker")
+                    || expected.keyword().eq_ignore_ascii_case("Any"),
+            );
         }
         if expected.keyword().eq_ignore_ascii_case("Enum")
             && actual.keyword().eq_ignore_ascii_case("Enum")
         {
             if let (Some(target), Some(source)) = (&expected.subject, &actual.subject) {
                 if target.same_object(source) == Some(false) {
-                    return conversion != ConversionContext::VarArgument
-                        && self.accepts_other_enum(target);
+                    return Some(
+                        conversion != ConversionContext::VarArgument
+                            && self.accepts_other_enum(target),
+                    );
                 }
             }
         }
-        expected.accepts_value(actual, conversion) != Some(false)
+        expected.accepts_value(actual, conversion)
     }
 }

@@ -187,11 +187,17 @@ fn expression_items(
                     workspace, uri, &file_text, &tree, position,
                 );
                 if let Some((receiver, list)) = site.completion_receiver()? {
+                    let edit =
+                        al_syntax::context::prefix_at(site.text, position.line, position.character)
+                            .and_then(|prefix| {
+                                super::call_context::ValueEdit::at(site.text, prefix.len())
+                            });
                     let mut lsp_items = resolution::completion::member_items(
                         workspace,
                         &receiver,
                         Some((uri, position)),
                         list,
+                        site.accepts_edit(edit.as_ref()),
                     )?;
                     // Code[20] has no instance members in the AL catalogue.
                     // A semantic lookup returns the same empty set, but
@@ -209,15 +215,17 @@ fn expression_items(
                             item.insert_text = None;
                         }
                     }
-                    items.extend(lsp_items.into_iter().map(from_lsp_completion));
-                    if !items.is_empty() {
-                        if let Some(mut filtered) =
-                            super::argument_completions::member_value_items(&site, &items)?
-                        {
+                    if !lsp_items.is_empty() {
+                        if let Some(mut filtered) = super::argument_completions::member_value_items(
+                            &site,
+                            edit.as_ref(),
+                            &lsp_items,
+                        )? {
                             finalize_completion_items(&mut filtered);
                             return Ok(Some(filtered));
                         }
                     }
+                    items.extend(lsp_items.into_iter().map(from_lsp_completion));
                 }
             }
             if items.is_empty() {
@@ -636,7 +644,8 @@ pub(crate) fn matching_object_symbols(
         .get_by_kind(kind)
         .into_iter()
         .filter(|arc| {
-            !arc.synthetic && !al_symbols::source_availability::is_workspace_package(&arc.package)
+            arc.is_declared_object()
+                && !al_symbols::source_availability::is_workspace_package(&arc.package)
         })
         .chain(workspace_objects)
         .filter_map(|arc| {
@@ -724,7 +733,7 @@ fn finalize_completion_items(items: &mut Vec<CompletionEntry>) {
 pub(super) fn from_lsp_completion(item: resolution::CompletionCandidate) -> CompletionEntry {
     let kind = match item.kind {
         resolution::CompletionCandidateKind::Variable => CompletionKind::Variable,
-        resolution::CompletionCandidateKind::Method => CompletionKind::Method,
+        resolution::CompletionCandidateKind::Method { .. } => CompletionKind::Method,
         resolution::CompletionCandidateKind::Field => CompletionKind::Field,
         resolution::CompletionCandidateKind::EnumMember => CompletionKind::EnumMember,
     };
@@ -1194,7 +1203,13 @@ mod tests {
         use resolution::CompletionCandidateKind as K;
         let cases = [
             (K::Variable, CompletionKind::Variable),
-            (K::Method, CompletionKind::Method),
+            (
+                K::Method {
+                    accepts_call: false,
+                },
+                CompletionKind::Method,
+            ),
+            (K::Method { accepts_call: true }, CompletionKind::Method),
             (K::Field, CompletionKind::Field),
             (K::EnumMember, CompletionKind::EnumMember),
         ];
@@ -1215,7 +1230,9 @@ mod tests {
     fn from_lsp_completion_passes_through_fields() {
         let cand = resolution::CompletionCandidate {
             label: "Foo".to_string(),
-            kind: resolution::CompletionCandidateKind::Method,
+            kind: resolution::CompletionCandidateKind::Method {
+                accepts_call: false,
+            },
             detail: Some("(A: Text)".to_string()),
             documentation: Some("docs".to_string()),
             insert_text: Some("Foo()".to_string()),

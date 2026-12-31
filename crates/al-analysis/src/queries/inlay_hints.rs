@@ -979,6 +979,7 @@ mod tests {
                 attributes: vec![],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
             ..Default::default()
         };
