@@ -236,6 +236,7 @@ pub struct ObjectEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AppIdentity {
     id: String,
+    module: Option<std::sync::Arc<al_types::app_json::ModuleIdentity>>,
     runtime: Option<(u32, u32)>,
     target: Target,
     no_implicit_with: bool,
@@ -266,6 +267,8 @@ impl AppIdentity {
         let (app, _) = al_types::app_json::AppJson::read(&value);
         Some(Self {
             id: app.id.to_lowercase(),
+            module: al_types::app_json::ModuleIdentity::new(&app.id, &app.publisher)
+                .map(std::sync::Arc::new),
             runtime: app.runtime_version(),
             target: app.target,
             no_implicit_with: app
@@ -1417,15 +1420,28 @@ impl FileIndex {
         self.app_identity(&root).runtime
     }
 
-    /// Compiler target of the nearest app. Without a manifest AL uses Cloud.
-    pub fn target_for(&self, file: &Path) -> Target {
+    /// Target and identity of the calling app, including a nested app
+    /// whose manifest changed while its source file was open.
+    pub fn package_context_for(
+        &self,
+        file: &Path,
+    ) -> (
+        Target,
+        Option<std::sync::Arc<al_types::app_json::ModuleIdentity>>,
+    ) {
         let Some(root) = self.app_root_for(file) else {
-            return Target::default();
+            return Default::default();
         };
         if let Some(app) = self.apps.get(&root) {
-            return app.target;
+            return (app.target, app.module.clone());
         }
-        self.app_identity(&root).target
+        let app = self.app_identity(&root);
+        (app.target, app.module)
+    }
+
+    /// Compiler target of the nearest app. Without a manifest AL uses Cloud.
+    pub fn target_for(&self, file: &Path) -> Target {
+        self.package_context_for(file).0
     }
 
     /// Project default for bare record members. A file can override this

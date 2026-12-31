@@ -1,6 +1,6 @@
 //! Adding entries to the index and the lookup tables derived from them.
 
-use super::{fold_name, IndexedEntry, SymbolIndex};
+use super::{fold_name, IndexedEntry, IndexedPackage, SymbolIndex};
 use super::{package_identity_key, read_derived_cache, write_derived_cache};
 use crate::model::SymbolEntry;
 use crate::source_availability::{self, SourceAvailability};
@@ -11,7 +11,7 @@ impl SymbolIndex {
     pub(super) fn add_arc(
         &self,
         arc: Arc<SymbolEntry>,
-        package_key: String,
+        package: Arc<IndexedPackage>,
         availability: SourceAvailability,
     ) -> Arc<SymbolEntry> {
         let name_lower = fold_name(&arc.name);
@@ -23,7 +23,7 @@ impl SymbolIndex {
             IndexedEntry {
                 arc: Arc::clone(&arc),
                 name_key: name_lower.clone(),
-                package_key,
+                package,
                 availability,
             },
         );
@@ -77,13 +77,17 @@ impl SymbolIndex {
         entries: Vec<SymbolEntry>,
         package_key: Option<String>,
     ) {
-        self.add_classified_entries(entries, package_key, None);
+        self.add_classified_entries(
+            entries,
+            package_key.map(|key| IndexedPackage::new(key, &[])),
+            None,
+        );
     }
 
     pub(super) fn add_classified_entries(
         &self,
         entries: Vec<SymbolEntry>,
-        package_key: Option<String>,
+        package: Option<Arc<IndexedPackage>>,
         availability: Option<&[SourceAvailability]>,
     ) {
         debug_assert!(availability.is_none_or(|sources| sources.len() == entries.len()));
@@ -96,14 +100,14 @@ impl SymbolIndex {
             .into_iter()
             .enumerate()
             .map(|(i, entry)| {
-                let key = package_key
-                    .clone()
-                    .unwrap_or_else(|| package_identity_key("", &entry.package));
+                let source_package = package.clone().unwrap_or_else(|| {
+                    IndexedPackage::new(package_identity_key("", &entry.package), &[])
+                });
                 let source = availability.map_or_else(
                     || source_availability::classify_with_index(&entry, None),
                     |sources| sources[i],
                 );
-                self.add_arc(Arc::new(entry), key, source)
+                self.add_arc(Arc::new(entry), source_package, source)
             })
             .collect();
         self.update_sorted_names_after_add(&new_arcs, update_sorted_names);
@@ -179,6 +183,7 @@ mod tests {
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }];
         index.add_entries(&[entry]);
 

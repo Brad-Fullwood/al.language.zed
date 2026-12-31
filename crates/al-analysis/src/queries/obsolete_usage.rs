@@ -828,6 +828,7 @@ mod tests {
             },
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }
     }
 
@@ -1245,6 +1246,7 @@ table 50110 Twin {
                 }],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
             ..SymbolEntry::default()
         }]);

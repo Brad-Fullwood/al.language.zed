@@ -626,10 +626,18 @@ pub fn render_outline(entry: &SymbolEntry) -> String {
             })
             .collect();
 
-        let local = if m.is_local { "    local " } else { "    " };
+        let access = if m.is_local {
+            "local "
+        } else if m.is_protected {
+            "protected "
+        } else if m.is_internal {
+            "internal "
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "{}procedure {}({})",
-            local,
+            "    {}procedure {}({})",
+            access,
             format_name(&m.name),
             params.join("; ")
         ));
@@ -1242,6 +1250,7 @@ mod tests {
                 attributes: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
             ..Default::default()
         }
@@ -1275,6 +1284,7 @@ mod tests {
                 attributes: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
             ..Default::default()
         };
@@ -1380,6 +1390,7 @@ mod tests {
                 attributes: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
             ..Default::default()
         };

@@ -343,6 +343,7 @@ mod tests {
             }],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }
     }
 
@@ -357,6 +358,7 @@ mod tests {
             }],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }
     }
 
@@ -383,6 +385,7 @@ mod tests {
             }],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }
     }
 

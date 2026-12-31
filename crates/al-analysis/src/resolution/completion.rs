@@ -356,28 +356,27 @@ pub(crate) fn member_items(
         } else {
             symbol_package_proc_docs(workspace, subtype, &receiver.type_name, uri)
         };
-        for members in composed_members_for(workspace, subtype, &receiver.type_name, uri) {
-            for method in &members.methods {
-                if fields_only || method.is_local || method.is_internal {
-                    continue;
+        for members in composed_members_for(workspace, subtype, &receiver.type_name, caller) {
+            if !fields_only {
+                for method in members.methods() {
+                    index_methods += 1;
+                    items.push(CompletionCandidate {
+                        label: method.name.clone(),
+                        kind: CompletionCandidateKind::Method {
+                            accepts_call: accepts(Callable::Package(method)),
+                        },
+                        detail: Some(format_method_signature(
+                            method.name.as_str(),
+                            &method.parameters,
+                            method.return_type.as_deref(),
+                        )),
+                        documentation: proc_doc(&pkg_docs, &method.name),
+                        insert_text: None,
+                        sort_text: None,
+                    });
                 }
-                index_methods += 1;
-                items.push(CompletionCandidate {
-                    label: method.name.clone(),
-                    kind: CompletionCandidateKind::Method {
-                        accepts_call: accepts(Callable::Package(method)),
-                    },
-                    detail: Some(format_method_signature(
-                        method.name.as_str(),
-                        &method.parameters,
-                        method.return_type.as_deref(),
-                    )),
-                    documentation: proc_doc(&pkg_docs, &method.name),
-                    insert_text: None,
-                    sort_text: None,
-                });
             }
-            for field in &members.fields {
+            for field in members.fields() {
                 index_fields += 1;
                 items.push(CompletionCandidate {
                     label: field.name.clone(),
@@ -602,9 +601,9 @@ pub(crate) fn enum_completion_items(
 
     // Package composition may still contain workspace values from before
     // an edit. Use the same filtered view as member hover and completion.
-    for value in composed_members_for(workspace, enum_name, "Enum", caller.map(|(uri, _)| uri))
-        .into_iter()
-        .flat_map(|members| members.enum_values)
+    for value in composed_members_for(workspace, enum_name, "Enum", caller)
+        .iter()
+        .flat_map(|members| members.enum_values())
         // The compiler omits Name for gaps in published enums. A single
         // space is a real quoted identifier.
         .filter(|value| !value.name.is_empty())
@@ -745,6 +744,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ),
         ]);

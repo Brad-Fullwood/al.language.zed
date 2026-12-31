@@ -87,6 +87,31 @@ pub fn get_composed_for_base(
     Some(compose(index, base, relevant_extensions))
 }
 
+/// Share the cached view unless a caller must omit an extension (for
+/// instance, the editor uses live source for workspace extensions).
+/// Reuse normal composition so field conflicts and bound enum types
+/// stay consistent even after filtering.
+pub fn with_visible_extensions(
+    index: &SymbolIndex,
+    entry: Arc<SymbolEntry>,
+    visible: impl Fn(&SymbolEntry) -> bool,
+) -> Arc<ComposedObject> {
+    let Some(view) = index.get_composed_for_entry(&entry) else {
+        return Arc::new(compose(index, entry, Vec::new()));
+    };
+    let Some(first) = view.extensions.iter().position(|ext| !visible(ext)) else {
+        return view;
+    };
+    let mut extensions = view.extensions[..first].to_vec();
+    extensions.extend(
+        view.extensions[first + 1..]
+            .iter()
+            .filter(|ext| visible(ext))
+            .cloned(),
+    );
+    Arc::new(compose(index, entry, extensions))
+}
+
 fn is_workspace_entry(entry: &SymbolEntry) -> bool {
     super::source_availability::is_workspace_package(&entry.package)
 }
@@ -171,11 +196,21 @@ fn compose(
 
     all_fields.sort_by_key(|f| f.id);
 
-    // Defensive de-duplication. AL requires both field IDs and field names to be
-    // unique in a composed object. A malformed/conflicting dependency must not
-    // leak ambiguous fields into completion, hover, or generated outlines. The
-    // stable ID sort keeps the base/first-loaded declaration as the survivor.
+    // An app may keep a Moved or Removed declaration for a field now
+    // supplied by a different app. Prefer the replacement regardless of
+    // load order. Keep unreplaced fields for diagnostics and navigation.
+    // The stable ID sort still breaks ties between active declarations.
     {
+        let retired: Vec<_> = all_fields
+            .extract_if(.., |field| {
+                field
+                    .properties
+                    .iter()
+                    .any(crate::PropertyValue::is_unavailable)
+            })
+            .collect();
+        let had_retired = !retired.is_empty();
+        all_fields.extend(retired);
         let before = all_fields.len();
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_names = std::collections::HashSet::new();
@@ -189,6 +224,9 @@ fn compose(
                 true
             }
         });
+        if had_retired {
+            all_fields.sort_by_key(|f| f.id);
+        }
         if all_fields.len() != before {
             tracing::warn!(
                 base = %base.name,
@@ -364,6 +402,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ),
             make_table_ext(
@@ -383,6 +422,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ),
             make_table_ext(
@@ -440,6 +480,61 @@ mod tests {
         assert_eq!(composed.all_fields.len(), 2);
         let custom_count = composed.all_fields.iter().filter(|f| f.id == 50100).count();
         assert_eq!(custom_count, 1, "duplicate field id must appear once");
+    }
+
+    #[test]
+    fn live_field_replaces_a_retired_declaration_regardless_of_id_or_order() {
+        let field = |id, name: &str, state: Option<&str>| FieldSymbol {
+            id,
+            name: name.into(),
+            type_name: if state.is_some() { "Date" } else { "Code[20]" }.into(),
+            properties: state
+                .into_iter()
+                .map(|state| PropertyValue {
+                    name: "ObsoleteState".into(),
+                    value: state.into(),
+                })
+                .collect(),
+        };
+        let base = make_table(
+            18,
+            "Customer",
+            vec![
+                field(1, "Code", Some("Moved")),
+                field(2, "Legacy", Some("Removed")),
+                field(3, "Deleted", Some("Removed")),
+                field(4, "Keep", None),
+            ],
+            Vec::new(),
+        );
+        let extension = make_table_ext(
+            50101,
+            "Shipping",
+            "Customer",
+            vec![
+                field(5, "CODE", None),
+                field(2, "Shipping Code", None),
+                field(4, "Old Keep", Some("Moved")),
+            ],
+            Vec::new(),
+        );
+        let index = SymbolIndex::new();
+        index.add_entries(&[base, extension]);
+        let composed = get_composed(&index, ObjectKind::Table, "Customer").unwrap();
+        let fields: Vec<_> = composed
+            .all_fields
+            .iter()
+            .map(|f| (f.id, f.name.as_str(), f.type_name.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (2, "Shipping Code", "Code[20]"),
+                (3, "Deleted", "Date"),
+                (4, "Keep", "Code[20]"),
+                (5, "CODE", "Code[20]"),
+            ]
+        );
     }
 
     #[test]
@@ -531,10 +626,12 @@ mod tests {
                 "Status",
                 vec![
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 0,
                         name: "Open".into(),
                     },
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 1,
                         name: "Released".into(),
                     },
@@ -545,6 +642,7 @@ mod tests {
                 "Status Ext",
                 "Status",
                 vec![EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 10,
                     name: "Custom".into(),
                 }],
@@ -565,6 +663,7 @@ mod tests {
                 50_100,
                 "Status",
                 vec![EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 0,
                     name: "Open".into(),
                 }],
@@ -575,14 +674,17 @@ mod tests {
                 "Status",
                 vec![
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 0,
                         name: "Duplicate Ordinal".into(),
                     },
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 10,
                         name: "open".into(),
                     },
                     EnumValueSymbol {
+                        is_obsolete: false,
                         ordinal: 11,
                         name: "Closed".into(),
                     },
@@ -693,6 +795,7 @@ mod tests {
             50_100,
             "Status",
             vec![EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: 0,
                 name: "Open".into(),
             }],
@@ -702,6 +805,7 @@ mod tests {
             "Status Ext",
             "Status",
             vec![EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: 0,
                 name: "Duplicate Ordinal".into(),
             }],
@@ -711,6 +815,7 @@ mod tests {
             "Status Ext 2",
             "Status",
             vec![EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: 10,
                 name: "Closed".into(),
             }],
@@ -892,6 +997,7 @@ mod tests {
                 attributes: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
         )];
 
@@ -913,6 +1019,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ));
         }
@@ -1056,6 +1163,7 @@ mod tests {
                 attributes: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }];
 
             if workspace_first {

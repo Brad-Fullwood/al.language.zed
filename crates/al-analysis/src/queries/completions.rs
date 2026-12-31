@@ -644,7 +644,8 @@ pub(crate) fn matching_object_symbols(
         .get_by_kind(kind)
         .into_iter()
         .filter(|arc| {
-            !arc.synthetic && !al_symbols::source_availability::is_workspace_package(&arc.package)
+            arc.is_declared_object()
+                && !al_symbols::source_availability::is_workspace_package(&arc.package)
         })
         .chain(workspace_objects)
         .filter_map(|arc| {

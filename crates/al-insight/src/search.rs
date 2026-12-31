@@ -845,6 +845,7 @@ mod tests {
                 parameters: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
                 attributes: vec![al_symbols::AttributeSymbol {
                     name: attr.to_string(),
                     arguments: vec!["false".to_string(), "false".to_string()],
@@ -858,6 +859,7 @@ mod tests {
                 parameters: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
                 attributes: vec![al_symbols::AttributeSymbol {
                     name: "EventSubscriber".to_string(),
                     arguments: vec![
@@ -902,6 +904,7 @@ mod tests {
                 parameters: Vec::new(),
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
                 attributes: Vec::new(),
             })
             .collect();

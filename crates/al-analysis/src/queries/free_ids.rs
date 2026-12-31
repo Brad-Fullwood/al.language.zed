@@ -2002,6 +2002,7 @@ tableextension 50101 LiteralExt extends "Red.Job" { fields { field(50104; OtherF
                 package: package.into(),
                 extends: target.map(str::to_owned),
                 enum_values: vec![EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal,
                     name: format!("V{id}"),
                 }],

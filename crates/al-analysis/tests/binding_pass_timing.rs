@@ -46,6 +46,7 @@ fn method(name: String) -> MethodSymbol {
         attributes: Vec::new(),
         is_local: false,
         is_internal: false,
+        is_protected: false,
     }
 }
 

@@ -520,15 +520,12 @@ fn declared_signatures(
             workspace,
             subtype,
             &receiver.type_name,
-            Some(uri),
+            Some((uri, position)),
         ) {
             signatures.extend(
                 object
-                    .methods
-                    .iter()
-                    .filter(|method| {
-                        !method.is_local && !method.is_internal && method.name.is_identifier(name)
-                    })
+                    .methods()
+                    .filter(|method| method.name.is_identifier(name))
                     .map(|method| build_signature_info_from_method(method, active)),
             );
         }
@@ -979,6 +976,7 @@ mod tests {
             attributes: vec![],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }
     }
 
@@ -1483,6 +1481,7 @@ codeunit 50111 Caller
             attributes: vec![],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         };
         let s = build_signature_info_from_method(&m, 0);
 

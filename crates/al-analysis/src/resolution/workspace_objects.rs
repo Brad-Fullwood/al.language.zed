@@ -679,6 +679,46 @@ pub(crate) fn visit_receiver_sources(
     }
 }
 
+/// AL grants protected access to the body of the matching extension.
+/// This includes other variables of its target type, but excludes sibling
+/// objects in the very same source file. Reuse normal extension binding
+/// so a short name in another namespace cannot confer that access.
+pub(super) fn caller_extends(
+    workspace: &Workspace,
+    targets: &[ObjectTarget],
+    receiver_type: &str,
+    uri: &Url,
+    position: Position,
+) -> bool {
+    let Some(target) = targets.first() else {
+        return false;
+    };
+    let matches = workspace_extensions_of(workspace, receiver_type, target.name(), targets);
+    if matches.is_empty() {
+        return false;
+    }
+    let Ok(path) = uri.to_file_path() else {
+        return false;
+    };
+    let caller = Caller {
+        path: &path,
+        position: Some(position),
+    };
+    matches.into_iter().any(|(file, range)| {
+        if path != file {
+            return false;
+        }
+        let Some(symbols) = workspace.file_index.cached_symbol_entry(&file) else {
+            return false;
+        };
+        let Some(entry) = workspace.file_index.cached_parse_entry(&file) else {
+            return false;
+        };
+        object_symbol(&symbols, &entry.0, range)
+            .is_some_and(|object| !caller.outside(&file, object))
+    })
+}
+
 /// The selected object's decoded name can contain literal dots and quotes.
 /// An extension with a short target name binds it using its own imports.
 fn workspace_extensions_of(

@@ -875,6 +875,7 @@ mod tests {
                 attributes: vec![],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             });
             entry
         };
@@ -976,6 +977,7 @@ mod tests {
             attributes: vec![],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         });
         ws.symbols.add_entries(&[table]);
         for (i, statement) in [

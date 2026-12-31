@@ -1156,6 +1156,7 @@ mod tests {
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }];
         ws.symbols.add_entries(&[package]);
 
@@ -1262,6 +1263,7 @@ mod tests {
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }];
         ws.symbols.add_entries(&[entry]);
 

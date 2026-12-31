@@ -264,6 +264,7 @@ fn integration_event(name: &str) -> MethodSymbol {
         return_type: None,
         is_local: false,
         is_internal: false,
+        is_protected: false,
         attributes: vec![AttributeSymbol {
             name: "IntegrationEvent".to_string(),
             arguments: vec!["false".to_string(), "false".to_string()],
@@ -278,6 +279,7 @@ fn regular_method(name: &str) -> MethodSymbol {
         return_type: None,
         is_local: false,
         is_internal: false,
+        is_protected: false,
         attributes: vec![],
     }
 }

@@ -303,13 +303,36 @@ pub(crate) fn resolve_receiver(
     Ok(result)
 }
 
-/// Merged members of one object (base plus its extensions), tagged with the
-/// owning package for diagnostic logging.
-pub(crate) struct ComposedMembers {
-    pub(super) package: String,
-    pub(crate) methods: Vec<al_symbols::MethodSymbol>,
-    pub(super) fields: Vec<al_symbols::FieldSymbol>,
-    pub(super) enum_values: Vec<al_symbols::EnumValueSymbol>,
+/// A caller's view borrows members from the symbol index. Avoid cloning
+/// every string and parameter of a table to read one field or signature.
+pub(crate) struct ComposedMembers<'a> {
+    object: std::sync::Arc<al_symbols::ComposedObject>,
+    access: super::visibility::PackageAccess<'a>,
+}
+
+impl ComposedMembers<'_> {
+    pub(crate) fn methods(&self) -> impl Iterator<Item = &al_symbols::MethodSymbol> {
+        self.object
+            .all_methods
+            .iter()
+            .enumerate()
+            .filter_map(|(index, method)| {
+                self.access
+                    .method(&self.object, index, method)
+                    .then_some(method)
+            })
+    }
+
+    pub(super) fn fields(&self) -> impl Iterator<Item = &al_symbols::FieldSymbol> {
+        self.object
+            .all_fields
+            .iter()
+            .filter(|field| self.access.field(&self.object, field))
+    }
+
+    pub(super) fn enum_values(&self) -> &[al_symbols::EnumValueSymbol] {
+        &self.object.all_enum_values
+    }
 }
 
 /// A table and a page often have the same name. AL resolves a method
@@ -364,63 +387,54 @@ fn package_entries(
 
 /// Members of each visible package type, including its package extensions.
 /// Workspace extensions are read from live source to reflect unsaved edits.
-pub(crate) fn composed_members_for(
-    workspace: &Workspace,
+pub(crate) fn composed_members_for<'a>(
+    workspace: &'a Workspace,
     name: &str,
     al_type: &str,
-    caller: Option<&Url>,
-) -> Vec<ComposedMembers> {
+    caller: Option<(&Url, Position)>,
+) -> Vec<ComposedMembers<'a>> {
+    let uri = caller.map(|(uri, _)| uri);
     composed_for_targets(
         workspace,
-        receiver_targets(workspace, caller, name, al_type),
+        receiver_targets(workspace, uri, name, al_type),
+        al_type,
+        uri,
+        caller.map(|(_, position)| position),
     )
 }
 
-fn composed_for_targets(workspace: &Workspace, targets: Vec<ObjectTarget>) -> Vec<ComposedMembers> {
+fn composed_for_targets<'a>(
+    workspace: &'a Workspace,
+    targets: Vec<ObjectTarget>,
+    al_type: &str,
+    caller: Option<&Url>,
+    position: Option<Position>,
+) -> Vec<ComposedMembers<'a>> {
     use al_symbols::source_availability::is_workspace_package;
-    let mut out = Vec::new();
-    for entry in package_entries(targets) {
-        match workspace.symbols.get_composed_for_entry(&entry) {
-            Some(composed)
-                if composed
-                    .extensions
-                    .iter()
-                    .any(|extension| is_workspace_package(&extension.package)) =>
-            {
-                let package_extensions = composed
-                    .extensions
-                    .iter()
-                    .filter(|extension| !is_workspace_package(&extension.package));
-                let mut members = ComposedMembers {
-                    package: entry.package.clone(),
-                    methods: composed.base.methods.clone(),
-                    fields: composed.base.fields.clone(),
-                    enum_values: composed.base.enum_values.clone(),
-                };
-                for extension in package_extensions {
-                    members.methods.extend(extension.methods.iter().cloned());
-                    members.fields.extend(extension.fields.iter().cloned());
-                    members
-                        .enum_values
-                        .extend(extension.enum_values.iter().cloned());
-                }
-                out.push(members);
-            }
-            Some(composed) => out.push(ComposedMembers {
-                package: entry.package.clone(),
-                methods: composed.all_methods.clone(),
-                fields: composed.all_fields.clone(),
-                enum_values: composed.all_enum_values.clone(),
-            }),
-            None => out.push(ComposedMembers {
-                package: entry.package.clone(),
-                methods: entry.methods.clone(),
-                fields: entry.fields.clone(),
-                enum_values: entry.enum_values.clone(),
-            }),
-        }
+    if !targets
+        .iter()
+        .any(|target| matches!(target, ObjectTarget::Package(_)))
+    {
+        return Vec::new();
     }
-    out
+    let mut access = super::visibility::PackageAccess::at(workspace, caller);
+    access.in_extension = caller.zip(position).is_some_and(|(uri, pos)| {
+        super::workspace_objects::caller_extends(workspace, &targets, al_type, uri, pos)
+    });
+    package_entries(targets)
+        .filter(|entry| access.object(entry))
+        .map(|entry| {
+            let object = al_symbols::composition::with_visible_extensions(
+                &workspace.symbols,
+                entry,
+                |ext| !is_workspace_package(&ext.package) && access.object(ext),
+            );
+            ComposedMembers {
+                object,
+                access: access.clone(),
+            }
+        })
+        .collect()
 }
 
 /// Platform-owned fields present on every table-backed `Record`.
@@ -887,14 +901,11 @@ pub(crate) fn resolve_member_at(
                 return Some(member);
             }
 
-            for members in composed_for_targets(workspace, targets) {
-                let ComposedMembers {
-                    package,
-                    methods,
-                    fields,
-                    enum_values,
-                } = &members;
-                for method in methods {
+            for members in
+                composed_for_targets(workspace, targets, &receiver.type_name, Some(uri), position)
+            {
+                let package = &members.object.base.package;
+                for method in members.methods() {
                     if method.name.is_identifier(target_name) {
                         tracing::debug!(
                             member = %target_name,
@@ -921,7 +932,7 @@ pub(crate) fn resolve_member_at(
                     }
                 }
 
-                for field in fields {
+                for field in members.fields() {
                     if field.name.is_identifier(target_name) {
                         tracing::debug!(
                             member = %target_name,
@@ -940,7 +951,7 @@ pub(crate) fn resolve_member_at(
                     }
                 }
 
-                for value in enum_values {
+                for value in members.enum_values() {
                     if value.name.is_identifier(target_name) {
                         tracing::debug!(
                             member = %target_name,
@@ -1130,6 +1141,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
             ),
         ]);
@@ -1222,8 +1234,8 @@ mod tests {
         let field_names = |package: &str| -> Vec<String> {
             let mut names: Vec<String> = members
                 .iter()
-                .filter(|member| member.package == package)
-                .flat_map(|member| member.fields.iter().map(|field| field.name.clone()))
+                .filter(|member| member.object.base.package == package)
+                .flat_map(|member| member.fields().map(|field| field.name.clone()))
                 .collect();
             names.sort();
             names

@@ -1810,6 +1810,7 @@ codeunit 50111 Queue
                 attributes: vec![],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             });
         }
         workspace_with(vec![table])
@@ -1891,6 +1892,7 @@ codeunit 50111 Queue
                 attributes: vec![],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             })
             .collect();
             let ws = workspace_with(vec![SymbolEntry {
@@ -2992,6 +2994,7 @@ page 50100 "Customer Card" {{
             attributes: vec![],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         });
         let ws = workspace_with(vec![table]);
         let (version, types) = al_semantic::cache::offline_builtins().unwrap();

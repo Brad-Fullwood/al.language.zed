@@ -281,6 +281,9 @@ pub struct MethodSymbol {
     /// Internal methods remain callable within the app and by its friends.
     #[serde(default)]
     pub is_internal: bool,
+    /// Protected procedures are not ordinary instance members, even for a friend.
+    #[serde(default)]
+    pub is_protected: bool,
 }
 
 impl fmt::Display for MethodSymbol {
@@ -325,6 +328,25 @@ pub struct PropertyValue {
     pub name: String,
     #[serde(default)]
     pub value: String,
+}
+
+impl PropertyValue {
+    /// AL0432 still permits references to a symbol pending removal.
+    pub fn is_pending(&self) -> bool {
+        is_pending(&self.name, &self.value)
+    }
+
+    /// A vacated name may have a replacement in a different extension.
+    /// Pending and PendingMove declarations still accept references.
+    pub fn is_unavailable(&self) -> bool {
+        self.name.eq_ignore_ascii_case("ObsoleteState")
+            && (self.value.eq_ignore_ascii_case("Removed")
+                || self.value.eq_ignore_ascii_case("Moved"))
+    }
+}
+
+fn is_pending(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("ObsoleteState") && value.eq_ignore_ascii_case("Pending")
 }
 
 /// One permission-set grant in the normalized `SymbolReference.json` form.
@@ -380,6 +402,10 @@ pub struct ControlSymbol {
 pub struct EnumValueSymbol {
     pub ordinal: i32,
     pub name: String,
+    /// Keep the warning flag through enum composition, without retaining
+    /// captions and translations from every value in the package.
+    #[serde(default)]
+    pub is_obsolete: bool,
 }
 
 /// Derives `Default` for test construction with struct update syntax:
@@ -440,6 +466,13 @@ pub struct SymbolEntry {
 }
 
 impl SymbolEntry {
+    /// Platform types such as DataScope are indexed as enums for value
+    /// lookup. Just like synthesized Options they have no AL enum object
+    /// to reference after the Enum keyword or Enum:: qualifier.
+    pub fn is_declared_object(&self) -> bool {
+        !self.synthetic && (self.kind != ObjectKind::Enum || self.id != -1)
+    }
+
     /// Bytes owned by this symbol allocation, including the `SymbolEntry`
     /// itself and every string/vector allocation reachable only through it.
     /// Shared-index pointers and hash-table storage are reported separately by
@@ -561,6 +594,8 @@ pub struct SymbolPackage {
     pub name: String,
     pub publisher: String,
     pub version: String,
+    /// Root module grants from SymbolReference.json, independent of namespace.
+    pub internals_visible_to: Vec<al_types::app_json::InternalsVisibleTo>,
     pub objects: Vec<SymbolEntry>,
     /// Number of objects this package contributed. Survives the
     /// `mem::take(&mut objects)` move into the index — callers reading
@@ -630,6 +665,8 @@ pub struct ComposedObject {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct SymbolReferenceJson {
+    #[serde(alias = "InternalsVisibleToModules")]
+    pub internals_visible_to: Vec<al_types::app_json::InternalsVisibleTo>,
     /// One namespace path segment for nested namespace containers. The root
     /// document also has a `Name` (the app name), so callers deliberately
     /// ignore this field on the root and consume it only while descending
@@ -765,6 +802,8 @@ pub(crate) struct MethodJson {
     pub is_local: bool,
     #[serde(alias = "IsInternal", default)]
     pub is_internal: bool,
+    #[serde(alias = "IsProtected", default)]
+    pub is_protected: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1034,6 +1073,8 @@ pub(crate) struct EnumValueJson {
     pub ordinal: i32,
     #[serde(alias = "Name", default)]
     pub name: String,
+    #[serde(alias = "Properties", default)]
+    pub properties: Vec<PropertyJson>,
 }
 
 impl SymbolReferenceJson {
@@ -1214,6 +1255,7 @@ fn synthesize_option_enums(
             .enumerate()
             .filter(|(_, member)| !member.is_empty())
             .map(|(i, member)| EnumValueSymbol {
+                is_obsolete: false,
                 ordinal: i as i32,
                 name: member.clone(),
             })
@@ -1367,6 +1409,7 @@ impl MethodJson {
             attributes: self.attributes.into_iter().map(|a| a.into_attr()).collect(),
             is_local: self.is_local,
             is_internal: self.is_internal,
+            is_protected: self.is_protected,
         }
     }
 }
@@ -1463,6 +1506,10 @@ impl EnumValueJson {
         EnumValueSymbol {
             ordinal: self.ordinal,
             name: self.name,
+            is_obsolete: self
+                .properties
+                .iter()
+                .any(|p| is_pending(&p.name, &p.value)),
         }
     }
 }
@@ -1844,6 +1891,7 @@ mod tests {
             attributes: vec![],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         };
         assert_eq!(
             format!("{}", method),
@@ -1860,6 +1908,7 @@ mod tests {
             attributes: vec![],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         };
         assert_eq!(format!("{}", method), "NoReturn()");
     }
@@ -2144,10 +2193,12 @@ mod tests {
             controls: vec![],
             enum_values: vec![
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 0,
                     name: "None".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 1,
                     name: "Active".to_string(),
                 },
@@ -2220,6 +2271,7 @@ mod tests {
     #[test]
     fn package_dependency_matching_uses_guid_and_minimum_version() {
         let package = SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: "ABC-123".into(),
             name: "Library".into(),
             publisher: "Contoso".into(),

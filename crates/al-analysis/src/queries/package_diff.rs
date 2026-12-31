@@ -532,6 +532,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 })
                 .collect(),
             ..Default::default()
@@ -540,6 +541,7 @@ mod tests {
 
     fn package(version: &str, objects: Vec<SymbolEntry>) -> SymbolPackage {
         SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: "437dbf0e-84ff-417a-965d-ed2bb9650972".to_string(),
             name: "Base Application".to_string(),
             publisher: "Microsoft".to_string(),

@@ -2,7 +2,9 @@
 //! that lets a warm start skip re-parsing them.
 
 use super::write_derived_cache;
-use super::{fold_name, package_identity_key, AppPathRecord, IndexedEntry, SymbolIndex};
+use super::{
+    fold_name, package_identity_key, AppPathRecord, IndexedEntry, IndexedPackage, SymbolIndex,
+};
 use super::{PackageLoadError, PackageLoadFailure};
 use crate::app_reader;
 use crate::model::{ObjectKind, SymbolEntry, SymbolPackage};
@@ -221,7 +223,7 @@ impl SymbolIndex {
 
         let arcs: Vec<Arc<SymbolEntry>> = entries
             .into_iter()
-            .map(|(_, entry)| self.add_arc(entry.arc, entry.package_key, entry.availability))
+            .map(|(_, entry)| self.add_arc(entry.arc, entry.package, entry.availability))
             .collect();
         self.update_sorted_names_after_add(&arcs, false);
         // A view composed between the clear above and the inserts lacks them.
@@ -371,7 +373,8 @@ impl SymbolIndex {
             }
             debug!(name = %package.name, app_id = %package.app_id,
                 objects = objects.len(), from_cache, "Indexing package");
-            self.add_classified_entries(objects, Some(identity), Some(&availability));
+            let source = IndexedPackage::new(identity, &package.internals_visible_to);
+            self.add_classified_entries(objects, Some(source), Some(&availability));
             results.push(package);
         }
         results
@@ -394,7 +397,8 @@ impl SymbolIndex {
         let pkg = app_reader::read_app_bytes(data)?;
         let identity = package_identity_key(&pkg.app_id, &pkg.name);
         self.remove_package_identities(&std::collections::HashSet::from([identity.clone()]));
-        self.add_entries_owned_with_key(pkg.objects.clone(), Some(identity));
+        let source = IndexedPackage::new(identity, &pkg.internals_visible_to);
+        self.add_classified_entries(pkg.objects.clone(), Some(source), None);
         Ok(pkg)
     }
 
@@ -417,6 +421,7 @@ impl SymbolIndex {
                 .iter()
                 .enumerate()
                 .map(|(i, v)| EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: i as i32,
                     name: v.clone(),
                 })
@@ -471,6 +476,7 @@ mod tests {
             })
             .collect();
         SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: app_id.to_string(),
             name: name.to_string(),
             publisher: "Microsoft".to_string(),

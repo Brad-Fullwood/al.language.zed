@@ -32,7 +32,8 @@ use super::model::SymbolPackage;
 /// Version 7 keeps each Option member list on its declaring field or parameter.
 /// Version 8 binds enum references to their package declaration by ID.
 /// Version 9 retains the module and enum IDs on cross-app members.
-const CACHE_SCHEMA_VERSION: u32 = 9;
+/// Version 10 retains protected methods, friend grants and pending enum values.
+const CACHE_SCHEMA_VERSION: u32 = 10;
 /// A cache serializes the already-capped (200 MB) SymbolReference payload plus
 /// a small header. Refuse pathological/corrupt files before allocating them.
 const MAX_CACHE_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -65,6 +66,8 @@ struct CacheHeader {
     /// Version from NavxManifest.xml. Defaults to empty string on older caches.
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    internals_visible_to: Vec<al_types::app_json::InternalsVisibleTo>,
 }
 
 pub struct SymbolCache {
@@ -155,6 +158,7 @@ impl SymbolCache {
             name: header.package_name.clone(),
             publisher: header.publisher.clone(),
             version: header.version.clone(),
+            internals_visible_to: header.internals_visible_to,
             object_count: SymbolPackage::declared_object_count(&objects),
             objects,
         };
@@ -197,6 +201,7 @@ impl SymbolCache {
             publisher: pkg.publisher.clone(),
             app_id: pkg.app_id.clone(),
             version: pkg.version.clone(),
+            internals_visible_to: pkg.internals_visible_to.clone(),
         };
 
         let header_json = serde_json::to_vec(&header)?;
@@ -475,6 +480,7 @@ mod tests {
         let symbols = r#"{"Tables":[{"Id":1,"Name":"TestTable","Fields":[{"Id":1,"Name":"No.","TypeDefinition":{"Name":"Code"}}]}]}"#;
         let app_path = write_test_app(dir, name, symbols);
         let pkg = SymbolPackage {
+            internals_visible_to: Vec::new(),
             app_id: "test-id".to_string(),
             name: name.to_string(),
             publisher: "Test".to_string(),
@@ -617,6 +623,49 @@ mod tests {
             index.remove_package_entries(namespace);
         }
         set_cached_schema(&cache, &path, 8);
+        assert!(cache.load(&path).is_none());
+    }
+
+    #[test]
+    fn protected_methods_and_friend_grants_survive_a_warm_load() {
+        let dir = TempDir::new().unwrap();
+        let cache = SymbolCache::at(dir.path().join("cache"));
+        let symbols = r#"{
+            "InternalsVisibleToModules":[{"AppId":"c18eed3d-478c-416f-867a-7e0824179478","Name":"Carrier","Publisher":"Depot"}],
+            "Namespaces":[{"Name":"Accounts","Tables":[{"Id":50131,"Name":"Routes",
+                "Methods":[{"Name":"Choose","IsProtected":true},{"Name":"Confirm"}]}],
+                "EnumTypes":[{"Id":50132,"Name":"Status","Values":[
+                    {"Name":"Current"},
+                    {"Name":"Old","Ordinal":1,"Properties":[{"Name":"ObsoleteState","Value":"Pending"}]}
+                ]}]}]
+        }"#;
+        let path = write_test_app(dir.path(), "Routes", symbols);
+        let package = crate::read_app_file(&path).unwrap();
+        let grant = &package.internals_visible_to[0];
+        assert_eq!(grant.id, "c18eed3d-478c-416f-867a-7e0824179478");
+        assert_eq!(
+            (grant.name.as_str(), grant.publisher.as_str()),
+            ("Carrier", "Depot")
+        );
+        cache.save(&path, &package).unwrap();
+        let warm = cache.load(&path).unwrap();
+        assert_eq!(warm.internals_visible_to, package.internals_visible_to);
+        let values = &warm
+            .objects
+            .iter()
+            .find(|entry| entry.name == "Status")
+            .unwrap()
+            .enum_values;
+        assert!(!values[0].is_obsolete && values[1].is_obsolete);
+        let methods = &warm
+            .objects
+            .iter()
+            .find(|entry| entry.name == "Routes")
+            .unwrap()
+            .methods;
+        assert!(methods[0].is_protected);
+        assert!(!methods[0].is_internal && !methods[0].is_local && !methods[1].is_protected);
+        set_cached_schema(&cache, &path, 9);
         assert!(cache.load(&path).is_none());
     }
 

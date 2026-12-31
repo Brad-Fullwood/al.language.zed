@@ -20,6 +20,8 @@ mod hints;
 mod target;
 #[path = "fields/variadic.rs"]
 mod variadic;
+#[path = "fields/visibility.rs"]
+mod visibility;
 
 const FILE: &str = "Edit.Codeunit.al";
 const FIRST: &str = "First.Table.al";
