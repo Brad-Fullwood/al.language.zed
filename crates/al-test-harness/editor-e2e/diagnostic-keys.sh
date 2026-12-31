@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run inside the disposable Zed compositor on Pricing.Codeunit.al.
 set -euo pipefail
-# shellcheck source=container/frame.sh
+# shellcheck source=crates/al-test-harness/editor-e2e/container/frame.sh
 source /opt/al/frame.sh
 export OMP_THREAD_LIMIT=1 MAGICK_THREAD_LIMIT=1
 file=/tmp/proj/src/Pricing.Codeunit.al

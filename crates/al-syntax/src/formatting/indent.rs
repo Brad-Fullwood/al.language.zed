@@ -191,8 +191,10 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
         // Microsoft's formatter puts each branch of a conditional property
         // value at the level of the property. Its other lines keep their offset.
         let property_value = in_property_value && paren_depth == 0 && !in_property_continuation;
-        let property_branch = property_value
-            && (after_property_else || ["if", "else"].contains(&first_word(&code_lower)));
+        let is_property_branch = |lower: &str| {
+            property_value && (after_property_else || matches!(first_word(lower), "if" | "else"))
+        };
+        let property_branch = is_property_branch(&code_lower);
         let starts_else =
             !in_property_value && (code_lower == "else" || code_lower.starts_with("else "));
         let continuation = !started_in_block_comment
@@ -397,6 +399,11 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
             next_code_line(&all_lines, line_index).and_then(|next| {
                 let (next_code, _) = strip_comments(next.trim(), false);
                 let next_lower = next_code.to_lowercase();
+                // The branch ignores continuation offsets from a trailing `=`
+                // or an incomplete header. Its comment must do the same.
+                if is_property_branch(&next_lower) {
+                    return Some(indent_level);
+                }
                 let in_branch_body = case_stack.last().is_some_and(|frame| frame.in_body);
                 let next_is_else = next_lower == "else" || next_lower.starts_with("else ");
                 let case_else = next_is_else
@@ -1067,6 +1074,17 @@ mod tests {
              /// <summary>Example\n{directives}        field(3; Tracking; Text[50]) {{ }}\n    }}\n    \
              keys {{ key(PK; Choice) {{ }} }}\n}}\n"
         )
+    }
+
+    #[test]
+    fn a_comment_after_the_equals_sign_moves_with_the_first_relation_branch() {
+        let src = relation_before_directives(
+            "            TableRelation =\n// Choose the table.\nif (Choice = const(true)) Customer\nelse\nVendor;\n",
+            "",
+        );
+        let once = fmt(&src);
+        assert_eq!(indent_of(&once, "// Choose the table."), "            ");
+        assert_eq!(fmt(&once), once);
     }
 
     #[test]
