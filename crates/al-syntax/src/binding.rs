@@ -307,13 +307,72 @@ pub fn is_call(node: Node) -> bool {
         .is_some_and(|next| matches!(next.kind(), "call_suffix" | "parenthesized_block"))
 }
 
+/// Values of AL's ObsoleteState property. An omitted property or No
+/// leaves the declaration current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ObsoleteState {
+    Pending,
+    Removed,
+    /// Set while a table or field moves to another extension.
+    Moved,
+    PendingMove,
+    Unknown,
+}
+
+impl ObsoleteState {
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("No") {
+            None
+        } else if value.eq_ignore_ascii_case("Pending") {
+            Some(Self::Pending)
+        } else if value.eq_ignore_ascii_case("Removed") {
+            Some(Self::Removed)
+        } else if value.eq_ignore_ascii_case("Moved") {
+            Some(Self::Moved)
+        } else if value.eq_ignore_ascii_case("PendingMove") {
+            Some(Self::PendingMove)
+        } else {
+            Some(Self::Unknown)
+        }
+    }
+
+    pub fn on(declaration: Node, source: &[u8]) -> Option<Self> {
+        let value = property_assignment(declaration, source, "ObsoleteState")?
+            .child_by_field_name("value")?
+            .utf8_text(source)
+            .ok()?;
+        Self::parse(value)
+    }
+
+    pub fn is_unavailable(self) -> bool {
+        matches!(self, Self::Removed | Self::Moved)
+    }
+}
+
+/// Only the declaration's own property block. Enum values expose this
+/// block as an unnamed child.
+pub fn property_body(declaration: Node<'_>) -> Option<Node<'_>> {
+    declaration.child_by_field_name("body").or_else(|| {
+        if declaration.kind() != "enum_value_declaration" {
+            return None;
+        }
+        let mut cursor = declaration.walk();
+        let body = declaration
+            .named_children(&mut cursor)
+            .find(|n| n.kind() == "object_body");
+        body
+    })
+}
+
 /// A property immediately inside an object or section, excluding nested bodies.
 pub fn property_assignment<'a>(
     object: Node<'a>,
     source: &[u8],
     property: &str,
 ) -> Option<Node<'a>> {
-    let body = object.child_by_field_name("body")?;
+    let body = property_body(object)?;
     let mut cursor = body.walk();
     let assignment = body
         .children(&mut cursor)

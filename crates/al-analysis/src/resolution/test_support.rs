@@ -161,6 +161,7 @@ pub(crate) fn builtin_method(name: &str, return_type: &str) -> al_semantic::Buil
     al_semantic::BuiltinMethod {
         is_static: false,
         on_prem_only: false,
+        deprecated_since: None,
         name: name.to_string(),
         parameters: Vec::new(),
         return_type: Some(return_type.to_string()),

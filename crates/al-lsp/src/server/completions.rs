@@ -251,6 +251,7 @@ pub(super) fn response(
                 text_edit,
                 insert_text_format,
                 sort_text: e.sort_text,
+                tags: e.deprecated.then(|| vec![CompletionItemTag::DEPRECATED]),
                 ..Default::default()
             }
         })
@@ -416,6 +417,7 @@ mod tests {
                 documentation: None,
                 insert_text: None,
                 sort_text: None,
+                deprecated: false,
             };
             let Some(CompletionResponse::Array(items)) = response(Some(&text), pos, vec![entry])
             else {

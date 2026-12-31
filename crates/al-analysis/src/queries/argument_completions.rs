@@ -727,6 +727,7 @@ impl CallContext<'_> {
                             documentation: None,
                             insert_text: Some(ordinal.to_string()),
                             sort_text: None,
+                            deprecated: false,
                         });
                     }
                 }
@@ -741,6 +742,7 @@ impl CallContext<'_> {
                 items.push(CompletionEntry {
                     insert_text: needs_quoting(&variable.name).then(|| quoted_name(&variable.name)),
                     sort_text: Some(format!("0_{}", variable.name)),
+                    deprecated: false,
                     label: variable.name.clone(),
                     kind: CompletionKind::Variable,
                     detail: Some(candidate),
@@ -749,32 +751,41 @@ impl CallContext<'_> {
             }
         }
         if !by_ref {
+            let start = items.len();
             for procedure in self.procedures() {
-                if procedure
+                if !procedure
                     .detail
                     .as_deref()
                     .and_then(resolution::type_text::extract_return_type)
                     .is_some_and(compatible)
-                    && accepts(resolution::completion::Callable::Source(
-                        procedure,
-                        self.procedure_node(procedure),
-                    ))
                 {
-                    items.push(procedure_item(procedure));
+                    continue;
+                }
+                let declaration = self.procedure_node(procedure);
+                if accepts(resolution::completion::Callable::Source(
+                    procedure,
+                    declaration,
+                )) {
+                    items.push(procedure_item(procedure, declaration, self.text));
                 }
             }
+            items[start..].sort_by_key(|item| item.deprecated);
             // Explicit parentheses rule out every literal. Otherwise keep
             // small finite domains free of unrelated functions like Confirm.
             if !finite || replacing_call {
                 let types = signature::builtin_types(self.workspace)?;
+                let start = items.len();
+                let deprecated =
+                    resolution::globals::deprecation_check(self.workspace, Some(self.uri));
                 items.extend(
                     resolution::globals::functions(&types, self.target())
                         .filter(|f| {
                             f.return_type().is_some_and(compatible)
                                 && accepts(resolution::completion::Callable::Builtin(*f))
                         })
-                        .map(builtin_item),
+                        .map(|function| builtin_item(function, deprecated(function))),
                 );
+                items[start..].sort_by_key(|item| item.deprecated);
             }
         }
         Ok(Some(items))

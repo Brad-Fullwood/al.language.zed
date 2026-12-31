@@ -1621,6 +1621,7 @@ codeunit 50111 Caller
                 methods: vec![al_semantic::BuiltinMethod {
                     is_static: false,
                     on_prem_only: false,
+                    deprecated_since: None,
                     name: "Modify".to_string(),
                     parameters: vec![],
                     return_type: Some("Boolean".to_string()),
@@ -1633,6 +1634,7 @@ codeunit 50111 Caller
                 methods: vec![al_semantic::BuiltinMethod {
                     is_static: false,
                     on_prem_only: false,
+                    deprecated_since: None,
                     name: "Modify".to_string(),
                     parameters: vec![],
                     return_type: None,

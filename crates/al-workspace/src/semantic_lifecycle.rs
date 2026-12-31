@@ -490,6 +490,7 @@ mod tests {
                     BuiltinMethod {
                         is_static: false,
                         on_prem_only: false,
+                        deprecated_since: None,
                         name: "StrLen".to_string(),
                         parameters: vec![],
                         return_type: Some("Integer".to_string()),
@@ -498,6 +499,7 @@ mod tests {
                     BuiltinMethod {
                         is_static: false,
                         on_prem_only: false,
+                        deprecated_since: None,
                         name: "CopyStr".to_string(),
                         parameters: vec![
                             MethodParameter {
@@ -524,6 +526,7 @@ mod tests {
                 methods: vec![BuiltinMethod {
                     is_static: false,
                     on_prem_only: false,
+                    deprecated_since: None,
                     name: "FindFirst".to_string(),
                     parameters: vec![],
                     return_type: Some("Boolean".to_string()),
@@ -761,6 +764,7 @@ mod tests {
                 methods: vec![BuiltinMethod {
                     is_static: false,
                     on_prem_only: false,
+                    deprecated_since: None,
                     name: "Compute".to_string(),
                     parameters: vec![],
                     return_type: Some("Integer".to_string()),
@@ -773,6 +777,7 @@ mod tests {
                 methods: vec![BuiltinMethod {
                     is_static: false,
                     on_prem_only: false,
+                    deprecated_since: None,
                     name: "Compute".to_string(),
                     parameters: vec![],
                     return_type: Some("Decimal".to_string()),

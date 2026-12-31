@@ -421,6 +421,7 @@ fn entry(label: &str, kind: CompletionKind, detail: Option<String>) -> Completio
         documentation: None,
         insert_text: None,
         sort_text: None,
+        deprecated: false,
     }
 }
 
@@ -435,27 +436,27 @@ fn objects(
     // An object list has thousands of entries with the Base Application,
     // and the response says it is complete, so it goes out uncapped.
     let access = crate::resolution::visibility::PackageAccess::at(workspace, Some(uri));
-    matching_object_symbols(workspace, kind, prefix)
-        .into_iter()
-        .filter(|object| access.object(object))
-        .filter(|object| {
-            !role_centers
+    matching_object_symbols(workspace, kind, prefix, |object| {
+        access.object(object)
+            && (!role_centers
                 || object.properties.is_empty()
                 || object.properties.iter().any(|property| {
                     property.name.eq_ignore_ascii_case("PageType")
                         && property.value.eq_ignore_ascii_case("RoleCenter")
-                })
-        })
-        .map(|object| CompletionEntry {
-            insert_text: (!open_quote && needs_quoting(&object.name))
-                .then(|| format!("\"{}\"", object.name.replace('"', "\"\""))),
-            ..entry(
-                &object.name,
-                CompletionKind::Class,
-                Some(format!("{} {}", object.kind, object.id)),
-            )
-        })
-        .collect()
+                }))
+    })
+    .into_iter()
+    .map(|object| CompletionEntry {
+        deprecated: object.deprecated,
+        insert_text: (!open_quote && needs_quoting(&object.name))
+            .then(|| format!("\"{}\"", object.name.replace('"', "\"\""))),
+        ..entry(
+            &object.name,
+            CompletionKind::Class,
+            Some(format!("{} {}", kind, object.id)),
+        )
+    })
+    .collect()
 }
 
 pub(super) fn type_items(field: bool) -> Vec<CompletionEntry> {
@@ -817,6 +818,7 @@ impl ValueRequest<'_> {
                     item.insert_text
                 },
                 sort_text: None,
+                deprecated: item.deprecated,
             })
             .collect())
     }

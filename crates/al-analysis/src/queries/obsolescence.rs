@@ -16,16 +16,7 @@ use serde::Serialize;
 
 use al_workspace::Workspace;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ObsoleteState {
-    Pending,
-    Removed,
-    /// Set while a table or field moves to another extension.
-    Moved,
-    PendingMove,
-    Unknown,
-}
+pub use al_syntax::binding::ObsoleteState;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -286,15 +277,7 @@ struct Obsoletion {
 /// mistaken for its fields' and an enclosing object's obsoletion is not
 /// reported again for every element inside it.
 fn obsoletion_from_properties(node: tree_sitter::Node, source: &[u8]) -> Option<Obsoletion> {
-    // `enum_value_declaration` carries its block as a plain child rather than
-    // on a `body` field.
-    let body = node.child_by_field_name("body").or_else(|| {
-        let mut cursor = node.walk();
-        let found = node
-            .children(&mut cursor)
-            .find(|c| c.kind() == "object_body");
-        found
-    })?;
+    let body = al_syntax::binding::property_body(node)?;
     let mut state = None;
     let mut reason = None;
     let mut tag = None;
@@ -313,7 +296,7 @@ fn obsoletion_from_properties(node: tree_sitter::Node, source: &[u8]) -> Option<
             .child_by_field_name("value")
             .and_then(|n| property_value_text(n, source));
         match name.trim().to_ascii_lowercase().as_str() {
-            "obsoletestate" => state = value.as_deref().map(parse_obsolete_state),
+            "obsoletestate" => state = value.as_deref().map(ObsoleteState::parse),
             "obsoletereason" => reason = value.filter(|value| !value.is_empty()),
             "obsoletetag" => tag = value.filter(|value| !value.is_empty()),
             _ => {}
@@ -352,7 +335,7 @@ fn property_entry(
             .find(|property| property.name.eq_ignore_ascii_case(name))
             .map(|property| property.value.trim().to_string())
     };
-    let state = parse_obsolete_state(&property("ObsoleteState")?)?;
+    let state = ObsoleteState::parse(&property("ObsoleteState")?)?;
     Some(ObsoleteEntry {
         object: object.to_string(),
         symbol: symbol.to_string(),
@@ -364,19 +347,6 @@ fn property_entry(
         line: None,
         caller_count: None,
     })
-}
-
-/// The `ObsoleteState` values Microsoft Learn documents. `No` is the default
-/// and means the declaration is not obsolete, hence the nested `Option`.
-fn parse_obsolete_state(value: &str) -> Option<ObsoleteState> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "no" => None,
-        "pending" => Some(ObsoleteState::Pending),
-        "removed" => Some(ObsoleteState::Removed),
-        "moved" => Some(ObsoleteState::Moved),
-        "pendingmove" => Some(ObsoleteState::PendingMove),
-        _ => Some(ObsoleteState::Unknown),
-    }
 }
 
 /// The `[Obsolete('<reason>', '<tag>')]` attribute on a procedure.

@@ -286,6 +286,14 @@ pub struct MethodSymbol {
     pub is_protected: bool,
 }
 
+impl MethodSymbol {
+    pub fn obsolete_attribute(&self) -> Option<&AttributeSymbol> {
+        self.attributes
+            .iter()
+            .find(|attribute| attribute.name.eq_ignore_ascii_case("Obsolete"))
+    }
+}
+
 impl fmt::Display for MethodSymbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let params: Vec<String> = self.parameters.iter().map(|p| p.to_string()).collect();
@@ -340,13 +348,15 @@ impl PropertyValue {
     /// Pending and PendingMove declarations still accept references.
     pub fn is_unavailable(&self) -> bool {
         self.name.eq_ignore_ascii_case("ObsoleteState")
-            && (self.value.eq_ignore_ascii_case("Removed")
-                || self.value.eq_ignore_ascii_case("Moved"))
+            && al_syntax::binding::ObsoleteState::parse(&self.value)
+                .is_some_and(al_syntax::binding::ObsoleteState::is_unavailable)
     }
 }
 
 fn is_pending(name: &str, value: &str) -> bool {
-    name.eq_ignore_ascii_case("ObsoleteState") && value.eq_ignore_ascii_case("Pending")
+    name.eq_ignore_ascii_case("ObsoleteState")
+        && al_syntax::binding::ObsoleteState::parse(value)
+            == Some(al_syntax::binding::ObsoleteState::Pending)
 }
 
 /// One permission-set grant in the normalized `SymbolReference.json` form.

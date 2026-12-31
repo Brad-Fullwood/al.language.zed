@@ -223,11 +223,7 @@ fn package_methods(workspace: &Workspace) -> std::sync::Arc<PackageMethods> {
                 }
                 for method in &object.methods {
                     let name = method.name.identifier_key();
-                    let Some(attribute) = method
-                        .attributes
-                        .iter()
-                        .find(|attr| attr.name.eq_ignore_ascii_case("Obsolete"))
-                    else {
+                    let Some(attribute) = method.obsolete_attribute() else {
                         methods.active.insert(name);
                         continue;
                     };

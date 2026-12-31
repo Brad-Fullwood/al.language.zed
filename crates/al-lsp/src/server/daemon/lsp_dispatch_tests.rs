@@ -137,6 +137,7 @@ fn serialized_response_returns_rpc_error_on_serialization_failure() {
 fn workspace_object_to_json_round_trips_through_symbol_entry() {
     let info = al_source::file_index::CachedObjectInfo {
         kind: "table".to_string(),
+        obsolete_state: None,
         id: Some(50_000),
         name: "Customer".to_string(),
         range: tree_sitter::Range {
@@ -180,6 +181,7 @@ fn workspace_object_to_json_handles_all_object_kinds() {
             .unwrap_or_else(|error| panic!("kind {k:?} must normalize: {error}"));
         let info = al_source::file_index::CachedObjectInfo {
             kind: k.to_string(),
+            obsolete_state: None,
             id: kind.requires_numeric_id().then_some(1),
             name: "X".to_string(),
             range: tree_sitter::Range {
@@ -204,6 +206,7 @@ fn workspace_object_to_json_handles_all_object_kinds() {
 fn cached_object(kind: &str, id: i64, name: &str) -> al_source::file_index::CachedObjectInfo {
     al_source::file_index::CachedObjectInfo {
         kind: kind.to_string(),
+        obsolete_state: None,
         id: Some(id),
         name: name.to_string(),
         range: tree_sitter::Range {

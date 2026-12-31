@@ -17,6 +17,9 @@ pub struct CompletionEntry {
     pub insert_text: Option<String>,
     #[serde(rename = "sortText")]
     pub sort_text: Option<String>,
+    /// This choice still compiles, with a warning on use.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deprecated: bool,
 }
 
 /// Completion item kinds (transport-agnostic).
@@ -320,6 +323,7 @@ fn expression_items(
                     documentation: None,
                     insert_text: None,
                     sort_text: None,
+                    deprecated: false,
                 });
             }
             add_default_completions(workspace, uri, position, &mut items)?;
@@ -442,6 +446,7 @@ pub async fn completions_full(
         .into_iter()
         .map(|item| CompletionEntry {
             sort_text: Some(format!("2_{}", item.label.to_ascii_lowercase())),
+            deprecated: false,
             kind: completion_kind_from_str(&item.kind),
             detail: item.detail,
             documentation: item.documentation,
@@ -496,7 +501,13 @@ pub(super) fn quoted_name(name: &str) -> String {
     }
 }
 
-pub(super) fn procedure_item(child: &al_syntax::SyntaxDocumentSymbol) -> CompletionEntry {
+pub(super) fn procedure_item(
+    child: &al_syntax::SyntaxDocumentSymbol,
+    declaration: Option<tree_sitter::Node>,
+    text: &str,
+) -> CompletionEntry {
+    let attributes =
+        resolution::completion::ProcedureAttributes::read(declaration, text.as_bytes());
     CompletionEntry {
         label: child.name.clone(),
         kind: CompletionKind::Function,
@@ -504,10 +515,14 @@ pub(super) fn procedure_item(child: &al_syntax::SyntaxDocumentSymbol) -> Complet
         documentation: None,
         insert_text: needs_quoting(&child.name).then(|| quoted_name(&child.name)),
         sort_text: None,
+        deprecated: attributes.deprecated,
     }
 }
 
-pub(super) fn builtin_item(function: resolution::globals::Function<'_>) -> CompletionEntry {
+pub(super) fn builtin_item(
+    function: resolution::globals::Function<'_>,
+    deprecated: bool,
+) -> CompletionEntry {
     CompletionEntry {
         label: function.name().to_owned(),
         kind: CompletionKind::Function,
@@ -518,6 +533,7 @@ pub(super) fn builtin_item(function: resolution::globals::Function<'_>) -> Compl
             .map(|d| d.description.clone()),
         insert_text: None,
         sort_text: None,
+        deprecated,
     }
 }
 
@@ -537,14 +553,24 @@ fn add_default_completions(
             documentation: None,
             insert_text: None,
             sort_text: None,
+            deprecated: false,
         });
     }
 
     if let Some((file_text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) {
         let symbols = super::source_symbols(workspace, uri, &tree, &file_text);
-        items.extend(super::local_procedures(&symbols, position).map(procedure_item));
-
         let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &file_text);
+        let start = items.len();
+        items.extend(
+            super::local_procedures(&symbols, position).map(|procedure| {
+                let declaration = resolver
+                    .line_index()
+                    .node_at_position(&tree, procedure.selection_range.start)
+                    .and_then(|node| al_syntax::binding::outermost_name(node).parent());
+                procedure_item(procedure, declaration, &file_text)
+            }),
+        );
+        items[start..].sort_by_key(|item| item.deprecated);
         let vars = resolver.variables_at(position.into());
         for var in &vars {
             let ty = resolution::type_text::variable_type_detail(var);
@@ -556,6 +582,7 @@ fn add_default_completions(
                 documentation: None,
                 insert_text: None,
                 sort_text: Some(format!("0_{}", var.name)),
+                deprecated: false,
             });
         }
     }
@@ -567,7 +594,13 @@ fn add_default_completions(
     // used there; it needs a typed prefix, which a statement start lacks.
     let builtins = super::signature::builtin_types(workspace)?;
     let target = resolution::target_for(workspace, uri);
-    items.extend(resolution::globals::functions(&builtins, target).map(builtin_item));
+    let start = items.len();
+    let deprecated = resolution::globals::deprecation_check(workspace, Some(uri));
+    items.extend(
+        resolution::globals::functions(&builtins, target)
+            .map(|function| builtin_item(function, deprecated(function))),
+    );
+    items[start..].sort_by_key(|item| item.deprecated);
 
     // Static system objects (`Database`, `Session`, `System`, `TaskScheduler`)
     // can start an expression. The bridge lists each as `<Name>Class`, the same
@@ -593,6 +626,7 @@ fn add_default_completions(
             documentation: None,
             insert_text: None,
             sort_text: None,
+            deprecated: false,
         });
     }
     Ok(())
@@ -614,56 +648,79 @@ pub(crate) fn needs_quoting(name: &str) -> bool {
         || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
+pub(super) struct ObjectMatch {
+    pub name: String,
+    pub id: i32,
+    pub deprecated: bool,
+}
+
 /// All matches of one object kind. Completion arrays are complete in
 /// LSP, so clients cannot recover a name lost to a server-side cap.
-pub(crate) fn matching_object_symbols(
+pub(super) fn matching_object_symbols(
     workspace: &Workspace,
     kind: al_symbols::ObjectKind,
     prefix: &str,
-) -> Vec<std::sync::Arc<al_symbols::SymbolEntry>> {
+    accept: impl Fn(&al_symbols::SymbolEntry) -> bool,
+) -> Vec<ObjectMatch> {
+    use al_syntax::binding::ObsoleteState;
     let prefix_lower = prefix.to_lowercase();
-    // Workspace objects come from the file index, which an edit updates. The
-    // symbol index's own workspace entries change only on a call graph build.
-    let workspace_objects = workspace.file_index.object_infos.iter().flat_map(|entry| {
-        entry
-            .value()
-            .iter()
-            .filter(|info| info.kind.parse::<al_symbols::ObjectKind>().ok() == Some(kind))
-            .map(|info| {
-                std::sync::Arc::new(al_symbols::SymbolEntry {
-                    kind,
-                    id: info.id.and_then(|id| i32::try_from(id).ok()).unwrap_or(0),
-                    name: info.name.clone(),
-                    ..Default::default()
-                })
-            })
-            .collect::<Vec<_>>()
-    });
-    let mut ranked: Vec<(u8, String, std::sync::Arc<al_symbols::SymbolEntry>)> = workspace
-        .symbols
-        .get_by_kind(kind)
-        .into_iter()
-        .filter(|arc| {
-            arc.is_declared_object()
-                && !al_symbols::source_availability::is_workspace_package(&arc.package)
-        })
-        .chain(workspace_objects)
-        .filter_map(|arc| {
-            let name_lower = arc.name.to_lowercase();
-            let rank = if prefix_lower.is_empty() {
-                1
-            } else if name_lower.starts_with(&prefix_lower) {
-                0
-            } else if name_lower.contains(&prefix_lower) {
-                1
-            } else {
-                return None;
-            };
-            Some((rank, name_lower, arc))
-        })
-        .collect();
-    ranked.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
-    ranked.into_iter().map(|(_, _, arc)| arc).collect()
+    let rank = |name: &str| {
+        let lower = name.to_lowercase();
+        if lower.starts_with(&prefix_lower) {
+            Some((0, lower))
+        } else if lower.contains(&prefix_lower) {
+            Some((1, lower))
+        } else {
+            None
+        }
+    };
+    let mut ranked = Vec::new();
+    for object in workspace.symbols.get_by_kind(kind) {
+        if !object.is_declared_object()
+            || al_symbols::source_availability::is_workspace_package(&object.package)
+        {
+            continue;
+        }
+        if let Some(key) = rank(&object.name).filter(|_| accept(&object)) {
+            ranked.push((
+                key,
+                ObjectMatch {
+                    id: object.id,
+                    name: object.name.clone(),
+                    deprecated: object
+                        .properties
+                        .iter()
+                        .any(al_symbols::PropertyValue::is_pending),
+                },
+            ));
+        }
+    }
+    // The file index follows unsaved edits, including ObsoleteState changes.
+    // A call graph rebuild is not required, nor a synthetic SymbolEntry per
+    // workspace declaration.
+    for file in workspace.file_index.object_infos.iter() {
+        for info in file.value() {
+            if info.kind.parse::<al_symbols::ObjectKind>().ok() != Some(kind)
+                || info
+                    .obsolete_state
+                    .is_some_and(ObsoleteState::is_unavailable)
+            {
+                continue;
+            }
+            if let Some(key) = rank(&info.name) {
+                ranked.push((
+                    key,
+                    ObjectMatch {
+                        id: info.id.and_then(|id| i32::try_from(id).ok()).unwrap_or(0),
+                        name: info.name.clone(),
+                        deprecated: info.obsolete_state == Some(ObsoleteState::Pending),
+                    },
+                ));
+            }
+        }
+    }
+    ranked.sort_by(|left, right| left.0.cmp(&right.0));
+    ranked.into_iter().map(|(_, object)| object).collect()
 }
 
 fn finalize_completion_items(items: &mut Vec<CompletionEntry>) {
@@ -744,6 +801,7 @@ pub(super) fn from_lsp_completion(item: resolution::CompletionCandidate) -> Comp
         documentation: item.documentation,
         insert_text: item.insert_text,
         sort_text: item.sort_text,
+        deprecated: item.deprecated,
     }
 }
 
@@ -844,9 +902,9 @@ mod tests {
         workspace.symbols.add_entries_owned(entries);
 
         let names = |prefix: &str| {
-            matching_object_symbols(&workspace, al_symbols::ObjectKind::Table, prefix)
+            matching_object_symbols(&workspace, al_symbols::ObjectKind::Table, prefix, |_| true)
                 .into_iter()
-                .map(|arc| arc.name.clone())
+                .map(|arc| arc.name)
                 .collect::<Vec<_>>()
         };
 
@@ -1074,6 +1132,7 @@ mod tests {
             documentation: None,
             insert_text: None,
             sort_text: None,
+            deprecated: false,
         }
     }
 
@@ -1217,6 +1276,7 @@ mod tests {
             let cand = resolution::CompletionCandidate {
                 label: "X".to_string(),
                 kind: src,
+                deprecated: false,
                 detail: None,
                 documentation: None,
                 insert_text: None,
@@ -1237,8 +1297,10 @@ mod tests {
             documentation: Some("docs".to_string()),
             insert_text: Some("Foo()".to_string()),
             sort_text: Some("1_foo".to_string()),
+            deprecated: true,
         };
         let out = from_lsp_completion(cand);
+        assert!(out.deprecated);
         assert_eq!(out.label, "Foo");
         assert_eq!(out.detail.as_deref(), Some("(A: Text)"));
         assert_eq!(out.documentation.as_deref(), Some("docs"));
@@ -1416,9 +1478,9 @@ mod tests {
                 .to_string(),
         );
         let names: Vec<String> =
-            matching_object_symbols(&workspace, al_symbols::ObjectKind::Table, "")
+            matching_object_symbols(&workspace, al_symbols::ObjectKind::Table, "", |_| true)
                 .into_iter()
-                .map(|arc| arc.name.clone())
+                .map(|arc| arc.name)
                 .collect();
         assert_eq!(names, vec!["New Table".to_string()]);
     }

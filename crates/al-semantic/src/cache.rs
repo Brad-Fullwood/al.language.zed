@@ -22,10 +22,10 @@ const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn schema_version(kind: &str) -> u32 {
-    // Old built-ins erased collection element types and collapsed overloads
-    // such as Text.Split. Error codes can still use their existing cache.
+    // Built-ins now retain deprecation bounds per overload. Error codes
+    // can still use their existing cache.
     match kind {
-        "builtins" => 6,
+        "builtins" => 7,
         _ => 5,
     }
 }
@@ -306,6 +306,21 @@ mod tests {
         assert!(record.methods.iter().any(|method| {
             method.name == "TestField" && !method.is_static && !method.parameters.is_empty()
         }));
+        for owner in ["RecordRefClass", "TableClass"] {
+            let methods = &types.iter().find(|ty| ty.name == owner).unwrap().methods;
+            let find_set = |count| {
+                methods
+                    .iter()
+                    .find(|m| m.name == "FindSet" && m.parameters.len() == count)
+                    .unwrap()
+            };
+            assert_eq!(find_set(1).deprecated_since, None, "{owner}");
+            let old = find_set(2);
+            assert_eq!(old.deprecated_since, Some((11, 0)), "{owner}");
+            assert!(!old.deprecated_in(Some((10, 0))));
+            assert!(old.deprecated_in(Some((11, 0))));
+            assert!(old.deprecated_in(None));
+        }
         let text = types.iter().find(|ty| ty.name == "TextClass").unwrap();
         assert!(text
             .methods
@@ -389,6 +404,7 @@ mod tests {
             methods: vec![BuiltinMethod {
                 is_static: false,
                 on_prem_only: false,
+                deprecated_since: Some((12, 1)),
                 name: "StrLen".to_string(),
                 parameters: vec![],
                 return_type: Some("Integer".to_string()),
@@ -405,6 +421,9 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Text");
         assert_eq!(loaded[0].methods[0].name, "StrLen");
+        assert_eq!(loaded[0].methods[0].deprecated_since, Some((12, 1)));
+        assert!(!loaded[0].methods[0].deprecated_in(Some((12, 0))));
+        assert!(loaded[0].methods[0].deprecated_in(Some((12, 1))));
 
         let path = cache_dir().join(format!("builtins-{version}.json"));
         let _ = std::fs::remove_file(path);

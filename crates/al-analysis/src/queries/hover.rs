@@ -1077,6 +1077,7 @@ mod tests {
         let method = al_semantic::BuiltinMethod {
             is_static: false,
             on_prem_only: false,
+            deprecated_since: None,
             name: "CopyStr".to_string(),
             parameters: vec![
                 al_semantic::MethodParameter {
