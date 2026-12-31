@@ -5502,7 +5502,7 @@ Used by:
   al-dap 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
   al-emit 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
   al-insight 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
-  al-lsp 0.5.4  https://github.com/Brad-Fullwood/al.language.zed
+  al-lsp 0.6.0  https://github.com/Brad-Fullwood/al.language.zed
   al-project 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
   al-protocol 0.2.2  https://github.com/Brad-Fullwood/al.language.zed
   al-publish 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
@@ -12425,7 +12425,7 @@ Used by:
   al-compile 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
   al-dap 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
   al-emit 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
-  al-explorer 0.5.4  https://github.com/Brad-Fullwood/al.language.zed
+  al-explorer 0.6.0  https://github.com/Brad-Fullwood/al.language.zed
   al-insight 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
   al-project 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
   al-protocol 0.2.2  https://github.com/Brad-Fullwood/al.language.zed

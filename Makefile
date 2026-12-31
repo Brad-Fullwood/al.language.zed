@@ -42,7 +42,7 @@ UNAME_S := $(shell uname -s)
 # The text both Windows guards print. A clone of the default branch can carry a
 # version that has no release yet, so it names the release tag.
 EXT_VERSION := $(shell sed -n 's/^version = "\(.*\)"$$/\1/p' "$(ROOT)/extension.toml" 2>/dev/null | head -1)
-WINDOWS_INSTALL_MESSAGE := make install supports Linux and macOS. On Windows, clone the release tag (git clone --recurse-submodules --branch v$(EXT_VERSION) https://github.com/Brad-Fullwood/al.language.zed), skip make install, and run zed: install dev extension on that clone. It downloads al-lsp from that release. See README, Installation.
+WINDOWS_INSTALL_MESSAGE := make install supports Linux and macOS. On Windows, choose a tag with a Windows archive and checksum files at https://github.com/Brad-Fullwood/al.language.zed/releases. Substitute that tag if v$(EXT_VERSION) has no downloads yet (git clone --recurse-submodules --branch v$(EXT_VERSION) https://github.com/Brad-Fullwood/al.language.zed). Skip make install and run zed: install dev extension on that clone. See README, Installation.
 # Zed's dev-extension directory is platform-specific: XDG data dir on Linux,
 # Application Support on macOS (a supported dev platform per CI/README).
 ifeq ($(UNAME_S),Darwin)

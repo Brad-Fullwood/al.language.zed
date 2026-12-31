@@ -62,16 +62,16 @@ codeunit and method captures.
 
 Both invoke a bare `al-explorer`. Stable Zed task JSON cannot address a binary inside the extension
 work directory, so the extension's own downloaded copy is not reachable from a task. The tasks
-resolve only once `al-explorer` is on `PATH`. Run `make install`, which copies `al-explorer` to
-`~/.local/bin`, or extract the release archive into a directory on `PATH`. A symlink into an
-`al-lsp-*` version directory breaks on upgrade: the extension deletes other version directories when
-it installs a release (`prune_release_dirs` in `src/lib.rs`).
+need `al-explorer` on `PATH`. For a release, [verify and extract the matching archive](../../README.md#tasks-and-test-buttons).
+For a local build on Linux or macOS, `make install` copies the tools to `~/.local/bin`.
+Avoid a symlink into an `al-lsp-*` folder. The extension removes older downloads on upgrade.
 
-When a project opens, the server checks its own `PATH` without launching a shell or the CLI.
-If it cannot find `al-explorer`, one message per user gives the install step and a button to
-open the report. The task **AL: Doctor** is an `al-explorer`
-command too, so a new install starts with the code action of the same name in an AL file
-(`al.doctor`). It opens a report about the server, the project, ALTool, the .NET SDK, the index and
+When a project opens, v0.6.0 checks the server's `PATH` without starting a shell or running
+the CLI. On Linux and macOS, v0.5.4 also checks the login shell's `PATH` if needed.
+If the server can't find `al-explorer`, it shows each user a message once with installation
+instructions and a button to open the report. The **AL: Doctor** task needs `al-explorer`,
+so on a fresh install use the **AL: Doctor** code action in an AL file (`al.doctor`).
+It opens a report about the server, the project, ALTool, the .NET SDK, the index and
 `al-explorer`, with the install step for what is missing. Remove `al-lsp/.explorer-notice-shown` in
 the user data folder to see the message again.
 
@@ -82,6 +82,11 @@ The AL tasks also have alternatives that work without `PATH` through LSP command
 
 Your task shell can add directories to `PATH` or change their order. To check the executable
 that a task finds, use the same Zed worktree and task shell as the AL tasks.
+
+Run `al-explorer version` in Zed's task picker and compare the version with the
+**Language server** line in the **AL: Doctor** code action.
+
+In v0.6.0, you can also use `--check-task-cli` to see the executable path.
 
 1. Open the **AL: Doctor** code action. Copy the absolute `al-lsp` path on the language server line.
 2. In Zed's task picker, run that path with `--check-task-cli` as a one-off command. For example,
@@ -118,7 +123,7 @@ via `json.schemas`, see [`examples/zed-settings.jsonc`](../../examples/zed-setti
 | Schema | Validates | Highlights |
 | --- | --- | --- |
 | `app.json` | the app manifest | required id/name/publisher/version. Runtime, target, dependencies, features, idRanges, resourceExposurePolicy, launch, marketplace metadata |
-| `settings.json` | `al.*` LSP settings | every setting. No in-editor autocomplete in v0.5.4: the extension builds against Zed extension API 0.7 |
+| `settings.json` | `al.*` LSP settings | every setting. No in-editor autocomplete in v0.6.0: the extension builds against Zed extension API 0.7 |
 | `ruleset.json` | `*.ruleset.json` | per-code severity overrides (Error/Warning/Hidden/Info/None) |
 | `alarch.json` | `.alarch.json` | native architecture lint rules, object-kind scopes, and literal/regex matching |
 | `appsourcecop.json` | `AppSourceCop.json` | AppSourceCop severity + per-rule config |
