@@ -1494,6 +1494,7 @@ mod tests {
                     attributes: Vec::new(),
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
                 ..Default::default()
             });
@@ -1829,6 +1830,7 @@ codeunit 50101 "Ship Consumer"
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }];
         ws.symbols
             .add_entries(&[make_table(18, "Customer"), codeunit]);
@@ -1910,6 +1912,7 @@ codeunit 50101 "Ship Consumer"
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }];
         ws.symbols
             .add_entries(&[make_table(18, "Customer"), codeunit]);
@@ -1946,6 +1949,7 @@ codeunit 50101 "Ship Consumer"
             }],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }];
         ws.symbols
             .add_entries(&[make_table(18, "Customer"), subscriber]);
@@ -1978,6 +1982,7 @@ codeunit 50101 "Ship Consumer"
             attributes: Vec::new(),
             is_local: false,
             is_internal: false,
+            is_protected: false,
         }];
         ws.symbols
             .add_entries(&[make_table(18, "Customer"), codeunit]);

@@ -46,13 +46,32 @@ pub(crate) fn package_identity_key(app_id: &str, name: &str) -> String {
     }
 }
 
+/// Immutable metadata shared by all objects in one loaded package.
+/// Keep the grants tied to the actual package, including after a reload
+/// or when a different publisher uses the same display name.
+#[derive(Debug)]
+struct IndexedPackage {
+    key: String,
+    friends: Vec<al_types::app_json::ModuleIdentity>,
+}
+
+impl IndexedPackage {
+    fn new(key: String, grants: &[al_types::app_json::InternalsVisibleTo]) -> Arc<Self> {
+        let friends = grants
+            .iter()
+            .filter_map(|g| al_types::app_json::ModuleIdentity::new(&g.id, &g.publisher))
+            .collect();
+        Arc::new(Self { key, friends })
+    }
+}
+
 /// One entry in the primary `all` map: the shared symbol plus the folded
 /// object name and the canonical identity of the package that contributed it.
 #[derive(Debug, Clone)]
 struct IndexedEntry {
     arc: Arc<SymbolEntry>,
     name_key: String,
-    package_key: String,
+    package: Arc<IndexedPackage>,
     // One compact classification, without retaining the archive's source index.
     availability: crate::source_availability::SourceAvailability,
 }

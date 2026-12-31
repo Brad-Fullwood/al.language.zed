@@ -79,7 +79,7 @@ replace_value date 'Route(true, ' 'Today()' 'Del' 'DeliveryDate'
 # Even without parentheses this.IsDelayed is a call, so it cannot be
 # passed by reference. Then replace the method and check the added ().
 replace_value byvalue 'ReviewPosting(this.IsDelayed, ' '0D' 'Del' 'DeliveryDate'
-replace_value bycall 'ReviewPosting(this.' IsDelayed IsS 'IsShipmentReady()' ', DeliveryDate);'
+replace_value bycall 'ReviewPosting(this.' IsDelayed IsShipmentR 'IsShipmentReady()' ', DeliveryDate);'
 # Select the first argument only. The expression beyond the comma selects
 # the overload, even when an inner call has its own parentheses.
 replace_value offset 'Schedule(' '0D' 'Del' 'DeliveryDate' ', DeliveryDate + 1);'
@@ -104,10 +104,16 @@ replace_value dictionary 'InvoiceReady := Body.WriteWithSecretsTo(' Secrets Hea 
 replace_value copy 'CopyArray(' Lines Hea HeaderValues ', Lines, 1);'
 replace_value chain 'InvoiceReady := CaptionText.Split(Parts).Get(1).' StartsWith EndsW EndsWith "('Gate');"
 # IssueDate shares the prefix, but CheckFlag requires a Boolean result.
-replace_value newcall 'CheckFlag(' 'InvoiceReady' 'this.IsS' 'this.IsShipmentReady()'
+replace_value newcall 'CheckFlag(' 'InvoiceReady' 'this.IsShipmentR' 'this.IsShipmentReady()'
 replace_value retain 'CheckFlag(this.' 'IsDelayed' IsS IsShipmentReady '());'
 replace_value trivia 'CheckFlag(this.' 'IsDelayed' IsS IsShipmentReady ' /* existing list */ ());'
 replace_value quoted 'CheckFlag(' 'DeliveryAllowed' 'this."Mee' 'this."Meets ""Ready"" Criteria"()'
+# Only replace the name. Each accepted call must consume the argument
+# already in the file, including comments, without adding another ().
+replace_value textarg 'CheckFlag(' Confirm this.IsS this.IsShipmentAddress '(CaptionText));'
+replace_value boolarg 'CheckFlag(' not this.IsS this.IsShipmentLate '(this.IsDelayed()));'
+replace_value namedarg 'CheckFlag(' Confirm IsShip IsShipmentAddress '(/* destination */ CaptionText));'
+replace_value localarg 'CheckFlag(' not IsShip IsShipmentLate '(InvoiceReady));'
     ;;
 *) echo "Unsupported argument fixture $OPEN_FILE" >&2; exit 1 ;;
 esac

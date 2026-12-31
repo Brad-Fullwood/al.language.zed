@@ -97,11 +97,40 @@ pub struct Dependency {
 }
 
 /// A module allowed to use this app's internals (`internalsVisibleTo`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct InternalsVisibleTo {
+    #[serde(alias = "AppId")]
     pub id: String,
+    #[serde(alias = "Name")]
     pub name: String,
+    #[serde(alias = "Publisher")]
     pub publisher: String,
+}
+/// Internal access is granted to a module ID and publisher. AL accepts
+/// a renamed app under the original grant. Normalize once per manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleIdentity {
+    id: String,
+    publisher: String,
+}
+
+impl ModuleIdentity {
+    pub fn new(id: &str, publisher: &str) -> Option<Self> {
+        let id = normalized_guid(id)?;
+        if id == EMPTY_GUID || publisher.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            id,
+            publisher: publisher.to_lowercase(),
+        })
+    }
+
+    /// Backing storage counted by the package index.
+    pub fn heap_bytes(&self) -> usize {
+        self.id.capacity() + self.publisher.capacity()
+    }
 }
 
 /// The IP-protection policy. `declared` is separate from the flags because alc

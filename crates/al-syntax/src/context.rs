@@ -535,25 +535,25 @@ pub(crate) fn code_block_start(prefix: &str, tree: Option<&tree_sitter::Tree>) -
     0
 }
 
-pub fn call_site(prefix: &str) -> Option<CallSite<'_>> {
-    call_site_with_tree(prefix, None)
+struct ScannedCall {
+    open: usize,
+    end: usize,
+    previous_arguments: Vec<std::ops::Range<usize>>,
+    last: std::ops::Range<usize>,
 }
 
-/// Scan just the enclosing code block when the editor already has a parse.
-/// Argument ranges and receiver prefixes still refer to the whole buffer.
-pub fn call_site_with_tree<'a>(
-    prefix: &'a str,
-    tree: Option<&tree_sitter::Tree>,
-) -> Option<CallSite<'a>> {
+// Both sides of a completion must agree about delimiters in nested calls,
+// array subscripts, comments and quoted names. A parsed argument_list may
+// be missing just after deleting the callee (e.g. `Take(Rec.(Today()))`).
+fn scan_call(text: &str, mut offset: usize, closed: bool) -> Option<ScannedCall> {
     use crate::lexical::{LineScanner, SpanKind};
     let mut calls = Vec::<OpenCall>::new();
     // Reuse the stack across completed calls. Building a Vec per '(' would
     // allocate for every call above the cursor each time the user types.
     let mut commas = Vec::new();
     let mut block = false;
-    let start_of_block = code_block_start(prefix, tree);
-    let mut offset = start_of_block;
-    for line in prefix[offset..].split_inclusive('\n') {
+    let mut end = None;
+    'lines: for line in text[offset..].split_inclusive('\n') {
         let mut scanner = LineScanner::new(line, block);
         for span in scanner.by_ref().filter(|span| span.kind == SpanKind::Code) {
             for (index, byte) in span.text.bytes().enumerate() {
@@ -564,12 +564,22 @@ pub fn call_site_with_tree<'a>(
                         comma_base: commas.len(),
                         ..Default::default()
                     }),
+                    b')' if closed && calls.len() == 1 => {
+                        end = Some(at);
+                        break 'lines;
+                    }
                     b')' => {
                         if let Some(call) = calls.pop() {
+                            if closed && call.brackets != 0 {
+                                return None;
+                            }
                             commas.truncate(call.comma_base);
                         }
                     }
                     b';' | b'{' | b'}' => {
+                        if closed {
+                            return None;
+                        }
                         calls.clear();
                         commas.clear();
                     }
@@ -579,6 +589,7 @@ pub fn call_site_with_tree<'a>(
                         };
                         match byte {
                             b'[' => call.brackets += 1,
+                            b']' if closed && call.brackets == 0 => return None,
                             b']' => call.brackets = call.brackets.saturating_sub(1),
                             _ if call.brackets == 0 => commas.push(at),
                             _ => {}
@@ -592,6 +603,53 @@ pub fn call_site_with_tree<'a>(
         offset += line.len();
     }
     let call = calls.pop()?;
+    let end = if closed { end? } else { text.len() };
+    if closed && call.brackets != 0 {
+        return None;
+    }
+    let mut start = call.open + 1;
+    let previous_arguments: Vec<_> = commas[call.comma_base..]
+        .iter()
+        .map(|&end| {
+            let range = argument_range(text, start, end);
+            start = end + 1;
+            range
+        })
+        .collect();
+    Some(ScannedCall {
+        open: call.open,
+        end,
+        previous_arguments,
+        last: argument_range(text, start, end),
+    })
+}
+
+/// Complete arguments after a name being replaced. The second result is
+/// the byte just past the closing parenthesis. Leave partial calls alone.
+pub fn closed_arguments(text: &str, open: usize) -> Option<(Vec<std::ops::Range<usize>>, usize)> {
+    if text.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let call = scan_call(text, open, true)?;
+    let mut ranges = call.previous_arguments;
+    if !call.last.is_empty() || !ranges.is_empty() {
+        ranges.push(call.last);
+    }
+    (!ranges.iter().any(|range| range.is_empty())).then_some((ranges, call.end + 1))
+}
+
+pub fn call_site(prefix: &str) -> Option<CallSite<'_>> {
+    call_site_with_tree(prefix, None)
+}
+
+/// Scan just the enclosing code block when the editor already has a parse.
+/// Argument ranges and receiver prefixes still refer to the whole buffer.
+pub fn call_site_with_tree<'a>(
+    prefix: &'a str,
+    tree: Option<&tree_sitter::Tree>,
+) -> Option<CallSite<'a>> {
+    let start_of_block = code_block_start(prefix, tree);
+    let call = scan_call(prefix, start_of_block, false)?;
     let parsed = tree.and_then(|tree| {
         let open = tree
             .root_node()
@@ -628,16 +686,8 @@ pub fn call_site_with_tree<'a>(
         };
         (head, name)
     };
-    let mut start = call.open + 1;
-    let previous_arguments: Vec<_> = commas[call.comma_base..]
-        .iter()
-        .map(|&end| {
-            let range = argument_range(prefix, start, end);
-            start = end + 1;
-            range
-        })
-        .collect();
-    let current_argument = &prefix[argument_range(prefix, start, prefix.len())];
+    let previous_arguments = call.previous_arguments;
+    let current_argument = &prefix[call.last];
     Some(CallSite {
         before_name,
         name,
@@ -669,6 +719,29 @@ pub fn code_before_open_literal(prefix: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_arguments_use_source_offsets_and_skip_nested_delimiters() {
+        let text = "📦. (/* ) */ arr[Row, Col], F('it''s )', 2), //,\n \"Day,)\"); Next();";
+        let (ranges, end) = closed_arguments(text, text.find('(').unwrap()).unwrap();
+        let args: Vec<_> = ranges.into_iter().map(|range| &text[range]).collect();
+        assert_eq!(args, ["arr[Row, Col]", "F('it''s )', 2)", "\"Day,)\""]);
+        assert_eq!(&text[end..], "; Next();");
+        assert_eq!(closed_arguments("(/*ok*/)", 0), Some((vec![], 8)));
+        for broken in [
+            "(",
+            "(,",
+            "(A,)",
+            "(, B)",
+            "(A[1)",
+            "(A])",
+            "(F(A[1))",
+            "(A; Next()",
+            " F()",
+        ] {
+            assert_eq!(closed_arguments(broken, 0), None, "{broken}");
+        }
+    }
 
     #[test]
     fn code_block_scans_keep_full_document_positions_and_literal_boundaries() {

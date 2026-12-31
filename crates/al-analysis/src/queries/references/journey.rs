@@ -419,11 +419,9 @@ fn member_call(
                     == 1;
             valid &= base;
         }
-        for proc in source.procedures(Some(name)) {
+        for (proc, declaration) in source.procedures(Some(name), None) {
             let start = proc.selection_range.start;
-            let arity = al_syntax::find_node_at_position(source.tree, source.text, start)
-                .and_then(|n| outermost_name(n).parent())
-                .and_then(parameter_counts);
+            let arity = declaration.and_then(parameter_counts);
             match arity {
                 Some(range) if range.contains(&count) => {
                     valid &= candidate.replace((uri.clone(), start.into())).is_none();

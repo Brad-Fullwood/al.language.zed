@@ -14,6 +14,7 @@ pub(crate) mod fields;
 pub(crate) mod globals;
 pub(crate) mod members;
 pub(crate) mod type_text;
+pub(crate) mod visibility;
 pub(crate) mod workspace_objects;
 pub(crate) mod xml_doc;
 

@@ -116,7 +116,7 @@ impl SymbolIndex {
             .iter()
             .filter_map(|entry| {
                 let indexed = entry.value();
-                if identities.contains(&indexed.package_key) {
+                if identities.contains(&indexed.package.key) {
                     Some((*entry.key(), Arc::clone(&indexed.arc)))
                 } else {
                     None

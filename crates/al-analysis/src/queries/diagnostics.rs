@@ -2265,6 +2265,7 @@ pub(super) mod tests {
             }],
             is_local: false,
             is_internal: false,
+            is_protected: false,
         };
         ws.symbols.add_entries(&[
             al_symbols::model::SymbolEntry {

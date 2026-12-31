@@ -36,7 +36,7 @@ pub(crate) fn property_completions(
             prefix,
             open_quote,
         } => {
-            let Some((workspace, _)) = index else {
+            let Some((workspace, uri)) = index else {
                 return Ok(None);
             };
             let kind = match keyword.as_str() {
@@ -50,7 +50,9 @@ pub(crate) fn property_completions(
                     kind.base_kind().unwrap_or(kind)
                 }
             };
-            return Ok(Some(objects(workspace, kind, &prefix, open_quote, false)));
+            return Ok(Some(objects(
+                workspace, uri, kind, &prefix, open_quote, false,
+            )));
         }
         CompletionSite::Trigger { frames, subtype } => {
             return Ok(Some(trigger_items(&frames, subtype.as_deref())))
@@ -424,6 +426,7 @@ fn entry(label: &str, kind: CompletionKind, detail: Option<String>) -> Completio
 
 fn objects(
     workspace: &Workspace,
+    uri: &Url,
     kind: ObjectKind,
     prefix: &str,
     open_quote: bool,
@@ -431,8 +434,10 @@ fn objects(
 ) -> Vec<CompletionEntry> {
     // An object list has thousands of entries with the Base Application,
     // and the response says it is complete, so it goes out uncapped.
+    let access = crate::resolution::visibility::PackageAccess::at(workspace, Some(uri));
     matching_object_symbols(workspace, kind, prefix)
         .into_iter()
+        .filter(|object| access.object(object))
         .filter(|object| {
             !role_centers
                 || object.properties.is_empty()
@@ -713,6 +718,7 @@ impl ValueRequest<'_> {
     ) -> Vec<CompletionEntry> {
         objects(
             self.workspace,
+            self.uri,
             kind,
             self.prefix,
             self.open_quote,

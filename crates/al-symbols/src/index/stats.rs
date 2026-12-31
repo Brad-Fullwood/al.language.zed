@@ -1,7 +1,7 @@
 //! Measured memory use of the index.
 
 use super::read_derived_cache;
-use super::{AppPathRecord, IndexedEntry, SymbolIndex};
+use super::{AppPathRecord, IndexedEntry, IndexedPackage, SymbolIndex};
 use crate::model::{ObjectKind, SymbolEntry};
 use std::sync::Arc;
 
@@ -86,16 +86,25 @@ impl SymbolIndex {
                     + entry.value().capacity() * arc_bytes
             })
             .sum::<usize>();
-        lookup_index_bytes += self
-            .all
-            .iter()
-            .map(|entry| {
-                std::mem::size_of::<usize>()
-                    + std::mem::size_of::<IndexedEntry>()
-                    + entry.value().name_key.capacity()
-                    + entry.value().package_key.capacity()
-            })
-            .sum::<usize>();
+        let mut packages = std::collections::HashSet::new();
+        for entry in self.all.iter() {
+            lookup_index_bytes += std::mem::size_of::<usize>()
+                + std::mem::size_of::<IndexedEntry>()
+                + entry.name_key.capacity();
+            let package = &entry.package;
+            if packages.insert(Arc::as_ptr(package)) {
+                lookup_index_bytes += arc_allocation_overhead
+                    + std::mem::size_of::<IndexedPackage>()
+                    + package.key.capacity()
+                    + package.friends.capacity()
+                        * std::mem::size_of::<al_types::app_json::ModuleIdentity>()
+                    + package
+                        .friends
+                        .iter()
+                        .map(|friend| friend.heap_bytes())
+                        .sum::<usize>();
+            }
+        }
         let (sorted_names, _) = read_derived_cache(&self.sorted_names, "sorted_names");
         if let Some(names) = sorted_names.as_ref() {
             lookup_index_bytes += std::mem::size_of::<Vec<String>>()

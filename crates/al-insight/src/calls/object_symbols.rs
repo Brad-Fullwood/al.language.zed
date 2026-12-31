@@ -364,6 +364,7 @@ pub(super) fn extract_method_symbol(
         attributes,
         is_local,
         is_internal: has_method_modifier(proc_node, source, "internal"),
+        is_protected: has_method_modifier(proc_node, source, "protected"),
     })
 }
 

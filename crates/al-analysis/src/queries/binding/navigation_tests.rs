@@ -573,6 +573,7 @@ fn a_field_qualifier_binds_to_the_field_before_a_pseudo_enum_of_its_name() {
         -1,
         "Account Type",
         vec![al_symbols::EnumValueSymbol {
+            is_obsolete: false,
             ordinal: 0,
             name: "Bank Account".to_string(),
         }],

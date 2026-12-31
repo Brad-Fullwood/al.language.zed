@@ -1057,6 +1057,7 @@ codeunit 50101 Writer {
                 return_type: None,
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
                 attributes: vec![al_symbols::AttributeSymbol {
                     name: "IntegrationEvent".into(),
                     arguments: vec![],

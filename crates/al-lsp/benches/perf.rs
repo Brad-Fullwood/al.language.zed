@@ -88,6 +88,7 @@ fn method(
         attributes,
         is_local: false,
         is_internal: false,
+        is_protected: false,
     }
 }
 
@@ -238,10 +239,12 @@ fn make_entries() -> Vec<SymbolEntry> {
             package: "BenchPkg".to_string(),
             enum_values: vec![
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 0,
                     name: "Open".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 1,
                     name: "Closed".to_string(),
                 },

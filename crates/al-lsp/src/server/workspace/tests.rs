@@ -362,6 +362,7 @@ fn missing_symbol_prompt_does_not_promise_a_newer_preview_will_match() {
         version: "2.3-preview".into(),
     };
     let mut package = al_symbols::model::SymbolPackage {
+        internals_visible_to: Vec::new(),
         app_id: dependency.id.clone(),
         name: dependency.name.clone(),
         publisher: dependency.publisher.clone(),
@@ -420,6 +421,7 @@ fn dependency_check_does_not_treat_one_cached_package_as_all_dependencies() {
         },
     ];
     let packages = vec![al_symbols::model::SymbolPackage {
+        internals_visible_to: Vec::new(),
         app_id: "APP-A".into(),
         name: "A".into(),
         publisher: "P".into(),

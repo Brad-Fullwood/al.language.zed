@@ -29,6 +29,13 @@ impl<'a> Function<'a> {
         }
     }
 
+    pub fn requires_arguments(self) -> bool {
+        match self {
+            Self::Compiler(method) => method.parameters.iter().any(|p| !p.is_optional),
+            Self::Documented(function) => function.parameters.iter().any(|p| p.required),
+        }
+    }
+
     pub fn return_type(self) -> Option<&'a str> {
         match self {
             Self::Compiler(m) => m.return_type.as_deref(),

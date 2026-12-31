@@ -142,6 +142,7 @@ fn build_test_index() -> SymbolIndex {
                     attributes: vec![],
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
                 MethodSymbol {
                     name: "SetFilter".to_string(),
@@ -161,6 +162,7 @@ fn build_test_index() -> SymbolIndex {
                     attributes: vec![],
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
             ],
             fields: vec![
@@ -201,6 +203,7 @@ fn build_test_index() -> SymbolIndex {
                 attributes: vec![],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
             ..Default::default()
         },
@@ -211,18 +214,22 @@ fn build_test_index() -> SymbolIndex {
             package: "Base Application".to_string(),
             enum_values: vec![
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 0,
                     name: " ".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 1,
                     name: "Ship".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 2,
                     name: "Invoice".to_string(),
                 },
                 EnumValueSymbol {
+                    is_obsolete: false,
                     ordinal: 3,
                     name: "All".to_string(),
                 },
@@ -1325,6 +1332,7 @@ fn suggest_event_integration_procedure_query() {
                 attributes: vec![],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             },
             al_symbols::MethodSymbol {
                 name: "OnAfterPostSalesDoc".to_string(),
@@ -1340,6 +1348,7 @@ fn suggest_event_integration_procedure_query() {
                 }],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             },
         ],
         ..Default::default()

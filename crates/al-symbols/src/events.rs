@@ -319,6 +319,7 @@ mod tests {
                         }],
                         is_local: false,
                         is_internal: false,
+                        is_protected: false,
                     },
                     MethodSymbol {
                         name: "OnBeforeRelease".to_string(),
@@ -330,6 +331,7 @@ mod tests {
                         }],
                         is_local: false,
                         is_internal: false,
+                        is_protected: false,
                     },
                     MethodSymbol {
                         name: "RegularMethod".to_string(),
@@ -338,6 +340,7 @@ mod tests {
                         attributes: Vec::new(),
                         is_local: false,
                         is_internal: false,
+                        is_protected: false,
                     },
                 ],
                 ..Default::default()
@@ -364,6 +367,7 @@ mod tests {
                     }],
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 }],
                 ..Default::default()
             },
@@ -473,6 +477,7 @@ mod tests {
                     }],
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
                 MethodSymbol {
                     name: "OnUppercaseBusiness".to_string(),
@@ -484,6 +489,7 @@ mod tests {
                     }],
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
                 MethodSymbol {
                     name: "HandleMixedCase".to_string(),
@@ -499,6 +505,7 @@ mod tests {
                     }],
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
             ],
             ..Default::default()

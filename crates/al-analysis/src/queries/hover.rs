@@ -1053,6 +1053,7 @@ mod tests {
                 attributes: vec![],
                 is_local: false,
                 is_internal: false,
+                is_protected: false,
             }],
             fields: vec![al_symbols::FieldSymbol {
                 id: 1,
@@ -1112,6 +1113,7 @@ mod tests {
                     attributes: vec![],
                     is_local: false,
                     is_internal: false,
+                    is_protected: false,
                 },
                 al_symbols::MethodSymbol {
                     name: "SecretLocalMethod".to_string(),
@@ -1120,6 +1122,7 @@ mod tests {
                     attributes: vec![],
                     is_local: true,
                     is_internal: false,
+                    is_protected: false,
                 },
             ],
             ..Default::default()
@@ -1149,10 +1152,12 @@ mod tests {
             package: "MyApp".to_string(),
             enum_values: vec![
                 al_symbols::EnumValueSymbol {
+                    is_obsolete: false,
                     name: "Red".to_string(),
                     ordinal: 0,
                 },
                 al_symbols::EnumValueSymbol {
+                    is_obsolete: false,
                     name: "Green".to_string(),
                     ordinal: 1,
                 },

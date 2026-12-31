@@ -1095,6 +1095,9 @@ fn method_json(
     if is_internal {
         m.insert("IsInternal".into(), json!(true));
     }
+    if mth.is_protected {
+        m.insert("IsProtected".into(), json!(true));
+    }
     if mth.is_local {
         m.insert("IsLocal".into(), json!(true));
     }
