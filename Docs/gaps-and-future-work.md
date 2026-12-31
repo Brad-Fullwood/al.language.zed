@@ -32,7 +32,7 @@ This table records the completion run at `a4e7d5fe` on 29 July 2026 and
 subsequent fixture updates. Its verdicts apply to that run. The live test
 capture and replay results date from 16 December, after v0.5.1. See the
 [Corrections from the review of 12 December 2026](#corrections-from-the-review-of-12-december-2026).
-See [v0.5.4](#release-v054) for current installation results. Earlier results are in
+See [v0.6.0](#release-v060) for current installation results. Earlier results are in
 [Release v0.5.1 and the next candidate](#release-v051-and-the-next-candidate).
 
 | Area | Historical completion evidence | State at the time |
@@ -81,6 +81,21 @@ fixes are in [review-2026-12-12.md](./campaign/findings/review-2026-12-12.md).
 - **Clean release hygiene and publication.** `make release-dryrun` now has 22
   stages and CI on a push has ten jobs. The 13-stage run and the six-job CI
   run above are results for `a4e7d5fe` only.
+
+## Release v0.6.0
+
+[GitHub released v0.6.0](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.6.0)
+at `805bb214` on 31 December 2026. All [10 CI jobs](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/53019793167)
+and [13 release jobs](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/53024936783)
+passed. The macOS CI job needed a second attempt because GitHub had no free
+machine for the first.
+
+On Linux x86_64, the released files replaced the local development copy.
+`al-lsp --check-task-cli` reported matching versions, and Field Journey
+found the assignment, `Validate` call and page action in the release notes'
+example. The editor was not opened with this build. The
+[plugin tests](../plugin/TESTING.md#release-v060-31-december-2026) cover the
+download pin.
 
 ## Release v0.5.4
 
