@@ -616,8 +616,8 @@ pub fn build_verified_app_from_project_with_packages(
     diagnostics.extend(manifest_diagnostics(
         super::resources::declared_files(&app, project_dir).1,
     ));
-    diagnostics.extend(manifest_diagnostics(super::manifest::unsupported_features(
-        &app,
+    diagnostics.extend(manifest_diagnostics(super::manifest::translation_warnings(
+        &app, &objects,
     )));
     timings.semantic_verification_ns = timings
         .semantic_verification_ns

@@ -369,6 +369,94 @@ fn the_translation_file_is_packed_only_when_the_app_asks_for_it() {
     assert!(project.build().names().contains(&translation));
 }
 
+// Source order in the packaged .g.xlf measured with alc 18.1.43.24897.
+#[test]
+fn generate_captions_follows_alc_without_changing_text_data() {
+    let project = Project::new(
+        json!({"features": ["TranslationFile"]}),
+        &[("Probe.al", include_str!("fixtures/GenerateCaptions.al"))],
+    );
+    let generated = "Translations/Test%20App.g.xlf";
+    let data = "TextData/Test%20App.TextData.en-US.xliff";
+    let sources = |package: &Package| {
+        package
+            .text(generated)
+            .split("<source>")
+            .skip(1)
+            .map(|unit| unit.split_once("</source>").unwrap().0.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let base = project.build();
+    assert_eq!(
+        sources(&base),
+        [
+            "Explicit",
+            "First,Second",
+            "Id",
+            "Status",
+            "Custom title",
+            "Run now"
+        ]
+    );
+    project.manifest(json!({"features": ["TranslationFile", "generatecaptions"]}));
+    let built = project.verify();
+    assert!(!built.diagnostics.iter().any(|d| d.code == "ALN0109"));
+    let captions = Package(
+        built
+            .app
+            .unwrap_or_else(|| panic!("{:?}", built.diagnostics))
+            .bytes,
+    );
+    assert_eq!(
+        sources(&captions),
+        [
+            "Probe Table",
+            "Explicit",
+            "First,Second",
+            "Id",
+            "Status",
+            " ,Open,In Progress",
+            "Custom title",
+            "Probe Page",
+            "Tasks",
+            "ExecuteTask",
+            "Run now",
+            "Probe Report",
+            "Probe Query",
+            "Probe Xml",
+        ]
+    );
+    assert_eq!(base.bytes(data), captions.bytes(data));
+    project.manifest(
+        json!({"features": ["TranslationFile", "GenerateCaptions", "GenerateLockedTranslations"]}),
+    );
+    let locked = project.build();
+    let mut expected = sources(&captions);
+    expected.insert(6, "Private title".into());
+    expected.insert(12, "Secret".into());
+    assert_eq!(sources(&locked), expected);
+    assert_eq!(
+        locked.text(generated).matches(r#"translate="no""#).count(),
+        2
+    );
+    assert_eq!(base.bytes(data), locked.bytes(data));
+}
+
+#[test]
+fn generate_captions_keeps_warning_for_unverified_object_kinds() {
+    let project = Project::new(
+        json!({"features": ["TranslationFile", "GenerateCaptions"]}),
+        &[("Probe.al", "table 50100 BaseTable { fields { field(1; Id; Integer) {} } }
+            tableextension 50101 Extra extends BaseTable { fields { field(50100; ExtraField; Integer) {} } }")],
+    );
+    let built = project.verify();
+    assert!(built.app.is_some(), "{:?}", built.diagnostics);
+    assert!(built
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "ALN0109" && d.message.contains("GenerateCaptions")));
+}
+
 #[test]
 fn documentation_comments_equal_alcs() {
     let (native, alc) = fixture();
@@ -742,7 +830,7 @@ fn links_stay_inside_the_project() {
 #[test]
 fn a_feature_the_translation_file_does_not_follow_is_named() {
     let project = Project::new(
-        json!({ "features": ["TranslationFile", "generatecaptions", "NoImplicitWith"] }),
+        json!({ "features": ["TranslationFile", "generatecaptions", "AllTranslationItems", "NoImplicitWith"] }),
         &[("src/A.al", OK_CODEUNIT)],
     );
     let built = project.verify();
@@ -753,7 +841,7 @@ fn a_feature_the_translation_file_does_not_follow_is_named() {
         .filter(|d| d.code == "ALN0109")
         .collect();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].message.contains("'generatecaptions'"));
+    assert!(warnings[0].message.contains("'AllTranslationItems'"));
     assert_eq!(warnings[0].severity, al_emit::VerificationSeverity::Warning);
 }
 

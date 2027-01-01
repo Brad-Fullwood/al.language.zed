@@ -265,13 +265,33 @@ impl AppManifest {
 /// The features of `app` that change alc's translation files and not the ones
 /// this crate writes, each with a warning.
 pub(crate) fn unsupported_features(app: &AppJson) -> Vec<Problem> {
+    // The compiled backend has no source object set to check.
+    translation_warnings(app, &[])
+}
+
+pub(crate) fn translation_warnings(app: &AppJson, objects: &[crate::EmitObject]) -> Vec<Problem> {
     let named = |known: &str| {
         app.features
             .iter()
             .find(|name| name.trim().eq_ignore_ascii_case(known))
     };
-    // These two add entries to the generated translation file.
+    // Keep ALN0109 for object kinds outside the measured GenerateCaptions fixture.
+    use al_symbols::model::ObjectKind;
+    let verified = !objects.is_empty()
+        && objects.iter().all(|object| {
+            matches!(
+                object.entry.kind,
+                ObjectKind::Table
+                    | ObjectKind::Page
+                    | ObjectKind::Report
+                    | ObjectKind::Query
+                    | ObjectKind::XmlPort
+                    | ObjectKind::Enum
+                    | ObjectKind::Codeunit
+            )
+        });
     let with_file = match named("TranslationFile") {
+        Some(_) if verified => ["AllTranslationItems"].as_slice(),
         Some(_) => ["GenerateCaptions", "AllTranslationItems"].as_slice(),
         None => &[],
     };
@@ -283,9 +303,13 @@ pub(crate) fn unsupported_features(app: &AppJson) -> Vec<Problem> {
             path: "features".to_string(),
             kind: ProblemKind::Warning,
             code: "ALN0109",
-            message: format!(
-                "The native build does not apply the feature '{name}'. The translation files in the package differ from the ones alc writes."
-            ),
+            message: if name.trim().eq_ignore_ascii_case("GenerateCaptions") {
+                format!("The native build has not verified '{name}' for every object kind in this project. The generated translation file may differ from alc.")
+            } else {
+                format!(
+                    "The native build does not apply the feature '{name}'. The translation files in the package differ from the ones alc writes."
+                )
+            },
         })
         .collect()
 }
