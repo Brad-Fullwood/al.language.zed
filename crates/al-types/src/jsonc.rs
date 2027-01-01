@@ -9,6 +9,17 @@
 /// meaningful line numbers. After stripping comments the result is passed
 /// through [`strip_trailing_commas`] before being returned.
 pub fn strip_json_comments(input: &str) -> String {
+    normalize(input, false).0
+}
+
+/// Prepare app.json for serde without losing UTF-16 columns. The flag records
+/// comments before or inside the root value, as reported by alc. An unfinished block must still fail JSON parsing.
+pub fn normalize_manifest(input: &str) -> (String, bool) {
+    normalize(input, true)
+}
+
+fn normalize(input: &str, manifest: bool) -> (String, bool) {
+    let mut first_comment = None;
     let mut result = String::with_capacity(input.len());
     let mut in_string = false;
     let mut escape_next = false;
@@ -30,33 +41,40 @@ pub fn strip_json_comments(input: &str) -> String {
             result.push(c);
             continue;
         }
-        if !in_string && c == '/' && chars.peek() == Some(&'/') {
-            for cc in chars.by_ref() {
-                if cc == '\n' {
-                    result.push('\n');
-                    break;
-                }
+        if !in_string && c == '/' && matches!(chars.peek(), Some('/' | '*')) {
+            first_comment.get_or_insert(result.len());
+            let block = chars.next() == Some('*');
+            if manifest {
+                result.push_str("  ");
             }
-            continue;
-        }
-        if !in_string && c == '/' && chars.peek() == Some(&'*') {
-            chars.next();
+            let mut closed = false;
             let mut previous = '\0';
             for cc in chars.by_ref() {
-                if cc == '\n' {
-                    result.push('\n');
+                if cc == '\n' || (manifest && cc == '\r') {
+                    result.push(cc);
+                    if !block {
+                        break;
+                    }
+                } else if manifest {
+                    // Whitespace keeps adjacent tokens (e.g. 1/*...*/2) apart.
+                    result.push_str(if cc.len_utf16() == 2 { "  " } else { " " });
                 }
-                if previous == '*' && cc == '/' {
+                if block && previous == '*' && cc == '/' {
+                    closed = true;
                     break;
                 }
                 previous = cc;
+            }
+            if manifest && block && !closed {
+                return (input.to_owned(), false);
             }
             continue;
         }
         result.push(c);
     }
 
-    strip_trailing_commas(&result)
+    let comments = first_comment.is_some_and(|at| at < result.trim_end().len());
+    (remove_trailing_commas(&result, manifest), comments)
 }
 
 /// Remove trailing commas before `]` or `}` in a JSON string.
@@ -66,6 +84,10 @@ pub fn strip_json_comments(input: &str) -> String {
 /// whitespace) are single-byte ASCII, so multi-byte UTF-8 continuation
 /// bytes (0x80–0xFF) never match these and pass through unaffected.
 pub fn strip_trailing_commas(input: &str) -> String {
+    remove_trailing_commas(input, false)
+}
+
+fn remove_trailing_commas(input: &str, manifest: bool) -> String {
     // Collect bytes and convert at the end to avoid corrupting multi-byte
     // sequences via `bytes[i] as char`.
     let mut result: Vec<u8> = Vec::with_capacity(input.len());
@@ -97,6 +119,18 @@ pub fn strip_trailing_commas(input: &str) -> String {
                 j += 1;
             }
             if j < len && (bytes[j] == b']' || bytes[j] == b'}') {
+                if manifest {
+                    // A trailing comma needs a preceding element. Keep [,] and
+                    // [1,,] invalid and retain columns for subsequent keys.
+                    if matches!(
+                        input[..i].trim_end().as_bytes().last(),
+                        Some(b'[' | b'{' | b',')
+                    ) {
+                        result.push(b);
+                    } else {
+                        result.push(b' ');
+                    }
+                }
                 continue;
             }
         }

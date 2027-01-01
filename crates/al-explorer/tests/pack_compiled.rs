@@ -776,10 +776,16 @@ fn strict_pricing_helpers_and_native_manifest_checks_share_a_project() {
     ] {
         fs::write(&path, manifest.replacen('{', &format!("{{{prefix}"), 1)).unwrap();
         let output = run(root, &native);
-        assert!(!output.status.success());
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["diagnostics"][0]["code"], code, "{report}");
-        assert!(!root.join("native.app").exists());
+        let warning = code == "AL1156";
+        assert_eq!(output.status.success(), warning, "{report}");
+        assert_eq!(root.join("native.app").exists(), warning);
+        if warning {
+            assert_eq!(report["diagnostics"][0]["severity"], "warning");
+            fs::remove_file(root.join("native.app")).unwrap();
+        }
+        // pack-compiled retains its strict JSON input contract.
         let message = failure(
             root,
             &["pack-compiled", "--require-bytecode", "--json"],
