@@ -62,6 +62,10 @@ pub struct LiveArgs {
 #[derive(clap::Args)]
 #[group(skip)]
 pub struct JourneyExport {
+    /// Search one named dependency with complete embedded AL source from the
+    /// selected file's project. Text and JSON only. Ambiguous versions fail.
+    #[arg(long, value_name = "NAME", conflicts_with = "journey_format")]
+    pub include_package: Option<String>,
     /// Include one hop of resolved calls to procedures that write the field
     #[arg(long)]
     pub callers: bool,
@@ -385,7 +389,7 @@ Examples:
     /// Reports static assignment, two-argument Record.Validate, read and
     /// unknown sites. Dynamic targets and runtime flow are outside the scan.
     #[command(
-        after_help = "Example: al-explorer field-journey Dispatch.al 8 18 Card.al --source-dir src --json"
+        after_help = "Example: al-explorer field-journey Dispatch.al 8 18 Card.al --source-dir src --json\n  al-explorer field-journey Client.al 4 13 --include-package \"Journey Tools\" --callers --json"
     )]
     FieldJourney {
         #[command(flatten)]
@@ -649,7 +653,11 @@ Examples:
     InsightStats,
     /// Find unused code (procedures, fields, orphaned subscribers)
     #[command(name = "dead-code")]
-    DeadCode,
+    DeadCode {
+        /// Count callers in one loaded dependency by name. Requires embedded AL source.
+        #[arg(long)]
+        include_package: Option<String>,
+    },
     /// Dependency impact analysis — who consumes this symbol?
     Impact {
         /// Symbol to analyze (e.g., "Customer", "Customer.\"Credit Limit\"", "Sales-Post.PostDocument")
@@ -1128,6 +1136,30 @@ mod clap_wiring_tests {
                 "18",
                 "--source-dir",
                 "App"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dead_code_include_package_is_opt_in() {
+        assert!(matches!(
+            parse(&["dead-code"]).unwrap().command,
+            Commands::DeadCode {
+                include_package: None
+            }
+        ));
+        let cli = parse(&["dead-code", "--include-package", "Dependency Source"]).unwrap();
+        assert!(
+            matches!(cli.command, Commands::DeadCode { include_package: Some(name) } if name == "Dependency Source")
+        );
+        assert!(
+            parse(&[
+                "dead-code",
+                "--include-package",
+                "A",
+                "--include-package",
+                "B"
             ])
             .is_err()
         );

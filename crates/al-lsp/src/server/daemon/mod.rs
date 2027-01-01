@@ -1865,9 +1865,9 @@ dispatch_table! {
             .await
         },
         "deadCode" [] => {
-            let ws = Arc::clone(workspace);
+            let (ws, args) = (Arc::clone(workspace), params.clone());
             offload(id, "deadCode", move || {
-                insight_dispatch::dispatch_dead_code(&ws, id)
+                insight_dispatch::dispatch_dead_code(&ws, id, &args)
             })
             .await
         },

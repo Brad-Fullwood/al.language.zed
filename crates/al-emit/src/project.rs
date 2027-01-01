@@ -2,6 +2,8 @@
 //! entry point that ties the extractor, symbol-reference serializer, manifest
 //! generator, and package writer together. No Microsoft `alc` dependency.
 
+mod report_datasets;
+
 use std::path::{Path, PathBuf};
 
 use super::assemble::{assemble_app, SourceFile};
@@ -269,6 +271,7 @@ pub fn load_external_symbols_from_paths(
 
 fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, EmitError> {
     let mut ext = ExternalSymbols::default();
+    let mut datasets = report_datasets::ReportDatasets::default();
     let mut packages = Vec::with_capacity(package_paths.len());
     for path in package_paths {
         if !path.is_file()
@@ -281,12 +284,16 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
                 path.display()
             )));
         }
-        let package = al_symbols::app_reader::read_app_file(path).map_err(|error| {
-            EmitError::Project(format!(
-                "reading dependency package {}: {error}",
-                path.display()
-            ))
-        })?;
+        let package =
+            al_symbols::app_reader::read_app_file_with_reports(path, |module, name, items| {
+                datasets.report(module, name, items)
+            })
+            .map_err(|error| {
+                EmitError::Project(format!(
+                    "reading dependency package {}: {error}",
+                    path.display()
+                ))
+            })?;
         packages.push(package);
     }
 
@@ -306,6 +313,9 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
             ext.package_versions.insert(app_id, pkg.version.clone());
         }
         for obj in &pkg.objects {
+            if obj.kind == ObjectKind::Enum && obj.is_declared_object() {
+                ext.enum_interfaces.record(&pkg.app_id, obj);
+            }
             ext.object_kinds.insert((obj.kind, obj.name.to_lowercase()));
             // The resolver answers "which app declares this object", for
             // `TargetObject`, `Subtype.ModuleId` and referenced ids. An
@@ -348,6 +358,7 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
                     .or_insert(reference);
             }
             if obj.kind == ObjectKind::Table {
+                datasets.table(&pkg.app_id, &obj.name);
                 table_id_to_name
                     .entry(obj.id)
                     .or_insert_with(|| obj.name.clone());
@@ -404,6 +415,7 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
             }
         }
     }
+    ext.report_dataitems = datasets.finish();
     Ok(ext)
 }
 

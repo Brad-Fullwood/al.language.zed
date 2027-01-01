@@ -4,6 +4,9 @@
 //! and orphaned event subscribers. Returns a list of `UnusedSymbol` entries
 //! with the reason each symbol is considered dead.
 
+mod package;
+pub use package::{dead_code_including_package, PackageDeadCodeError};
+
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -93,8 +96,46 @@ pub struct UnusedSymbol {
 }
 
 pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::WorkspaceQueryError> {
+    collect_unused(workspace, None)
+}
+
+struct Findings<'a> {
+    rows: Vec<UnusedSymbol>,
+    candidates: Option<&'a mut HashMap<super::binding::BindKey, usize>>,
+}
+
+impl Findings<'_> {
+    fn member(&mut self, row: UnusedSymbol, position: impl FnOnce() -> al_syntax::SyntaxPosition) {
+        if let Some(candidates) = self
+            .candidates
+            .as_deref_mut()
+            .filter(|_| row.confidence != Confidence::High)
+        {
+            if let Some(uri) = row
+                .file
+                .as_ref()
+                .and_then(|path| url::Url::from_file_path(path).ok())
+            {
+                let start = position();
+                candidates.insert(
+                    (uri.to_string(), start.line, start.character),
+                    self.rows.len(),
+                );
+            }
+        }
+        self.rows.push(row);
+    }
+}
+
+fn collect_unused(
+    workspace: &Workspace,
+    candidates: Option<&mut HashMap<super::binding::BindKey, usize>>,
+) -> Result<Vec<UnusedSymbol>, super::WorkspaceQueryError> {
     let sources = crate::workspace_sources::snapshot(workspace)?;
-    let mut results = Vec::new();
+    let mut results = Findings {
+        rows: Vec::new(),
+        candidates,
+    };
 
     // The owned, sorted collection keeps borrows stable and output deterministic.
     let mut parsed_files: Vec<crate::workspace_sources::WorkspaceSource> = sources;
@@ -142,67 +183,57 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
     // this small, latency-sensitive request hang indefinitely on Windows even
     // though the same parsed inputs complete immediately in serial. The
     // path-sorted input still makes output deterministic.
-    let per_file_results: Vec<Vec<UnusedSymbol>> = parsed_files
-        .iter()
-        .map(|source| {
-            let file_path = source.path.to_string_lossy();
-            let file_text = source.text.as_str();
-            let mut local = Vec::new();
+    for source in &parsed_files {
+        let file_path = source.path.to_string_lossy();
+        let file_text = source.text.as_str();
 
-            // Per object declaration, not per file: a file may hold several
-            // objects, and walking from the root reported every one of their
-            // unused members under the first object's name.
-            for (object, node) in source.object_nodes() {
-                let obj_info = &object.info;
-                let implemented =
-                    implemented_methods(node, file_text, workspace, &interface_methods);
-                // An interface declares a contract, its procedures have no body to call.
-                if !obj_info.kind.eq_ignore_ascii_case("interface") {
-                    find_unused_procedures(
-                        &file_path,
-                        file_text,
-                        node,
-                        &obj_info.name,
-                        &call_uses,
-                        &implemented,
-                        &mut local,
-                    );
-                }
-
-                let obj_kind_lower = obj_info.kind.to_lowercase();
-                let is_table = al_syntax::language_data::object_type_by_keyword(&obj_kind_lower)
-                    .map(|ot| ot.node_kind == "kw_table")
-                    .unwrap_or(false);
-                if is_table {
-                    find_unused_fields(
-                        &file_path,
-                        file_text,
-                        node,
-                        &obj_info.name,
-                        &all_member_access_names,
-                        reflective_tables.contains(&obj_info.name.identifier_key()),
-                        &mut local,
-                    );
-                }
-
-                find_orphaned_subscribers(
+        // Per object declaration, not per file: a file may hold several
+        // objects, and walking from the root reported every one of their
+        // unused members under the first object's name.
+        for (object, node) in source.object_nodes() {
+            let obj_info = &object.info;
+            let implemented = implemented_methods(node, file_text, workspace, &interface_methods);
+            // An interface declares a contract, its procedures have no body to call.
+            if !obj_info.kind.eq_ignore_ascii_case("interface") {
+                find_unused_procedures(
                     &file_path,
                     file_text,
                     node,
                     &obj_info.name,
-                    &index,
-                    &mut local,
+                    &call_uses,
+                    &implemented,
+                    &mut results,
                 );
             }
-            local
-        })
-        .collect();
 
-    for v in per_file_results {
-        results.extend(v);
+            let obj_kind_lower = obj_info.kind.to_lowercase();
+            let is_table = al_syntax::language_data::object_type_by_keyword(&obj_kind_lower)
+                .map(|ot| ot.node_kind == "kw_table")
+                .unwrap_or(false);
+            if is_table {
+                find_unused_fields(
+                    &file_path,
+                    file_text,
+                    node,
+                    &obj_info.name,
+                    &all_member_access_names,
+                    reflective_tables.contains(&obj_info.name.identifier_key()),
+                    &mut results,
+                );
+            }
+
+            find_orphaned_subscribers(
+                &file_path,
+                file_text,
+                node,
+                &obj_info.name,
+                &index,
+                &mut results.rows,
+            );
+        }
     }
 
-    Ok(results)
+    Ok(results.rows)
 }
 
 /// Who calls what, collected once over the workspace.
@@ -593,7 +624,7 @@ fn find_unused_procedures(
     object_name: &str,
     call_uses: &CallUses,
     implemented: &std::collections::HashSet<String>,
-    results: &mut Vec<UnusedSymbol>,
+    results: &mut Findings<'_>,
 ) {
     let source = file_text.as_bytes();
     let mut procs = Vec::new();
@@ -609,7 +640,7 @@ fn find_unused_procedures(
         None
     };
 
-    for (proc_name, is_event, line, is_local) in &procs {
+    for (proc_name, is_event, line, is_local, name_node) in &procs {
         // Skip event publishers — they're entry points
         if *is_event {
             continue;
@@ -641,16 +672,19 @@ fn find_unused_procedures(
                     ),
                 )
             };
-            results.push(UnusedSymbol {
-                kind: UnusedKind::Procedure,
-                name: proc_name.clone(),
-                object: object_name.to_string(),
-                file: Some(file_path.to_string()),
-                line: Some(*line),
-                reason: UnusedReason::ZeroReferences,
-                confidence,
-                note,
-            });
+            results.member(
+                UnusedSymbol {
+                    kind: UnusedKind::Procedure,
+                    name: proc_name.clone(),
+                    object: object_name.to_string(),
+                    file: Some(file_path.to_string()),
+                    line: Some(*line),
+                    reason: UnusedReason::ZeroReferences,
+                    confidence,
+                    note,
+                },
+                || al_syntax::ts_range_to_syntax(&name_node.range(), source).start,
+            );
         }
     }
 }
@@ -710,10 +744,10 @@ fn implemented_methods(
     methods
 }
 
-fn collect_procedures(
-    root: tree_sitter::Node,
+fn collect_procedures<'tree>(
+    root: tree_sitter::Node<'tree>,
     source: &[u8],
-    procs: &mut Vec<(String, bool, u32, bool)>,
+    procs: &mut Vec<(String, bool, u32, bool, tree_sitter::Node<'tree>)>,
 ) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -737,7 +771,7 @@ fn collect_procedures(
                     // from apps named in `internalsVisibleTo`.
                     let is_local = node_has_local_modifier(node, source);
 
-                    procs.push((name, is_event, line, is_local));
+                    procs.push((name, is_event, line, is_local, name_node));
                 }
             }
             // Do not recurse into procedure body
@@ -790,13 +824,13 @@ fn find_unused_fields(
     object_name: &str,
     all_member_access_names: &std::collections::HashSet<String>,
     reached_by_record_ref: bool,
-    results: &mut Vec<UnusedSymbol>,
+    results: &mut Findings<'_>,
 ) {
     let fields = collect_table_fields(object, file_text);
     let local_primary_names = al_syntax::collect_primary_expression_names_under(object, file_text);
     let key_fields = key_field_names(object, file_text);
 
-    for (field_name, line) in &fields {
+    for (field_name, line, start) in &fields {
         let field_key = field_name.identifier_key();
         // A field in a `key(...)` is used by the table's sorting and filtering.
         let referenced = all_member_access_names.contains(&field_key)
@@ -826,16 +860,19 @@ fn find_unused_fields(
                         .to_string(),
                 )
             };
-            results.push(UnusedSymbol {
-                kind: UnusedKind::Field,
-                name: field_name.clone(),
-                object: object_name.to_string(),
-                file: Some(file_path.to_string()),
-                line: Some(*line),
-                reason,
-                confidence,
-                note: Some(note),
-            });
+            results.member(
+                UnusedSymbol {
+                    kind: UnusedKind::Field,
+                    name: field_name.clone(),
+                    object: object_name.to_string(),
+                    file: Some(file_path.to_string()),
+                    line: Some(*line),
+                    reason,
+                    confidence,
+                    note: Some(note),
+                },
+                || *start,
+            );
         }
     }
 }
@@ -1014,13 +1051,23 @@ fn key_field_names(object: tree_sitter::Node<'_>, text: &str) -> std::collection
     names
 }
 
-fn collect_table_fields(object: tree_sitter::Node<'_>, text: &str) -> Vec<(String, u32)> {
-    fn collect(symbols: &[al_syntax::SyntaxDocumentSymbol], fields: &mut Vec<(String, u32)>) {
+fn collect_table_fields(
+    object: tree_sitter::Node<'_>,
+    text: &str,
+) -> Vec<(String, u32, al_syntax::SyntaxPosition)> {
+    fn collect(
+        symbols: &[al_syntax::SyntaxDocumentSymbol],
+        fields: &mut Vec<(String, u32, al_syntax::SyntaxPosition)>,
+    ) {
         for symbol in symbols {
             if symbol.kind == al_syntax::SyntaxSymbolKind::Field
                 && symbol.detail.as_deref() == Some("field")
             {
-                fields.push((symbol.name.clone(), symbol.range.start.line + 1));
+                fields.push((
+                    symbol.name.clone(),
+                    symbol.range.start.line + 1,
+                    symbol.selection_range.start,
+                ));
             }
             if let Some(children) = symbol.children.as_deref() {
                 collect(children, fields);
@@ -2323,7 +2370,7 @@ page 50110 Probe
         let parsed = parser.parse(text);
         assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
         let fields = collect_table_fields(parsed.tree.root_node(), text);
-        let names: Vec<_> = fields.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<_> = fields.iter().map(|(n, ..)| n.as_str()).collect();
         assert_eq!(names, vec!["Real", "AlsoReal"]);
     }
 

@@ -8,7 +8,7 @@ use thiserror::Error;
 use zip::ZipArchive;
 
 use super::manifest::{self, NavxManifest};
-use super::model::{SymbolPackage, SymbolReferenceJson};
+use super::model::{DataItemJson, SymbolPackage, SymbolReferenceJson};
 
 const NAVX_MAGIC: &[u8; 4] = b"NAVX";
 
@@ -72,7 +72,7 @@ pub fn read_app_bytes(data: &[u8]) -> Result<SymbolPackage, AppReaderError> {
     let zip_offset = find_zip_offset(data).unwrap_or(0);
 
     let cursor = Cursor::new(&data[zip_offset..]);
-    read_archive(ZipArchive::new(cursor)?)
+    read_archive(ZipArchive::new(cursor)?, &mut |_, _, _| {})
 }
 
 /// Refuse an archive whose central directory is larger than the entry limit,
@@ -192,6 +192,15 @@ pub(crate) fn check_archive_directory<R: Read + Seek>(reader: &mut R) -> std::io
 }
 
 pub fn read_app_file(path: &std::path::Path) -> Result<SymbolPackage, AppReaderError> {
+    read_app_file_with_reports(path, |_, _, _| {})
+}
+
+/// Visit base report datasets before normalization flattens them to table names.
+/// The visitor receives the declaring module, report name and root data items.
+pub fn read_app_file_with_reports(
+    path: &std::path::Path,
+    mut visit: impl FnMut(&str, &str, &[DataItemJson]),
+) -> Result<SymbolPackage, AppReaderError> {
     let file_size = std::fs::metadata(path)?.len();
     if file_size > MAX_APP_FILE_SIZE {
         return Err(AppReaderError::TooLarge(file_size));
@@ -207,7 +216,7 @@ pub fn read_app_file(path: &std::path::Path) -> Result<SymbolPackage, AppReaderE
     }
     file.rewind()?;
     reject_oversized_file(&mut file, file_size)?;
-    read_archive(ZipArchive::new(file)?)
+    read_archive(ZipArchive::new(file)?, &mut visit)
 }
 
 /// Parse a standalone `SymbolReference.json` payload into the same normalized
@@ -228,6 +237,7 @@ pub fn read_symbol_reference_bytes(
 
 fn read_archive<R: Read + Seek>(
     mut archive: ZipArchive<R>,
+    visit: &mut impl FnMut(&str, &str, &[DataItemJson]),
 ) -> Result<SymbolPackage, AppReaderError> {
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(AppReaderError::TooManyEntries(archive.len()));
@@ -240,7 +250,9 @@ fn read_archive<R: Read + Seek>(
     let manifest = read_named_manifest(&mut archive, manifest_name)?;
     let mut reference = read_symbol_reference(&mut archive, symbol_reference_name)?;
     let internals_visible_to = std::mem::take(&mut reference.internals_visible_to);
-    let objects = reference.into_entries(&manifest.name);
+    let objects = reference.into_entries_with_reports(&manifest.name, |name, items| {
+        visit(&manifest.app_id, name, items)
+    });
     Ok(SymbolPackage {
         app_id: manifest.app_id,
         name: manifest.name,

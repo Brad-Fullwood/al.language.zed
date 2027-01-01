@@ -770,7 +770,9 @@ pub(crate) struct ObjectJson {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct DataItemJson {
+pub struct DataItemJson {
+    #[serde(alias = "Name", default)]
+    pub name: String,
     #[serde(alias = "RelatedTable", default)]
     pub related_table: String,
     #[serde(alias = "DataItems", default)]
@@ -778,6 +780,14 @@ pub(crate) struct DataItemJson {
 }
 
 impl DataItemJson {
+    /// The declaring module (when qualified) and the AL table name.
+    pub fn table_reference(&self) -> (Option<String>, &str) {
+        (
+            target_app_id(&self.related_table),
+            without_target_app_id(&self.related_table),
+        )
+    }
+
     fn collect_tables(self, tables: &mut Vec<String>) {
         if !self.related_table.is_empty() {
             tables.push(strip_target_app_id(self.related_table));
@@ -1089,6 +1099,14 @@ pub(crate) struct EnumValueJson {
 
 impl SymbolReferenceJson {
     pub fn into_entries(self, package_name: &str) -> Vec<SymbolEntry> {
+        self.into_entries_with_reports(package_name, |_, _| {})
+    }
+
+    pub(crate) fn into_entries_with_reports(
+        self,
+        package_name: &str,
+        mut visit: impl FnMut(&str, &[DataItemJson]),
+    ) -> Vec<SymbolEntry> {
         let mut entries = Vec::new();
         // Option-enum candidates and real enum names are accumulated across
         // *all* namespace levels: synthetic pseudo-enums must be suppressed by
@@ -1127,6 +1145,9 @@ impl SymbolReferenceJson {
         }
 
         for (namespace, current) in levels {
+            for report in &current.reports {
+                visit(&report.name, &report.data_items);
+            }
             current.collect_entries_at_level(
                 package_name,
                 &namespace,

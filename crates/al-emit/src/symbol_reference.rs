@@ -116,6 +116,9 @@ pub struct ExternalSymbols {
     pub field_types: std::collections::HashMap<(String, String), String>,
     /// (table name, field name) → field number.
     pub field_ids: std::collections::HashMap<(String, String), i32>,
+    /// Dataset anchors of unambiguous dependency reports.
+    pub(crate) report_dataitems: BaseDataItems,
+    pub(crate) enum_interfaces: DependencyEnumInterfaces,
     /// Page name → its SourceTable name.
     pub page_source_tables: std::collections::HashMap<String, String>,
     /// `(kind, lowercase object name)` for binding checks that must distinguish
@@ -252,6 +255,7 @@ pub fn build_symbol_reference_with_internals(
     // SourceExpression types. Seeded from referenced apps; project tables override.
     let mut field_types = external.field_types.clone();
     let mut field_ids = external.field_ids.clone();
+    let mut pages = std::collections::HashMap::new();
     // page name → its SourceTable, so page extensions can resolve added-field
     // types. Seeded from referenced apps; project pages override.
     let mut page_source_tables = external.page_source_tables.clone();
@@ -276,6 +280,7 @@ pub fn build_symbol_reference_with_internals(
             }
         }
         if o.entry.kind == ObjectKind::Page {
+            pages.insert(o.entry.id, o);
             if let Some(st) = o
                 .entry
                 .properties
@@ -310,9 +315,12 @@ pub fn build_symbol_reference_with_internals(
         meta,
         field_types: &field_types,
         field_ids: &field_ids,
+        pages: &pages,
         page_source_tables: &page_source_tables,
         report_dataitems: &report_dataitems,
+        dependency_dataitems: &external.report_dataitems,
         enum_interfaces: &enum_interfaces,
+        dependency_interfaces: &external.enum_interfaces,
     };
 
     let namespaces = namespace_tree(objects);
@@ -417,13 +425,14 @@ type FieldTypes = std::collections::HashMap<(String, String), String>;
 
 /// A dataitem of a base report: its table, the dataitem around it and how many
 /// dataitems enclose it.
-struct BaseDataItem {
-    table: String,
-    owner: Option<String>,
-    depth: usize,
+#[derive(Clone)]
+pub(crate) struct BaseDataItem {
+    pub(crate) table: String,
+    pub(crate) owner: Option<String>,
+    pub(crate) depth: usize,
 }
 
-type BaseDataItems = std::collections::HashMap<(String, String), BaseDataItem>;
+pub(crate) type BaseDataItems = std::collections::HashMap<(String, String), BaseDataItem>;
 
 /// The lookups every symbol-reference emitter needs, threaded as one reference.
 struct SymbolRefCtx<'a> {
@@ -431,9 +440,12 @@ struct SymbolRefCtx<'a> {
     meta: &'a SymbolRefMeta,
     field_types: &'a FieldTypes,
     field_ids: &'a std::collections::HashMap<(String, String), i32>,
+    pages: &'a std::collections::HashMap<i32, &'a EmitObject>,
     page_source_tables: &'a std::collections::HashMap<String, String>,
     report_dataitems: &'a BaseDataItems,
+    dependency_dataitems: &'a BaseDataItems,
     enum_interfaces: &'a std::collections::HashMap<String, Vec<String>>,
+    dependency_interfaces: &'a DependencyEnumInterfaces,
 }
 
 /// The auto-generated strong-name `PublicKeyToken` alc assigns to an inline
@@ -456,6 +468,22 @@ pub(super) fn metadata_name(name: &str) -> String {
                 '_'
             }
         })
+        .collect()
+}
+
+fn page_source_table(page: &EmitObject) -> String {
+    page.entry
+        .properties
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("SourceTable"))
+        .map(|p| p.value.unquote_identifier().into_owned())
+        .unwrap_or_default()
+}
+
+fn local_types(e: &SymbolEntry) -> LocalTypes {
+    e.variables
+        .iter()
+        .map(|v| (v.name.to_lowercase(), v.type_name.clone()))
         .collect()
 }
 
@@ -489,11 +517,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         m.insert(key.into(), json!(value));
     }
 
-    let locals: LocalTypes = e
-        .variables
-        .iter()
-        .map(|v| (v.name.to_lowercase(), v.type_name.clone()))
-        .collect();
+    let locals = local_types(e);
 
     // alc records an object's globals under `Variables` whatever the object
     // kind, ahead of the kind's own sections: a report writes
@@ -513,14 +537,14 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
     }
 
     let add_in_token = control_addin_public_key_token(app_name);
+    let base_page = e
+        .extends
+        .as_deref()
+        .and_then(|page| lookup(resolver, ObjectKind::Page, &page.unquote_identifier()));
     let base_controls = ControlCtx {
         object_id: e.id,
         // An extension's `actionref` names an action of its own or of the base page.
-        base_object_id: e
-            .extends
-            .as_deref()
-            .and_then(|page| lookup(resolver, ObjectKind::Page, &page.unquote_identifier()))
-            .map_or(e.id, |page| page.id),
+        base_object_id: base_page.map_or(e.id, |page| page.id),
         own_actions: &declared_actions(obj),
         add_in_token: &add_in_token,
         source_table: "",
@@ -531,12 +555,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
     };
 
     if e.kind == ObjectKind::Page {
-        let source_table = e
-            .properties
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case("SourceTable"))
-            .map(|p| p.value.unquote_identifier().into_owned())
-            .unwrap_or_default();
+        let source_table = page_source_table(obj);
         insert_controls(
             &mut m,
             obj,
@@ -560,6 +579,23 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             .and_then(|t| page_source_tables.get(&t.unquote_identifier().to_lowercase()))
             .cloned()
             .unwrap_or_default();
+        // Referenced apps supply a page id and source table, but no control definitions.
+        let page = base_page
+            .filter(|p| e.kind == ObjectKind::PageExtension && p.module_id.is_none())
+            .and_then(|p| ctx.pages.get(&p.id).copied());
+        let page_table = page.map(page_source_table).unwrap_or_default();
+        let page_locals = page.map(|p| local_types(&p.entry)).unwrap_or_default();
+        let page_actions = page.map(declared_actions).unwrap_or_default();
+        let layout = page.map(|p| BaseLayout {
+            controls: &p.page_controls,
+            ctx: ControlCtx {
+                object_id: p.entry.id,
+                source_table: &page_table,
+                locals: &page_locals,
+                own_actions: &page_actions,
+                ..base_controls
+            },
+        });
         let ctx = ControlCtx {
             source_table: &base_table,
             // alc forces every field added by a page customization non-editable in
@@ -572,7 +608,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             Value::Array(
                 obj.control_changes
                     .iter()
-                    .map(|change| control_change_json(change, &ctx))
+                    .map(|change| layout_change_json(change, &ctx, layout.as_ref()))
                     .collect(),
             ),
         );
@@ -677,17 +713,26 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         // Added dataitems (recursive) and the flattened added columns, resolved
         // against the base report's dataitem tables.
         let base_report = e.extends.as_deref().unwrap_or("").to_lowercase();
+        let external_report = lookup(resolver, ObjectKind::Report, &base_report)
+            .is_some_and(|reference| reference.module_id.is_some());
+        let report_dataitems = if external_report {
+            ctx.dependency_dataitems
+        } else {
+            *report_dataitems
+        };
         let dataitems: Vec<Value> = obj
             .dataset_changes
             .iter()
             .flat_map(|dc| {
                 let anchor = report_dataitems.get(&(base_report.clone(), dc.anchor.to_lowercase()));
-                let depth = anchor.map_or(0, |item| item.depth);
+
                 // `addafter` and `addbefore` put the dataitem next to the anchor.
-                let (owner, depth) = if matches!(dc.kind.as_str(), "addbefore" | "addafter") {
-                    (anchor.and_then(|item| item.owner.as_deref()), depth)
-                } else {
-                    (Some(dc.anchor.as_str()), depth + 1)
+                let (owner, depth) = match anchor {
+                    Some(item) if matches!(dc.kind.as_str(), "addbefore" | "addafter") => {
+                        (item.owner.as_deref(), item.depth)
+                    }
+                    Some(item) => (Some(dc.anchor.as_str()), item.depth + 1),
+                    None => (None, 0),
                 };
                 dc.dataitems.iter().map(move |item| (item, owner, depth))
             })
@@ -708,6 +753,12 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         for dc in &obj.dataset_changes {
             let table = report_dataitems
                 .get(&(base_report.clone(), dc.anchor.to_lowercase()))
+                // A local table can shadow the dependency in the merged field map.
+                .filter(|item| {
+                    !external_report
+                        || lookup(resolver, ObjectKind::Table, &item.table)
+                            .is_some_and(|table| table.module_id.is_some())
+                })
                 .map(|item| item.table.to_lowercase())
                 .unwrap_or_default();
             for QueryColumn { name, source, .. } in &dc.columns {
@@ -736,7 +787,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
                     .get(i)
                     .map(|p| p.as_slice())
                     .unwrap_or(&[]);
-                enum_value_json(v, props, &interfaces, resolver)
+                enum_value_json(v, props, interfaces, resolver)
             })
             .collect();
         m.insert("Values".into(), Value::Array(values));
@@ -918,25 +969,70 @@ fn split_unquoted(text: &str, separator: char) -> Vec<&str> {
     .collect()
 }
 
-/// The interfaces of an enum, or of the enum an extension extends. `None` when
-/// that enum is in another app, whose symbols do not carry the list here.
-fn implemented_interfaces(e: &SymbolEntry, ctx: &SymbolRefCtx<'_>) -> Option<Vec<String>> {
-    match &e.extends {
-        Some(base) => ctx
-            .enum_interfaces
-            .get(&base.unquote_identifier().to_lowercase())
-            .cloned(),
-        None => Some(e.implements.clone()),
+/// The resolver keeps the first matching dependency. For positional enum
+/// slots we must also know whether another declaration made that name ambiguous.
+#[derive(Clone, Default)]
+pub(crate) struct DependencyEnumInterfaces {
+    by_name: std::collections::HashMap<String, Option<EnumDeclaration>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct EnumDeclaration {
+    module: String,
+    id: i32,
+    interfaces: Vec<String>,
+}
+
+impl DependencyEnumInterfaces {
+    pub(crate) fn record(&mut self, module: &str, entry: &SymbolEntry) {
+        let declaration = EnumDeclaration {
+            module: module.to_owned(),
+            id: entry.id,
+            interfaces: entry.implements.clone(),
+        };
+        for key in std::iter::once(entry.name.to_lowercase())
+            .chain(qualified_key(&entry.namespace, &entry.name))
+        {
+            self.by_name
+                .entry(key)
+                .and_modify(|existing| {
+                    if existing.as_ref() != Some(&declaration) {
+                        *existing = None;
+                    }
+                })
+                .or_insert_with(|| Some(declaration.clone()));
+        }
+    }
+
+    fn resolve(&self, name: &str, target: &ObjectRef) -> Option<&[String]> {
+        let declaration = self.by_name.get(name)?.as_ref()?;
+        (target.module_id.as_ref()? == &declaration.module
+            && target.id == declaration.id
+            && !declaration.interfaces.is_empty())
+        .then_some(declaration.interfaces.as_slice())
+    }
+}
+
+/// A missing or ambiguous dependency order keeps the original assignment order.
+fn implemented_interfaces<'a>(
+    e: &'a SymbolEntry,
+    ctx: &'a SymbolRefCtx<'_>,
+) -> Option<&'a [String]> {
+    let Some(base) = &e.extends else {
+        return Some(&e.implements);
+    };
+    let name = base.unquote_identifier().to_lowercase();
+    let target = lookup(ctx.resolver, ObjectKind::Enum, &name)?;
+    if target.module_id.is_some() {
+        ctx.dependency_interfaces.resolve(&name, target)
+    } else {
+        ctx.enum_interfaces.get(&name).map(Vec::as_slice)
     }
 }
 
 /// `IA = "Impl A", IB = "Impl B"` as alc writes it: the codeunit id for each
 /// interface of the enum in declaration order, 0 for one that is not named.
-fn implementation_ids(
-    value: &str,
-    interfaces: &Option<Vec<String>>,
-    resolver: &Resolver,
-) -> String {
+fn implementation_ids(value: &str, interfaces: Option<&[String]>, resolver: &Resolver) -> String {
     let key = |name: &str| {
         split_unquoted(name, '.')
             .last()
@@ -1644,10 +1740,45 @@ fn change_kind(keyword: &str) -> i32 {
     }
 }
 
+struct BaseLayout<'a> {
+    controls: &'a [PageControl],
+    ctx: ControlCtx<'a>,
+}
+
+fn find_control<'a>(controls: &'a [PageControl], name: &str) -> Option<&'a PageControl> {
+    controls.iter().find_map(|control| {
+        if control.name.eq_ignore_ascii_case(name) {
+            Some(control)
+        } else {
+            find_control(&control.children, name)
+        }
+    })
+}
+
 fn control_change_json(ch: &ControlChange, ctx: &ControlCtx<'_>) -> Value {
-    let controls: Vec<Value> = ch.controls.iter().map(|c| control_json(c, ctx)).collect();
+    layout_change_json(ch, ctx, None)
+}
+
+fn layout_change_json(
+    ch: &ControlChange,
+    ctx: &ControlCtx<'_>,
+    layout: Option<&BaseLayout<'_>>,
+) -> Value {
+    let mut controls: Vec<Value> = ch.controls.iter().map(|c| control_json(c, ctx)).collect();
+    let mut anchor = &ch.anchor;
+    if let Some(base) = layout {
+        if let Some(control) = find_control(base.controls, anchor) {
+            anchor = &control.name;
+        }
+        // A move publishes the original subtree with the base page's IDs and field types.
+        for name in &ch.moved_names {
+            if let Some(control) = find_control(base.controls, name) {
+                controls.push(control_json(control, &base.ctx));
+            }
+        }
+    }
     let mut m = Map::new();
-    m.insert("Anchor".into(), json!(ch.anchor));
+    m.insert("Anchor".into(), json!(anchor));
     m.insert("ChangeKind".into(), json!(change_kind(&ch.kind)));
     if !ch.properties.is_empty() {
         m.insert(
@@ -2071,7 +2202,7 @@ fn insert_properties(
 fn enum_value_json(
     v: &EnumValueSymbol,
     properties: &[PropertyValue],
-    interfaces: &Option<Vec<String>>,
+    interfaces: Option<&[String]>,
     resolver: &Resolver,
 ) -> Value {
     let mut m = Map::new();
@@ -2145,7 +2276,7 @@ fn object_property_json(p: &PropertyValue, object: &SymbolEntry, ctx: &SymbolRef
         let interfaces = implemented_interfaces(object, ctx);
         return json!({
             "Name": p.name,
-            "Value": implementation_ids(&p.value, &interfaces, resolver),
+            "Value": implementation_ids(&p.value, interfaces, resolver),
         });
     }
     if p.name.eq_ignore_ascii_case("ODataKeyFields") {

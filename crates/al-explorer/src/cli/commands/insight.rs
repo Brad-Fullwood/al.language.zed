@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use super::{
-    connect_local, list_rows, print_json, report_error, request_checked, run_classified_report,
-    run_command, terminal_lines, terminal_text, text_field,
+    connect_local, list_rows, print_json, report_error, request_checked, run_command,
+    run_scoped_classified_report, terminal_lines, terminal_text, text_field,
 };
 
 pub fn cmd_trace(event: &str, depth: usize, tree: bool, json: bool) -> ExitCode {
@@ -219,9 +219,10 @@ pub(crate) fn dead_code_exit_code(result: &serde_json::Value) -> ExitCode {
     }
 }
 
-pub fn cmd_dead_code(json: bool) -> ExitCode {
-    run_classified_report(
+pub fn cmd_dead_code(include_package: Option<&str>, json: bool) -> ExitCode {
+    run_scoped_classified_report(
         "deadCode",
+        include_package.map(|name| serde_json::json!({"includePackage": name})),
         "confidence",
         json,
         |result| {

@@ -264,6 +264,97 @@ table 50101 Ledger { fields { field(1; Id; Integer) {} } }"#;
 }
 
 #[test]
+fn al0133_complex_arguments_respect_runtime_and_receiver() {
+    // alc 18.1.43.24897, runtime 15 vs 16. Only the two by-value
+    // Record <-> RecordRef conversions become legal at runtime 16.
+    let source = r#"codeunit 50100 Probe
+{
+    procedure CheckTypes()
+    var
+        Obj: JsonObject;
+        Token: JsonToken;
+        Entry: Record Ledger;
+        Ref: RecordRef;
+        Items: List of [Integer];
+        Words: List of [Text];
+        Own: Codeunit Probe;
+        Other: Codeunit Peer;
+        N: Integer;
+    begin
+        TakeObj(Token);
+        TakeVar(Token);
+        TakeVar(N);
+        TakeNumber(Obj);
+        TakeItems(Words);
+        TakeRef(Entry);
+        TakeRecord(Ref);
+        ChangeRef(Entry);
+        Own.TakeObj(Token);
+        Other.TakeObj(Token);
+        TakeObj(Obj);
+        TakeVar(Obj);
+        TakeItems(Items);
+        Pick(Token);
+        Pick(Obj);
+    end;
+
+    procedure TakeObj(Item: JsonObject) begin end;
+    local procedure TakeVar(var Item: JsonObject) begin end;
+    local procedure TakeNumber(var Item: Integer) begin end;
+    local procedure TakeItems(Item: List of [Integer]) begin end;
+    local procedure TakeRef(Item: RecordRef) begin end;
+    local procedure TakeRecord(Item: Record Ledger) begin end;
+    local procedure ChangeRef(var Item: RecordRef) begin end;
+    local procedure Pick(Item: JsonObject) begin end;
+    local procedure Pick(Item: JsonToken) begin end;
+}
+table 50101 Ledger { fields { field(1; Id; Integer) {} } }
+codeunit 50102 Peer { procedure TakeObj(Item: JsonToken) begin end; }"#;
+    for (runtime, expected) in [
+        ("15.0", vec![15, 16, 17, 18, 19, 20, 21, 22, 23]),
+        ("16.0", vec![15, 16, 17, 18, 19, 22, 23]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = APP_JSON_ALONE.replace("15.0", runtime);
+        write_project(dir.path(), &manifest, &[("Test.al", source)]);
+        let built = build_verified_app_from_project(dir.path(), "13.0.0.0", "2026-01-01T00:00:00Z")
+            .unwrap();
+        let mut errors = Vec::new();
+        for d in &built.diagnostics {
+            if d.severity == al_emit::VerificationSeverity::Error {
+                assert_eq!(d.code, "AL0133", "{d:?}");
+                errors.push(d.line);
+            }
+        }
+        errors.sort_unstable();
+        assert_eq!(errors, expected, "{runtime}: {:?}", built.diagnostics);
+    }
+}
+
+#[test]
+fn al0133_does_not_guess_missing_argument_types() {
+    let source = r#"codeunit 50100 Probe
+{
+    procedure CheckTypes()
+    var
+        MissingEntry: Record UnknownTable;
+        UnknownValue: Variant;
+    begin
+        TakeObj(MissingEntry);
+        TakeObj(UnknownValue);
+        TakeObj(UnknownName);
+    end;
+    local procedure TakeObj(Item: JsonObject) begin end;
+}"#;
+    let codes = codes_for_with_manifest(APP_JSON_ALONE, &[("Test.al", source)]);
+    assert_reports(&codes, "AL0185");
+    assert_silent(&codes, "AL0133");
+    let incomplete = codes_for_with_manifest(APP_JSON, &[("Test.al", source)]);
+    assert_reports(&incomplete, "ALN2005");
+    assert_silent(&incomplete, "AL0133");
+}
+
+#[test]
 fn temporal_assignments_and_calls_distinguish_a_variable_from_time() {
     // alc 18.1.43.24897 reports exactly the last four statements. The
     // parentheses call the system function even with a local named Time.

@@ -36,7 +36,7 @@ pub fn references_including_package(
         position,
         SearchScope::Workspace { scope_locals: true },
         al_project::cancel::cancelled,
-        |name, visit| visit_package(workspace, package, name, visit),
+        |name, visit| visit_package(workspace, package, &[name], visit).map(|_| ()),
         |site| {
             let range = site.range;
             if (include_declaration || !site.declaration)
@@ -58,12 +58,14 @@ pub fn references_including_package(
     Ok(locations)
 }
 
-fn visit_package(
+/// Return whether any original source was available, even if the name
+/// prefilter ruled out every file.
+pub(in crate::queries) fn visit_package(
     workspace: &Workspace,
     package: &str,
-    name: &str,
+    names: &[&str],
     visit: &mut FileVisitor<'_>,
-) -> Result<(), PackageReferenceError> {
+) -> Result<bool, PackageReferenceError> {
     let symbols = &workspace.symbols;
     let entries = symbols.search_in_package(package, "");
     let mut paths = entries
@@ -85,7 +87,8 @@ fn visit_package(
             objects.entry(source).or_insert(entry);
         }
     }
-    let filter = crate::queries::identifier_prefilter(workspace, name);
+    let filter = crate::queries::identifier_set_prefilter(workspace, names);
+    let mut available = false;
     let defines = index.preprocessor_symbols();
     for (source, text) in index.extract_all_sources()? {
         if al_project::cancel::cancelled() {
@@ -97,7 +100,9 @@ fn visit_package(
         if filter
             .as_ref()
             .is_some_and(|f| !f.is_match(text.as_bytes()))
+            || names.is_empty()
         {
+            available = true;
             continue;
         }
         let file = virtual_file::get_or_create_with_availability(entry, Some(&path))?;
@@ -107,10 +112,11 @@ fn visit_package(
         let Ok(uri) = Url::from_file_path(file.path) else {
             continue;
         };
+        available = true;
         let parsed = al_syntax::AlParser::parse_quick_with_symbols(&text, &defines);
         visit(&uri, &text, &parsed.tree)?;
     }
-    Ok(())
+    Ok(available)
 }
 
 #[cfg(test)]

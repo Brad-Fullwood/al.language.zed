@@ -275,7 +275,7 @@ pub(super) fn builtin_date2dwy(args: &[Value]) -> Eval {
 }
 
 /// `CalcDate(formula[, date])` for the invariant date formula language:
-/// terms such as `+1D`, `-2W`, `3M`, `1Q`, `1Y`, and `CD`/`CW`/`CM`/`CQ`/`CY`
+/// terms such as `WD2` (next Tuesday), `+1D`, `-2W`, `3M`, `1Q`, `1Y`, and `CD`/`CW`/`CM`/`CQ`/`CY`
 /// for the end of the current period (`-CM` for its start), applied left to
 /// right (`<CM+1D>` is the first of next month). Without `date`, today.
 pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
@@ -326,10 +326,8 @@ pub(super) fn evaluate_formula(text: &str) -> Result<Value, Eval> {
     Ok(Value::DateFormula(formula))
 }
 
-/// A formula Business Central refuses
-/// gives its catchable error. A formula it accepts that this parser does not
-/// follow, the unit `WD` or a number after the unit (`D10`, `W3`), is a local
-/// runtime gap (checks-A5.md round 4, D8).
+/// Keep unverified terms (e.g. 1WD, CWD, D10 and W3) distinct from
+/// catchable Business Central errors (checks-A5.md round 4, D8).
 fn formula_error(formula: &str, error: DateFormulaError, evaluating: bool) -> Eval {
     let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
     // The CalcDate check D8-8 uses LF. Evaluate(DateFormula) captures
@@ -439,7 +437,21 @@ fn calc_date_terms(formula: &str, base: Option<i64>) -> Result<i64, DateFormulaE
         };
         index += 1;
         if unit == 'W' && chars.get(index) == Some(&'D') {
-            return Err(DateFormulaError::Unsupported("the unit WD"));
+            index += 1;
+            // System.CalcDate example 2: -WD2 on Tuesday 1996-05-21
+            // selects the previous Tuesday, never the reference day.
+            let Some(weekday @ 1..=7) = chars.get(index).and_then(|c| c.to_digit(10)) else {
+                return Err(DateFormulaError::Unsupported("the unit WD"));
+            };
+            index += 1;
+            if !missing_number || !matches!(chars.get(index), None | Some('+' | '-')) {
+                return Err(DateFormulaError::Unsupported("the unit WD"));
+            }
+            if base.is_some() {
+                let distance = sign * (i64::from(weekday) - weekday_of(date));
+                date += sign * (1 + (distance - 1).rem_euclid(7));
+            }
+            continue;
         }
         if chars.get(index).is_some_and(char::is_ascii_digit) {
             return Err(DateFormulaError::Unsupported("a number after the unit"));
@@ -516,6 +528,41 @@ mod tests {
 
     use crate::interpreter::dispatch::routing::dispatch_call;
     use crate::interpreter::dispatch::test_support::{ctx, ok};
+
+    #[test]
+    fn calcdate_selects_strictly_next_or_previous_weekday() {
+        use crate::interpreter::value::al_days_from_ymd as date;
+        let tuesday = date(1996, 5, 21);
+        for (formula, base, expected) in [
+            ("<-WD2>", tuesday, date(1996, 5, 14)),
+            ("<WD2>", tuesday, date(1996, 5, 28)),
+            ("<+WD7>", date(2026, 11, 25), date(2026, 11, 29)),
+            ("<-WD6>", date(2026, 3, 1), date(2026, 2, 28)),
+            ("WD1", date(2023, 12, 31), date(2024, 1, 1)),
+            ("<-WD7>", date(2024, 1, 1), date(2023, 12, 31)),
+            ("<CM+WD5-1D>", date(2024, 2, 1), date(2024, 2, 29)),
+            ("<CW>", date(2026, 11, 25), date(2026, 11, 29)),
+            ("<1M>", date(2026, 1, 31), date(2026, 2, 28)),
+        ] {
+            assert!(calc_date_terms(formula, None).is_ok(), "{formula}");
+            assert_eq!(
+                calc_date_terms(formula, Some(base)).ok(),
+                Some(expected),
+                "{formula}"
+            );
+        }
+        for formula in ["1WD", "CWD", "WD0", "WD8", "WD12", "1WD2", "D10", "W3"] {
+            for base in [None, Some(tuesday)] {
+                assert!(
+                    matches!(
+                        calc_date_terms(formula, base),
+                        Err(DateFormulaError::Unsupported(_))
+                    ),
+                    "{formula}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn date_builtins_round_trip() {

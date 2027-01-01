@@ -658,3 +658,183 @@ fn qualified_reference_resolves_the_dependency_object_of_the_same_name() {
     );
     assert_eq!(subtype(2)["Id"], 50100, "{parameters:#}");
 }
+
+#[test]
+fn page_extension_moves_copy_base_controls_in_source_order() {
+    // ControlChanges from alc 18.1.43.24897. The group keeps its original subtree,
+    // even though the preceding move targets that group.
+    let objects = extract_objects(include_str!("testdata/page_moves.al"), "Moves.al");
+    let doc = build_symbol_reference(&objects, &min_app_meta(), &Default::default());
+    let groups = &doc["Pages"][0]["Controls"][0]["Controls"];
+    let fields = &groups[0]["Controls"];
+    assert_eq!(fields[0]["Id"], 353819756);
+    assert_eq!(fields[0]["TypeDefinition"]["Name"], "Decimal");
+    assert_eq!(fields[0]["Properties"][1]["Value"], "Amount");
+    assert_eq!(groups[1]["Controls"][0]["Id"], 1386944361);
+    let changes = &doc["PageExtensions"][0]["ControlChanges"];
+    assert_eq!(
+        changes[0],
+        serde_json::json!({
+            "Anchor": "OtherGroup", "ChangeKind": 5, "Controls": [fields[1], fields[0]]
+        })
+    );
+    assert_eq!(
+        changes[1],
+        serde_json::json!({
+            "Anchor": "Details", "ChangeKind": 8, "Controls": [groups[1]]
+        })
+    );
+    assert_eq!(changes[2]["Anchor"], "ThirdValue");
+    assert_eq!(changes[3]["Anchor"], "Content");
+    assert_eq!(changes[3]["Controls"][0]["Id"], 255177226);
+}
+
+#[test]
+fn page_extension_moves_leave_unknown_external_controls_unresolved() {
+    let mut external = ExternalSymbols::default();
+    external.resolver.insert(
+        (ObjectKind::Page, "remote".into()),
+        ObjectRef {
+            id: 42,
+            name: "Remote".into(),
+            namespace: String::new(),
+            module_id: Some("437dbf0e-84ff-417a-965d-ed2bb9650972".into()),
+        },
+    );
+    let objects = extract_objects(
+        r#"page 50100 Unrelated { layout { area(Content) { group(Details) {} } } }
+           pageextension 50101 PE extends Remote { layout { movefirst(content; details) } }"#,
+        "Remote.al",
+    );
+    let doc = build_symbol_reference(&objects, &min_app_meta(), &external);
+    assert_eq!(
+        doc["PageExtensions"][0]["ControlChanges"],
+        serde_json::json!([
+            { "Anchor": "content", "ChangeKind": 5 }
+        ])
+    );
+}
+
+const ENUM_EXTENSION: &str = r#"enumextension 50150 MoreKinds extends "Ordered Kind"
+{
+    value(50150; Both) { Implementation = IAlpha = AlphaImpl, IZed = ZedImpl; }
+    value(50151; Partial) { Implementation = IAlpha = AlphaImpl; }
+}"#;
+
+// alc 18.1.43.24897, two apps. The extension lists assignments in reverse
+// order, then omits the first slot despite the base having a default for it.
+#[test]
+fn enum_extension_uses_dependency_slots_only_for_an_unambiguous_target() {
+    let entries = al_symbols::app_reader::read_symbol_reference_bytes(
+        br#"{"EnumTypes":[{"Id":50100,"Name":"Ordered Kind","ImplementedInterfaces":["IZed","IAlpha"]}],
+             "Codeunits":[{"Id":50101,"Name":"ZedImpl"},{"Id":50102,"Name":"AlphaImpl"}]}"#,
+        "EnumBase",
+    )
+    .unwrap();
+    let objects = extract_objects(ENUM_EXTENSION, "Ext.al");
+    let values = |external: &ExternalSymbols| {
+        let doc = build_symbol_reference(&objects, &min_app_meta(), external);
+        let values = &doc["EnumExtensionTypes"][0]["Values"];
+        [0, 1].map(|i| {
+            values[i]["Properties"][0]["Value"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    let mut external = ExternalSymbols::default();
+    let module = "85000000-1000-4000-8000-000000000001";
+    for entry in &entries {
+        external.resolver.insert(
+            (entry.kind, entry.name.to_lowercase()),
+            ObjectRef {
+                id: entry.id,
+                name: entry.name.clone(),
+                module_id: Some(module.into()),
+                ..Default::default()
+            },
+        );
+    }
+    let base = entries.iter().find(|e| e.kind == ObjectKind::Enum).unwrap();
+    assert_eq!(values(&external), ["50102,50101", "50102"]);
+    external.enum_interfaces.record(module, base);
+    assert_eq!(values(&external), ["50101,50102", "0,50102"]);
+    external
+        .enum_interfaces
+        .record("85000000-1000-4000-8000-000000000002", base);
+    assert_eq!(values(&external), ["50102,50101", "50102"]);
+}
+
+#[test]
+fn enum_default_and_unknown_implementations_keep_distinct_slots() {
+    let objects = extract_objects(
+        r#"codeunit 50101 ZedImpl implements IZed { }
+        codeunit 50102 AlphaImpl implements IAlpha { }
+        enum 50100 "Ordered Kind" implements IZed, IAlpha
+        {
+            DefaultImplementation = IAlpha = AlphaImpl, IZed = ZedImpl;
+            UnknownValueImplementation = IAlpha = AlphaImpl;
+            value(0; Original) { }
+        }"#,
+        "Base.al",
+    );
+    let doc = build_symbol_reference(&objects, &min_app_meta(), &ExternalSymbols::default());
+    let properties = &doc["EnumTypes"][0]["Properties"];
+    assert_eq!(properties[0]["Name"], "DefaultImplementation");
+    assert_eq!(properties[0]["Value"], "50101,50102");
+    assert_eq!(properties[1]["Name"], "UnknownValueImplementation");
+    assert_eq!(properties[1]["Value"], "0,50102");
+}
+
+#[test]
+fn enum_extension_reads_interface_order_from_packaged_base() {
+    let base = tempfile::tempdir().unwrap();
+    let extension = tempfile::tempdir().unwrap();
+    std::fs::write(
+        base.path().join("app.json"),
+        r#"{"id":"85000000-1000-4000-8000-000000000001","name":"EnumBase",
+            "publisher":"Probe","version":"1.0.0.0","platform":"29.0.0.0",
+            "runtime":"18.0","idRanges":[{"from":50100,"to":50149}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.path().join("Base.al"),
+        r#"interface IZed { }
+        interface IAlpha { }
+        codeunit 50101 ZedImpl implements IZed { }
+        codeunit 50102 AlphaImpl implements IAlpha { }
+        enum 50100 "Ordered Kind" implements IZed, IAlpha
+        {
+            Extensible = true;
+            DefaultImplementation = IAlpha = AlphaImpl, IZed = ZedImpl;
+            UnknownValueImplementation = IAlpha = AlphaImpl;
+            value(0; Original) { }
+        }"#,
+    )
+    .unwrap();
+    let build = |dir: &std::path::Path| {
+        crate::build_app_from_project(dir, "18.1.43.24897", "2027-01-01T00:00:00Z").unwrap()
+    };
+    let dependency = build(base.path());
+    let packages = extension.path().join(".alpackages");
+    std::fs::create_dir(&packages).unwrap();
+    std::fs::write(packages.join(dependency.file_name), dependency.bytes).unwrap();
+    std::fs::write(
+        extension.path().join("app.json"),
+        r#"{"id":"85000000-1000-4000-8000-000000000002","name":"EnumExt",
+            "publisher":"Probe","version":"1.0.0.0","platform":"29.0.0.0",
+            "runtime":"18.0","idRanges":[{"from":50150,"to":50199}],
+            "dependencies":[{"id":"85000000-1000-4000-8000-000000000001",
+                "name":"EnumBase","publisher":"Probe","version":"1.0.0.0"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(extension.path().join("Ext.al"), ENUM_EXTENSION).unwrap();
+    let built = build(extension.path());
+    let bytes =
+        al_symbols::app_inspect::read_app_entry(&built.bytes, "SymbolReference.json").unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let doc: Value = serde_json::from_str(al_types::regular_file::strip_utf8_bom(text)).unwrap();
+    let values = &doc["EnumExtensionTypes"][0]["Values"];
+    assert_eq!(values[0]["Properties"][0]["Value"], "50101,50102");
+    assert_eq!(values[1]["Properties"][0]["Value"], "0,50102");
+}

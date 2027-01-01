@@ -5,7 +5,7 @@
 //! map, FlowField formulas, typed field defaults and lengths. [`TableRef`]
 //! says which store a record variable reads and writes: a plain `Record "X"`
 //! shares the one store keyed by table name; a `Record "X" temporary` gets
-//! its own store keyed by the owning variable's handle.
+//! its own store until Copy(..., true) binds it to another store.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -119,12 +119,12 @@ fn key_for(table_name: &str) -> String {
 /// A plain `Record "X"` shares one store per table, the way every AL variable
 /// over a physical table sees the same rows. A `Record "X" temporary` does
 /// not: its rows live in the variable, isolated from the physical table and
-/// from every other temporary variable, so its store is keyed per variable.
+/// from other temporary variables unless Copy explicitly shares the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TableRef {
     /// Declared table name. Loads the workspace table definition.
     pub name: String,
-    /// The owning variable's view handle, for a `temporary` declaration.
+    /// The original view handle identifying the temporary store, even after rebinding.
     pub temp_owner: Option<u64>,
 }
 
@@ -210,6 +210,12 @@ fn evaluate_init_values(
     Ok(values)
 }
 
+// Resolve once: a later rebind of the original variable must leave existing
+// aliases on the old rows. Following a chain of handles would move them too.
+pub(super) fn temporary_owner(ctx: &DispatchCtx, handle: u64) -> u64 {
+    ctx.temporary_owners.get(&handle).copied().unwrap_or(handle)
+}
+
 /// Resolve the record variable named `recv` to its `(TableRef, handle)` pair,
 /// allocating a fresh per-variable view handle on first use and writing it
 /// back onto the variable's `RecordValue`. Returns `None` when `recv` is not a
@@ -240,7 +246,7 @@ pub(crate) fn record_binding(
     };
     let table = TableRef {
         name: table_name,
-        temp_owner: temporary.then_some(handle),
+        temp_owner: temporary.then(|| temporary_owner(ctx, handle)),
     };
     Some((table, handle))
 }
@@ -266,7 +272,7 @@ pub(crate) fn fork_record_for_by_value(ctx: &mut DispatchCtx, rv: &mut RecordVal
     };
     let caller_table = TableRef {
         name: rv.table_name.clone(),
-        temp_owner: rv.temporary.then_some(caller_handle),
+        temp_owner: rv.temporary.then(|| temporary_owner(ctx, caller_handle)),
     };
     let key = caller_table.key();
     ctx.next_record_handle += 1;

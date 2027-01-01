@@ -23,7 +23,14 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
     Time, DateTime, Duration, Guid, Option, Enum, Record).
   - AL0126, AL0135, AL0133 and AL0130: a call to a procedure of the project with too few
     arguments, no overload for the argument count, an argument of the wrong type, or a `var`
-    argument that is not a variable.
+    argument that is not a variable. For a single known signature, AL0133 also checks
+    complex arguments such as JSON variables and typed lists. For local overloads
+    with known by-value scalar conversions, AL0133 reports when no candidate of
+    the right arity accepts the arguments. AL0196 covers a narrow tie between
+    two viable overloads with reversed numeric parameter types and identical
+    argument expressions that exactly match one of those types. The verifier accepts
+    conversions between Record and RecordRef by value from runtime 16. The same
+    conversion is invalid for a `var` parameter.
   - AL0137, AL0139, AL0173, and AL0118 or AL0873 for `continue`: `break` or `continue` outside a
     loop, `exit` with a value in a procedure without a return type, `not` on a type that is not
     Boolean or a number, and `continue` before runtime 15.
@@ -33,9 +40,9 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   and the result says that the project's symbols are incomplete.
 - An expression whose type is not known gives no diagnostic: a field reached through a
   `with` or a misread `for Rec.Field := ...` header, a member of a package object, a platform
-  function outside the list in `crates/al-emit/src/binding.rs`, and a value of a complex type such
-  as a JsonObject or a codeunit. Names inside a table extension are not checked, because the base
-  table's globals are in scope there. Overload resolution, implicit conversions of complex types,
+  function outside the list in `crates/al-emit/src/binding.rs`, or an argument whose object
+  type is unresolved. Names inside a table extension are not checked, because the base
+  table's globals are in scope there. General overload resolution, other complex conversions,
   path-sensitive control flow and analyzer rules are left to `alc`. A clean native build does not
   prove that `alc` accepts the project.
 - The corpus test `crates/al-emit/tests/corpus_native_checks.rs` runs the body checks over the
@@ -59,9 +66,12 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
 - Workspace diagnostics provide native syntax results for all indexed files and
   semantic bridge diagnostics for open documents. Semantic analysis of every
   unopened file is not enabled by default.
-- References and dead-code analysis scan workspace files only. They do not
-  inspect source embedded in dependency packages. Call graphs cannot inspect
-  call sites inside a dependency package that embeds no source.
+- The CLI can search one dependency with `--include-package <name>` on
+  `references`, `dead-code` and `field-journey`. All three default to local source.
+  Field Journey requires a single matching package with complete embedded AL
+  source. Package results support text and JSON only. Dynamic `RecordRef.Field`
+  lookups remain local. Editor Field Journey, rename and highlights stay within
+  the workspace. Generated outlines cannot establish uses or call sites.
 - Package navigation distinguishes workspace source, extractable embedded source,
   generated public-API outlines, and identity-only metadata. Generated outlines
   are not original package source, and extraction failures are reported as the
@@ -70,7 +80,10 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
 ## Native test runtime
 
 - Local execution supports pure logic, a bounded workspace-record subset, table
-  triggers and procedures, and workspace event subscribers. Transactions,
+  triggers and procedures, and workspace event subscribers. In the local interpreter,
+  `Destination.Copy(Source, true)` shares rows between temporary records of the same
+  table while keeping filters and cursors independent. The server replay fixture
+  covers ordinary `Copy` only. Transactions,
   permissions, locking, `RecordRef`/`FieldRef`, package-only table schemas, manual
   event subscriptions, UI, HTTP, reports, sessions, and other platform behavior
   route to `liveBc`, where they are skipped unless live execution is enabled. A timed-out method can still finish on BC.
@@ -95,13 +108,13 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   unsupported instead of guessing. The interpreter cannot call an empty
   interface or handle enum implementations, arrays of interfaces or the `is` operator.
   The test router sends tests that call through an interface to Business Central.
-- Record marks belong to one variable. Copy and TransferFields support one
-  argument on the same persistent table. Sharing temporary records and
-  mapping fields across different tables are reported as unsupported.
+- Record marks belong to one variable. `Copy` requires the same table and
+  accepts an optional Boolean. Setting it to true requires two temporary records.
+  `TransferFields` supports one argument on the same persistent table only.
 - AL the local runtime does not implement fails the test with a message that starts
   `Not supported by the local runtime:`, and `asserterror` does not catch it. This covers a
-  JSONPath step the runtime does not follow, the `CalcDate` unit `WD` and a number after the unit
-  (`<D10>`, `<W3>`), a TableRelation check the runtime cannot make, a Dictionary key type it does
+  JSONPath step the runtime does not follow, `CalcDate` terms such as `<1WD>`, `<CWD>`,
+  `<D10>` and `<W3>`, a TableRelation check the runtime cannot make, a Dictionary key type it does
   not support, a call to an object or procedure the workspace does not declare, and an enum no
   workspace object declares. A date formula Business Central refuses (`<CX>`, `<1X>`) raises its
   catchable error.
@@ -160,13 +173,16 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   both. Builds use `alc` by default when the toolchain is found, so the limits below apply to the
   native fallback and to `al.useOfficialCompiler: false`. `pack-native --validate` compares the
   native package of a project with the one `alc` writes and names the differences. Known ones:
-  - A base page control that an extension moves (`movefirst`, `moveafter` and the like) has no
-    definition in the change. `alc` copies the moved control from the base page.
-  - An anchor that names a base page area or group is written in the spelling of the source, `alc`
-    writes the spelling of the base object.
-  - An extension of an enum in another app, and a column or data item that a report extension adds
-    to a report in another app, miss values `alc` reads from the base object: the order of the
-    implementations, the type of the column, the owner and depth of the data item.
+  - Page extension layout moves copy controls in the requested order and resolve
+    anchor spelling when the base page is in the project. For external pages
+    without control definitions, the emitter keeps the source anchor spelling
+    and omits unresolved controls. This support does not cover action moves.
+  - Enum extensions use the declared interface order of an unambiguous dependency
+    enum, including zeroes for missing implementations. Missing or ambiguous
+    base metadata leaves implementations in source order.
+  - Report extensions use dependency symbols for column types and data item nesting.
+    Duplicate report or data item names prevent anchor resolution. Ambiguous table names
+    prevent field type inference.
   - The control add-in type of another app has no public key token.
   - The source files are in name order. `alc` writes them in the order the folder returns.
   - `alc` writes a permission set with documentation twice in `DocComments.xml`, native once.
@@ -204,6 +220,9 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
 
 ## Translation and generated assets
 
+- XLIFF refresh refuses to compare foreign source markup or placeholders
+  without an unprefixed `equiv-text`. A namespaced attribute with the same
+  local name cannot supply the placeholder text.
 - XLIFF suggestions use exact and fuzzy translation-memory matches followed by
   symbol-name suggestions. No machine-translation provider is bundled.
 - Full grammar generation requires an installed Microsoft AL extension and the

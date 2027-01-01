@@ -71,11 +71,28 @@ const GAP_TESTS: &str = r#"codeunit 50311 "Gap Tests"
         asserterror I := "Not In Workspace"::High.AsInteger();
     end;
 
-    procedure WeekdayUnit()
+    procedure WeekdayUnit(): Date
     var
-        D: Date;
+        F: DateFormula;
     begin
-        asserterror D := CalcDate('<WD2>', DMY2Date(25, 11, 2026));
+        if not Evaluate(F, '<wd2>') then
+            exit(0D);
+        exit(CalcDate(F, DMY2Date(25, 11, 2026)));
+    end;
+
+    procedure InvalidWeekdayTerm(): Boolean
+    var
+        F: DateFormula;
+    begin
+        asserterror Evaluate(F, '<WD2+1X>');
+        exit(Evaluate(F, '<WD2+1X>'));
+    end;
+
+    procedure UnsupportedWeekday()
+    var
+        F: DateFormula;
+    begin
+        asserterror Evaluate(F, '<CWD>');
     end;
 
     procedure NumberAfterUnit()
@@ -151,7 +168,7 @@ fn run_gap(proc: &str) -> Eval {
 
 /// Each site raises the tagged error through `asserterror`. The depth limit
 /// is a gap: Business Central completes 600 calls and stops near 993 (D7).
-/// The CalcDate formulas work on the server (D8-2, D8-1, D8-6).
+/// The CalcDate formulas work on the server (D8-1, D8-6).
 #[test]
 fn asserterror_does_not_catch_a_local_runtime_gap() {
     let sites = [
@@ -159,7 +176,7 @@ fn asserterror_does_not_catch_a_local_runtime_gap() {
         "MissingObject",
         "MissingProcedure",
         "UndeclaredEnum",
-        "WeekdayUnit",
+        "UnsupportedWeekday",
         "NumberAfterUnit",
         "CurrentWeekday",
         "JsonSlice",
@@ -195,4 +212,12 @@ fn asserterror_catches_a_date_formula_bc_refuses() {
          or Y.\nC, meaning current time unit based on date, can be specified as a prefix to the \
          time unit."
     );
+}
+
+#[test]
+fn calcdate_weekday_evaluate_writes_back_and_invalid_terms_are_catchable() {
+    use crate::interpreter::dispatch::test_support::ok;
+    let expected = crate::interpreter::value::al_days_from_ymd(2026, 12, 1);
+    assert_eq!(ok(run_gap("WeekdayUnit")), Value::Date(expected));
+    assert_eq!(ok(run_gap("InvalidWeekdayTerm")), Value::Boolean(false));
 }

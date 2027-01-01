@@ -60,6 +60,10 @@ Compatibility depends heavily on the shape and identifiers in `SymbolReference.j
   `Hash.Combine` (`((h<<5)+h+(h>>27))^h2`) and the system-codeunit positive-range adjustment.
 - `serde_json` is configured with `preserve_order` so `Map` keeps insertion order and reproduces
   `alc`'s key ordering.
+- Page extension layout moves preserve the base page's control IDs, field types,
+  source expressions and nested controls in the requested order. The emitter
+  resolves anchors against pages in the project. When an external page supplies
+  no control definitions, the move retains its anchor and omits unresolved controls.
 - A focused golden fixture checks serialized `SymbolReference.json` bytes. The differential fixture
   compares parsed JSON values because archive metadata and output ordering are not a general
   byte-for-byte package contract. The benchmark harness additionally compares complete entry sets,
@@ -170,7 +174,7 @@ remain `null`. Native diagnostics preserve both endpoints.
 | `ALN2101`–`ALN2106` | Unsupported permission object type, invalid permission flags, unresolved permission target, a missing local interface member, forbidden page-customization ToolTip, or a duplicate locally added page control. |
 | `ALN2005` | Information: a name or member that a dependency not loaded at the version `app.json` asks for could declare. The build is written. |
 | `ALN2203`, `ALN2204`, `ALN2209`, `ALN2210` | Warnings on code `alc` accepts: a procedure with a return type and no `exit(value)`, a bare `exit` in such a procedure, an unknown call in a page, and a conditional `exit(value)` with no unconditional return. |
-| `AL0121`, `AL0122`, `AL0123`, `AL0126`, `AL0130`, `AL0133`, `AL0134`, `AL0135`, `AL0137`, `AL0139`, `AL0155`, `AL0173`, `AL0185`, `AL0873` | Body checks with the code and message `alc` prints: duplicate return value, local or global names, conversions `alc` refuses, a missing argument, a `var` argument that is not a variable, an argument of the wrong type, an unknown type, no overload for the argument count, `break` outside a loop, `exit` with a value in a procedure without a return type, `not` on a wrong type, an unknown object, and `continue` before runtime 15. Errors. |
+| `AL0121`, `AL0122`, `AL0123`, `AL0126`, `AL0130`, `AL0133`, `AL0134`, `AL0135`, `AL0137`, `AL0139`, `AL0155`, `AL0173`, `AL0185`, `AL0196`, `AL0873` | Body checks with the code and message `alc` prints: duplicate return value, local or global names, conversions `alc` refuses, a missing argument, a `var` argument that is not a variable, an argument of the wrong type, an unknown type, no overload for the argument count, `break` outside a loop, `exit` with a value in a procedure without a return type, `not` on a wrong type, an unknown object, an ambiguous local call with identical numeric arguments and reversed parameter types, and `continue` before runtime 15. Errors. |
 | `ALN2301` | An `[EventSubscriber]` with a parameter that the locally declared publisher does not declare. Parameters match by name, so a subscriber may declare fewer. |
 | `ALN2405` | An unknown field property. |
 | `AL0118`, `AL0132` | Tree-based name and member binding (`crates/al-emit/src/binding.rs`), with the code and message text `alc` prints. `AL0118`: a bare name or bare call that no local, parameter, global, procedure, implicit variable, builtin or table field resolves. `AL0132`: a member of a `Record` variable (or `Rec`/`xRec`) that the table and its table extensions do not declare, quoted or not. Both are errors: the build fails and no `.app` is written. The editor publishes the same pass as native diagnostics without the bridge. |

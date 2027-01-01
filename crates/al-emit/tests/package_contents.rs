@@ -756,3 +756,43 @@ fn a_feature_the_translation_file_does_not_follow_is_named() {
     assert!(warnings[0].message.contains("'generatecaptions'"));
     assert_eq!(warnings[0].severity, al_emit::VerificationSeverity::Warning);
 }
+
+// Measured with alc 18.1.43.24897. The live differential also consumes these files.
+#[test]
+fn report_extension_resolves_dependency_anchors() {
+    let base = Project::new(
+        json!({"name":"Report Base"}),
+        &[(
+            "Base.al",
+            include_str!("fixtures/report_dependency/Base.al"),
+        )],
+    );
+    let extension = Project::new(
+        json!({
+            "id":"20000000-1111-2222-3333-123456789abc",
+            "name":"Report Extension",
+            "dependencies":[{
+                "id":"10000000-1111-2222-3333-123456789abc",
+                "name":"Report Base","publisher":"Test Publisher","version":"1.0.0.0"
+            }]
+        }),
+        &[(
+            "Extension.al",
+            include_str!("fixtures/report_dependency/Extension.al"),
+        )],
+    );
+    let missing = extension.verify();
+    assert!(missing.app.is_none());
+    assert!(missing.diagnostics.iter().any(|d| d.code == "ALN1007"));
+
+    extension.write(".alpackages/base.app", &base.build().0);
+    let symbols = extension.build().symbols();
+    let report = &symbols["ReportExtensions"][0];
+    assert_eq!(report["Columns"][0]["TypeDefinition"]["Name"], "Decimal");
+    assert_eq!(report["Columns"][1]["TypeDefinition"]["Name"], "Code[20]");
+    let items = &report["DataItems"];
+    assert_eq!(items[0]["OwningDataItemName"], "Header");
+    assert_eq!(items[0]["Indentation"], 1);
+    assert_eq!(items[1]["OwningDataItemName"], "Detail");
+    assert_eq!(items[1]["Indentation"], 2);
+}
