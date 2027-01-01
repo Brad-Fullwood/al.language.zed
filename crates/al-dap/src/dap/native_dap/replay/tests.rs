@@ -438,7 +438,7 @@ fn snappoint_event_lines_are_zero_based() {
 }
 
 #[test]
-fn breakpoints_in_snapshot_sources_map_back_by_file_name() {
+fn breakpoints_in_snapshot_sources_map_back_by_registered_path() {
     let mut p = Probe::new();
     let path = "/cache/snapshot-sources/z/CodeUnit%50000.al";
     let m = p.req(
@@ -450,6 +450,20 @@ fn breakpoints_in_snapshot_sources_map_back_by_file_name() {
     assert_eq!(b[0]["id"], 268_439_397);
     assert_eq!(b[1]["verified"], false);
     assert_eq!(b[1]["id"], 0);
+}
+
+#[test]
+fn generated_dependency_breakpoints_require_the_registered_path() {
+    let mut p = Probe::new();
+    let path = "/packages/App A/Probe.al";
+    p.s.files.insert((ObjectType::CodeUnit, 50000), path.into());
+    for (source, expected) in [(path, true), ("/packages/App B/Probe.al", false)] {
+        let m = p.req(
+            "setBreakpoints",
+            json!({"source": {"path": source}, "breakpoints": [{"line": 12}]}),
+        );
+        assert_eq!(m[0]["body"]["breakpoints"][0]["verified"], expected);
+    }
 }
 
 #[test]
@@ -1329,14 +1343,19 @@ async fn a_host_breakpoint_uses_the_source_of_the_archive_that_replays() {
 
         let source = adapter_source(&launch, "Page%42.al").unwrap();
         assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
-        for other in earlier.iter().chain([&by_zip_name]) {
+        let nested = source.with_file_name("nested/Page%42.al");
+        let alias = source.with_file_name("Page%042.al");
+        for other in earlier.iter().chain([&by_zip_name, &nested, &alias]) {
             let r = send(
                 &st,
                 "setBreakpoints",
                 json!({"source": {"path": other}, "breakpoints": [{"line": 3}]}),
             )
             .await;
-            assert_eq!(r[0]["body"]["breakpoints"][0]["verified"], false);
+            let row = &r[0]["body"]["breakpoints"][0];
+            assert_eq!(row["verified"], false, "{other:?}");
+            assert_eq!(row["source"]["path"], json!(other));
+            assert!(row["message"].as_str().unwrap().contains("Cannot resolve"));
         }
         assert_eq!(
             set_host_breakpoint(&st, &launch, &bp(true)).await,
@@ -1598,6 +1617,18 @@ fn a_stop_in_the_second_object_of_a_file_shows_its_file_line() {
     }
     // `x := 1` is file line 5, `y := 2` is file line 13.
     assert_eq!(lines, vec![(json!(5), json!(5)), (json!(13), json!(13))]);
+}
+
+#[test]
+fn a_shared_file_without_a_line_resolver_never_picks_an_arbitrary_object() {
+    let mut s = two_objects_session();
+    // Each possible first entry in the map would verify one of these lines.
+    let body = s.set_breakpoints(SNAP_FILE, &[5, 13], &no_resolve);
+    for row in body["breakpoints"].as_array().unwrap() {
+        assert_eq!(row["verified"], false);
+        assert_eq!(row["id"], 0);
+        assert!(row["message"].as_str().unwrap().contains("unique object"));
+    }
 }
 
 #[test]
