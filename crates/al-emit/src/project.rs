@@ -2,6 +2,7 @@
 //! entry point that ties the extractor, symbol-reference serializer, manifest
 //! generator, and package writer together. No Microsoft `alc` dependency.
 
+pub(crate) mod dependency_pages;
 mod report_datasets;
 
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ use super::manifest::AppManifest;
 use super::package::{random_package_guid, EmitError};
 use super::symbol_extract::{extract_objects_from_tree, EmitObject};
 use super::symbol_reference::{
-    build_symbol_reference_with_internals, field_type_text, id_key, qualified_key, version_key,
-    ExternalSymbols, ObjectRef, SymbolRefMeta,
+    build_project_symbols, field_type_text, id_key, qualified_key, version_key, ExternalSymbols,
+    ObjectRef, SymbolRefMeta,
 };
 use super::verification::{
     manifest_diagnostics, verify_artifact, verify_project_objects, VerificationDiagnostic,
@@ -46,7 +47,9 @@ static EXTERNAL_CACHE: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ExternalCacheKey(Vec<(PathBuf, u128, u64)>);
+struct ExternalCacheKey(Vec<PackageStamp>);
+
+type PackageStamp = (PathBuf, u128, u64);
 
 /// Fingerprint the selected dependency `.app` files by ordered
 /// (path, mtime, size). Any package change or priority-order change invalidates
@@ -198,7 +201,7 @@ pub fn load_external_symbols_from_paths(
     if let Some(cached) = external_cache().get(&fp) {
         return Ok(std::sync::Arc::clone(cached));
     }
-    let parsed = std::sync::Arc::new(parse_external_symbols(packages)?);
+    let parsed = std::sync::Arc::new(parse_external_symbols(&fp)?);
     let mut cache = external_cache();
     // Bound memory in long-lived daemons that observe many package
     // generations. Eviction only costs a reparse; it cannot change results.
@@ -209,11 +212,11 @@ pub fn load_external_symbols_from_paths(
     Ok(parsed)
 }
 
-fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, EmitError> {
+fn parse_external_symbols(fingerprint: &ExternalCacheKey) -> Result<ExternalSymbols, EmitError> {
     let mut ext = ExternalSymbols::default();
     let mut datasets = report_datasets::ReportDatasets::default();
-    let mut packages = Vec::with_capacity(package_paths.len());
-    for path in package_paths {
+    let mut packages = Vec::with_capacity(fingerprint.0.len());
+    for (path, _, _) in &fingerprint.0 {
         if !path.is_file()
             || !path
                 .extension()
@@ -240,7 +243,7 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
     // Pass 1: resolver, table id → name, referenced field types.
     let mut table_id_to_name: std::collections::HashMap<i32, String> =
         std::collections::HashMap::new();
-    for pkg in &packages {
+    for (pkg, stamp) in packages.iter().zip(&fingerprint.0) {
         let app_id = pkg.app_id.trim_matches(['{', '}']).to_lowercase();
         ext.package_ids.insert(app_id.clone());
         // Keep the highest version per id. A version that does not parse never
@@ -252,6 +255,7 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
         if !known_is_higher {
             ext.package_versions.insert(app_id, pkg.version.clone());
         }
+        ext.dependency_pages.record(pkg, stamp);
         for obj in &pkg.objects {
             if obj.kind == ObjectKind::Enum && obj.is_declared_object() {
                 ext.enum_interfaces.record(&pkg.app_id, obj);
@@ -689,11 +693,12 @@ pub(super) fn assemble_verified_sources(
         version: app.version.clone(),
     };
     let manifest = AppManifest::new(app, compiler_version, build_timestamp);
-    let mut symbol_reference = build_symbol_reference_with_internals(
+    let mut symbol_reference = build_project_symbols(
         objects,
         &meta,
         external,
         &manifest.app.internals_visible_to,
+        &manifest.app.dependencies,
     );
     if !manifest.app.alternate_ids.is_empty() {
         symbol_reference["AlternateIds"] = serde_json::json!(manifest.app.alternate_ids);

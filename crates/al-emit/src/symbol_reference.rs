@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use super::manifest::InternalsVisibleTo;
 use super::method_id::{combine_hash, fnv1_hash, fnv1_hash_bytes, member_id, method_id, ParamSig};
 use super::package::source_file_reference;
+use super::project::dependency_pages::{DependencyPages, Page, PageIndex};
 use super::symbol_extract::{
     is_move_keyword, unquote, ControlChange, EmitObject, PageControl, PageView, PermissionDecl,
     QueryColumn, QueryElement, ReportLayout, ViewChange,
@@ -118,6 +119,7 @@ pub struct ExternalSymbols {
     pub field_ids: std::collections::HashMap<(String, String), i32>,
     /// Dataset anchors of unambiguous dependency reports.
     pub(crate) report_dataitems: BaseDataItems,
+    pub(crate) dependency_pages: DependencyPages,
     pub(crate) enum_interfaces: DependencyEnumInterfaces,
     /// Page name → its SourceTable name.
     pub page_source_tables: std::collections::HashMap<String, String>,
@@ -249,7 +251,20 @@ pub fn build_symbol_reference_with_internals(
     external: &ExternalSymbols,
     internals_visible_to: &[InternalsVisibleTo],
 ) -> Value {
+    build_project_symbols(objects, meta, external, internals_visible_to, &[])
+}
+
+pub(crate) fn build_project_symbols(
+    objects: &[EmitObject],
+    meta: &SymbolRefMeta,
+    external: &ExternalSymbols,
+    internals_visible_to: &[InternalsVisibleTo],
+    dependencies: &[al_types::app_json::Dependency],
+) -> Value {
     let resolver = merged_resolver(objects, &external.resolver);
+    let dependency_pages = external
+        .dependency_pages
+        .load(objects, &resolver, dependencies);
 
     // (table name, field name) → field type, for resolving page-field
     // SourceExpression types. Seeded from referenced apps; project tables override.
@@ -316,6 +331,7 @@ pub fn build_symbol_reference_with_internals(
         field_types: &field_types,
         field_ids: &field_ids,
         pages: &pages,
+        dependency_pages: &dependency_pages,
         page_source_tables: &page_source_tables,
         report_dataitems: &report_dataitems,
         dependency_dataitems: &external.report_dataitems,
@@ -440,6 +456,7 @@ struct SymbolRefCtx<'a> {
     meta: &'a SymbolRefMeta,
     field_types: &'a FieldTypes,
     field_ids: &'a std::collections::HashMap<(String, String), i32>,
+    dependency_pages: &'a PageIndex,
     pages: &'a std::collections::HashMap<i32, &'a EmitObject>,
     page_source_tables: &'a std::collections::HashMap<String, String>,
     report_dataitems: &'a BaseDataItems,
@@ -566,7 +583,12 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         );
     }
 
-    // Referenced apps supply a page id and source table, but no control or action tree.
+    let dependency_page = base_page
+        .filter(|p| e.kind == ObjectKind::PageExtension && p.module_id.is_some())
+        .and_then(|_| {
+            ctx.dependency_pages
+                .get(&e.extends.as_ref()?.unquote_identifier().to_lowercase())
+        });
     let page = base_page
         .filter(|p| e.kind == ObjectKind::PageExtension && p.module_id.is_none())
         .and_then(|p| ctx.pages.get(&p.id).copied());
@@ -609,7 +631,9 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             Value::Array(
                 obj.control_changes
                     .iter()
-                    .map(|change| layout_change_json(change, &ctx, layout.as_ref()))
+                    .map(|change| {
+                        layout_change_json(change, &ctx, layout.as_ref(), dependency_page)
+                    })
                     .collect(),
             ),
         );
@@ -622,7 +646,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         .action_changes
         .iter()
         .filter(|change| !is_move_keyword(&change.kind))
-        .map(|change| action_change_json(change, &base_controls, base_actions))
+        .map(|change| action_change_json(change, &base_controls, base_actions, dependency_page))
         .collect();
     if !action_changes.is_empty() {
         m.insert("ActionChanges".into(), Value::Array(action_changes));
@@ -1759,16 +1783,17 @@ fn find_control<'a>(controls: &'a [PageControl], name: &str) -> Option<&'a PageC
 }
 
 fn control_change_json(ch: &ControlChange, ctx: &ControlCtx<'_>) -> Value {
-    layout_change_json(ch, ctx, None)
+    layout_change_json(ch, ctx, None, None)
 }
 
 fn layout_change_json(
     ch: &ControlChange,
     ctx: &ControlCtx<'_>,
     layout: Option<&BaseLayout<'_>>,
+    dependency: Option<&Page>,
 ) -> Value {
     let mut controls: Vec<Value> = ch.controls.iter().map(|c| control_json(c, ctx)).collect();
-    let mut anchor = &ch.anchor;
+    let mut anchor = ch.anchor.as_str();
     if let Some(base) = layout {
         if let Some(control) = find_control(base.controls, anchor) {
             anchor = &control.name;
@@ -1779,6 +1804,13 @@ fn layout_change_json(
                 controls.push(control_json(control, &base.ctx));
             }
         }
+    } else if let Some(page) = dependency {
+        anchor = page.control_name(anchor).unwrap_or(anchor);
+        controls.extend(
+            ch.moved_names
+                .iter()
+                .filter_map(|name| page.control(name).cloned()),
+        );
     }
     let mut m = Map::new();
     m.insert("Anchor".into(), json!(anchor));
@@ -1799,9 +1831,12 @@ fn action_change_json(
     change: &ControlChange,
     ctx: &ControlCtx<'_>,
     base_actions: &[PageControl],
+    dependency: Option<&Page>,
 ) -> Value {
-    let anchor =
-        find_control(base_actions, &change.anchor).map_or(&change.anchor, |action| &action.name);
+    let anchor = find_control(base_actions, &change.anchor)
+        .map(|action| action.name.as_str())
+        .or_else(|| dependency?.action_name(&change.anchor))
+        .unwrap_or(&change.anchor);
     let mut m = Map::new();
     m.insert("Anchor".into(), json!(anchor));
     m.insert("ChangeKind".into(), json!(change_kind(&change.kind)));

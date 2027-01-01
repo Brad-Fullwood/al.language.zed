@@ -1,0 +1,47 @@
+[
+  {
+    "TargetObject": "#11111111111141118111111111111111#RemoteCard",
+    "ControlChanges": [
+      {
+        "Anchor": "othergroup",
+        "ChangeKind": 5
+      },
+      {
+        "Anchor": "details",
+        "ChangeKind": 9,
+        "Properties": [
+          {
+            "Name": "Visible",
+            "Value": "false"
+          }
+        ]
+      }
+    ],
+    "ActionChanges": [
+      {
+        "Anchor": "runnow",
+        "ChangeKind": 9,
+        "Properties": [
+          {
+            "Name": "Visible",
+            "Value": "false"
+          }
+        ]
+      },
+      {
+        "Anchor": "operations",
+        "ChangeKind": 2,
+        "Actions": [
+          {
+            "Kind": 2,
+            "Id": 255177226,
+            "Name": "Extra"
+          }
+        ]
+      }
+    ],
+    "ReferenceSourceFileName": "Ext.al",
+    "Id": 50101,
+    "Name": "RemoteExt"
+  }
+]

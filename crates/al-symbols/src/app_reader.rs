@@ -232,7 +232,7 @@ pub fn read_symbol_reference_bytes(
     if json_bytes.len() as u64 > MAX_APP_FILE_SIZE {
         return Err(AppReaderError::TooLarge(json_bytes.len() as u64));
     }
-    Ok(parse_symbol_reference_json(json_bytes)?.into_entries(package_name))
+    Ok(parse_symbol_reference_json::<SymbolReferenceJson>(json_bytes)?.into_entries(package_name))
 }
 
 fn read_archive<R: Read + Seek>(
@@ -248,7 +248,8 @@ fn read_archive<R: Read + Seek>(
     let manifest_name = names.pop().flatten().ok_or(AppReaderError::NoManifest)?;
     let symbol_reference_name = symbol_reference_name.ok_or(AppReaderError::NoSymbolReference)?;
     let manifest = read_named_manifest(&mut archive, manifest_name)?;
-    let mut reference = read_symbol_reference(&mut archive, symbol_reference_name)?;
+    let mut reference: SymbolReferenceJson =
+        read_symbol_reference(&mut archive, symbol_reference_name)?;
     let internals_visible_to = std::mem::take(&mut reference.internals_visible_to);
     let objects = reference.into_entries_with_reports(&manifest.name, |name, items| {
         visit(&manifest.app_id, name, items)
@@ -555,10 +556,22 @@ fn read_named_manifest<R: Read + Seek>(
     Ok(manifest::parse_manifest(xml_slice)?)
 }
 
-fn read_symbol_reference(
+/// Read a projection of the embedded symbols with the usual archive limits,
+/// BOM handling and padding checks. For consumers needing data the normal
+/// symbol index discards, such as the original controls of a moved group.
+pub fn read_symbol_projection<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> Result<T, AppReaderError> {
+    let mut archive = open_app_archive(path)?;
+    let name = find_file_in_archive(&archive, "SymbolReference.json")
+        .ok_or(AppReaderError::NoSymbolReference)?;
+    read_symbol_reference(&mut archive, name)
+}
+
+fn read_symbol_reference<T: serde::de::DeserializeOwned>(
     archive: &mut ZipArchive<impl Read + Seek>,
     sr_name: String,
-) -> Result<SymbolReferenceJson, AppReaderError> {
+) -> Result<T, AppReaderError> {
     let file = archive.by_name(&sr_name)?;
     if file.size() > MAX_APP_FILE_SIZE {
         return Err(AppReaderError::EntryTooLarge {
@@ -583,10 +596,11 @@ fn read_symbol_reference(
     parse_symbol_reference_json(&json_bytes)
 }
 
-fn parse_symbol_reference_json(json_bytes: &[u8]) -> Result<SymbolReferenceJson, AppReaderError> {
+fn parse_symbol_reference_json<T: serde::de::DeserializeOwned>(
+    json_bytes: &[u8],
+) -> Result<T, AppReaderError> {
     let json_slice = strip_utf8_bom(json_bytes);
-    let mut values =
-        serde_json::Deserializer::from_slice(json_slice).into_iter::<SymbolReferenceJson>();
+    let mut values = serde_json::Deserializer::from_slice(json_slice).into_iter::<T>();
 
     match values.next().transpose()? {
         Some(sr) if has_only_json_padding(&json_slice[values.byte_offset()..]) => Ok(sr),

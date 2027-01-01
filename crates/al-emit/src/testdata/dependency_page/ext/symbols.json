@@ -1,0 +1,86 @@
+{
+  "RuntimeVersion": "17.0",
+  "Codeunits": [],
+  "PageExtensions": [
+    {
+      "TargetObject": "#11111111111141118111111111111111#RemoteCard",
+      "ControlChanges": [
+        {
+          "Anchor": "OtherGroup",
+          "ChangeKind": 5,
+          "Controls": [
+            {
+              "Kind": 8,
+              "TypeDefinition": {
+                "Name": "Decimal"
+              },
+              "Properties": [
+                {
+                  "Name": "Caption",
+                  "Value": "Amount"
+                },
+                {
+                  "Name": "SourceExpression",
+                  "Value": "Amount"
+                }
+              ],
+              "Id": 1614869154,
+              "Name": "MyValue"
+            }
+          ]
+        },
+        {
+          "Anchor": "Details",
+          "ChangeKind": 9,
+          "Properties": [
+            {
+              "Name": "Visible",
+              "Value": "false"
+            }
+          ]
+        }
+      ],
+      "ActionChanges": [
+        {
+          "Anchor": "RunNow",
+          "ChangeKind": 9,
+          "Properties": [
+            {
+              "Name": "Visible",
+              "Value": "false"
+            }
+          ]
+        },
+        {
+          "Anchor": "Operations",
+          "ChangeKind": 2,
+          "Actions": [
+            {
+              "Kind": 2,
+              "Id": 255177226,
+              "Name": "Extra"
+            }
+          ]
+        }
+      ],
+      "ReferenceSourceFileName": "Ext.al",
+      "Id": 50101,
+      "Name": "RemoteExt"
+    }
+  ],
+  "Reports": [],
+  "XmlPorts": [],
+  "Queries": [],
+  "ControlAddIns": [],
+  "EnumTypes": [],
+  "DotNetPackages": [],
+  "Interfaces": [],
+  "PermissionSets": [],
+  "PermissionSetExtensions": [],
+  "ReportExtensions": [],
+  "InternalsVisibleToModules": [],
+  "AppId": "22222222-2222-4222-8222-222222222222",
+  "Name": "AnchorExt",
+  "Publisher": "Example",
+  "Version": "1.0.0.0"
+}
