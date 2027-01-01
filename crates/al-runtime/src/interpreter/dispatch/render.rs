@@ -120,7 +120,7 @@ pub(super) fn builtin_format(args: &[Value]) -> Eval {
 /// picture, from the server rows format.bool.*, format.date.*, format.time.*,
 /// format.datetime.* and format.dur.* (builtins_server.txt, language 1033).
 /// `None` hands the value to the number pictures.
-fn render_standard_by_type(value: &Value, number: i64) -> Option<String> {
+pub(super) fn render_standard_by_type(value: &Value, number: i64) -> Option<String> {
     use crate::interpreter::value::{ymd_from_al_days, MS_PER_DAY};
     let text = match (value, number) {
         (Value::Boolean(_) | Value::Duration(_), 1) => render_value(value),
@@ -567,6 +567,29 @@ mod tests {
     }
 
     #[test]
+    fn duration_standard_pictures_match_numbered_server_results() {
+        // The server captured numbered formats, not the picture spelling.
+        for (ms, number, expected) in [
+            (5_400_000, 1, "1 hour 30 minutes"),
+            (5_400_000, 2, "1 2 30 5"),
+            (5_400_000, 9, "P0DT1H30M0.0S"),
+            (0, 0, ""),
+            (-5_400_000, 0, "-1 hour 30 minutes"),
+            (1_500, 0, "1 second 500 milliseconds"),
+        ] {
+            let picture = format!("[<Standard Format,{number}>]");
+            assert_eq!(
+                ok(builtin_format(&[
+                    Value::Duration(ms),
+                    Value::Integer(0),
+                    Value::Text(picture),
+                ])),
+                Value::Text(format!("[{expected}]"))
+            );
+        }
+    }
+
+    #[test]
     fn duration_format_two_never_drops_an_unknown_component() {
         use crate::interpreter::dispatch::test_support::error_of;
         use crate::interpreter::value::ERROR_TYPE_UNSUPPORTED;
@@ -575,25 +598,35 @@ mod tests {
             i64::MIN,
             -5_400_000,
             0,
+            500,
             60_000,
             3_660_000,
             5_400_001,
             5_401_000,
             7_200_000,
             86_400_000,
+            178_200_000,
             i64::MAX,
         ] {
-            let error = error_of(builtin_format(&[
-                Value::Duration(ms),
-                Value::Integer(0),
-                Value::Integer(2),
-            ]));
-            assert_eq!(
-                error.error_type.as_deref(),
-                Some(ERROR_TYPE_UNSUPPORTED),
-                "{ms}"
-            );
+            for spec in [Value::Integer(2), Value::Text("<Standard Format,2>".into())] {
+                let error = error_of(builtin_format(&[
+                    Value::Duration(ms),
+                    Value::Integer(0),
+                    spec,
+                ]));
+                assert_eq!(
+                    error.error_type.as_deref(),
+                    Some(ERROR_TYPE_UNSUPPORTED),
+                    "{ms}"
+                );
+            }
         }
+        let error = error_of(builtin_format(&[
+            Value::Duration(5_400_000),
+            Value::Integer(0),
+            Value::Text("<Precision,2:2><Standard Format,2>".into()),
+        ]));
+        assert_eq!(error.error_type.as_deref(), Some(ERROR_TYPE_UNSUPPORTED));
         assert!(builtin_format(&[
             Value::Duration(5_400_000),
             Value::Boolean(true),
