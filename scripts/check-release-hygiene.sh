@@ -161,7 +161,7 @@ lock_version_for() {
                 print version
             }
         }
-    ' Cargo.lock
+    ' "${2:-Cargo.lock}"
 }
 
 check_versions() {
@@ -191,6 +191,20 @@ check_versions() {
         [ -n "${product_lock}" ] || fail "Cargo.lock has no package entry for ${product_name}"
         [ "${product_lock}" = "${product_version}" ] \
             || fail "Cargo.lock ${product_name} version (${product_lock}) != ${product_toml} version (${product_version})"
+    done
+
+    # The standalone debugger downloads the native release named by its own
+    # Cargo version. Its separate workspace has a separate lockfile.
+    local companion=extensions/al-debugger file
+    for file in "${companion}/extension.toml" "${companion}/Cargo.toml" "${companion}/Cargo.lock"; do
+        [ -f "${file}" ] || fail "missing ${file}"
+        if [ "${file}" = "${companion}/Cargo.lock" ]; then
+            product_version="$(lock_version_for zed-al-debugger "${file}")"
+        else
+            product_version="$(package_version "${file}")"
+        fi
+        [ "${product_version}" = "${extension_version}" ] \
+            || fail "${file} version (${product_version}) != extension.toml version (${extension_version})"
     done
 
     # The root package (zed-al) is not in the product loop above, so its lock entry is checked here.

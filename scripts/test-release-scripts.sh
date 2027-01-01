@@ -134,7 +134,9 @@ make_hygiene_fixture() {
     local dir="$1" f
     assert_in_t "${dir}"
     mkdir -p "${dir}/scripts" "${dir}/examples" "${dir}/crates/al-lsp" "${dir}/crates/al-explorer" "${dir}/plugin/scripts" "${dir}/.github/workflows"
-    for f in scripts/check-release-hygiene.sh scripts/require-ci-success.sh Cargo.toml Cargo.lock extension.toml \
+    mkdir -p "${dir}/extensions/al-debugger"
+    for f in extensions/al-debugger/{Cargo.toml,Cargo.lock,extension.toml} \
+        scripts/check-release-hygiene.sh scripts/require-ci-success.sh Cargo.toml Cargo.lock extension.toml \
         examples/zed-settings.jsonc crates/al-lsp/Cargo.toml crates/al-explorer/Cargo.toml README.md \
         plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh LICENSE .github/workflows/release.yml \
         THIRD-PARTY-NOTICES.txt deny.toml about.toml; do
@@ -250,6 +252,26 @@ test_hygiene_fixtures() {
     run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
     expect_nonzero "hygiene fixture: one schema URL at v0.3.0 is refused"
     expect_in stderr "example schema URLs must use" "hygiene fixture: refusal names the schema check"
+
+    # The companion selects its native archive by Cargo package version.
+    local file path
+    for file in Cargo.toml extension.toml Cargo.lock; do
+        fx="$t/hyg-debugger-${file}"
+        make_hygiene_fixture "${fx}"
+        path="extensions/al-debugger/${file}"
+        awk -v file="${file}" '
+            !changed && /^version = / && (file != "Cargo.lock" || prev == "name = \"zed-al-debugger\"") {
+                $0 = "version = \"0.0.1\""
+                changed = 1
+            }
+            { prev = $0; print }
+        ' "${fx}/${path}" > "$t/stale"
+        mv "$t/stale" "${fx}/${path}"
+        commit_fixture_change "${fx}" "stale companion ${file}"
+        run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+        expect_nonzero "hygiene fixture: stale companion ${file} is refused"
+        expect_in stderr "${path}" "hygiene fixture: refusal names ${path}"
+    done
 
     # Cargo.lock: set the zed-al version (the line after its name) to 0.0.1.
     fx="$t/hyg-lock"
