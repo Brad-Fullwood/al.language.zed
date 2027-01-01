@@ -372,10 +372,11 @@ pub(in crate::server::daemon) async fn dispatch_tests_run(
         Ok(None) => codeunit_id.to_string(),
         Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
     };
-    let method = match optional_non_empty_string(params, "method") {
-        Ok(method) => method.map(str::to_string),
-        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
-    };
+    // Validate without trimming spaces inside a decoded AL quoted identifier.
+    if let Err(message) = optional_non_empty_string(params, "method") {
+        return rpc_error(id, error_codes::INVALID_PARAMS, &message);
+    }
+    let method = params.get("method").and_then(serde_json::Value::as_str);
     let config_name = match optional_non_empty_string(params, "config") {
         Ok(config) => config,
         Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),

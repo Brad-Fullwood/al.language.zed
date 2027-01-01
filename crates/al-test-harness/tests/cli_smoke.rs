@@ -32,6 +32,15 @@ fn run_al_in_with_runtime(
     args: &[&str],
     runtime_root: Option<&std::path::Path>,
 ) -> std::process::Output {
+    run_al_with_env(project, args, runtime_root, &[])
+}
+
+fn run_al_with_env(
+    project: &std::path::Path,
+    args: &[&str],
+    runtime_root: Option<&std::path::Path>,
+    env: &[(&str, &str)],
+) -> std::process::Output {
     let capture_id = CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
     let capture_root = std::env::temp_dir().join(format!(
         "al-explorer-smoke-{}-{capture_id}-{}",
@@ -45,6 +54,7 @@ fn run_al_in_with_runtime(
     let mut command = Command::new(al_explorer_binary());
     command
         .args(args)
+        .envs(env.iter().copied())
         .current_dir(project)
         // A Windows daemon descendant can inherit a capture pipe handle even
         // though its standard stream is redirected to NUL. The CLI exits, but

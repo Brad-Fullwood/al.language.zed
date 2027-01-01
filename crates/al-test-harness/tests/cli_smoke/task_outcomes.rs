@@ -26,12 +26,16 @@ fn init_project(root: &Path) {
     al_test_harness::track_project_daemon(root);
 }
 
-fn task(label: &str) -> Vec<String> {
+fn task_definition(label: &str) -> Value {
     let tasks: Vec<Value> =
         serde_json::from_str(include_str!("../../../../languages/al/tasks.json")).unwrap();
     let task = tasks.iter().find(|t| t["label"] == label).unwrap();
     assert_eq!(task["command"], "al-explorer");
-    task["args"]
+    task.clone()
+}
+
+fn task(label: &str) -> Vec<String> {
+    task_definition(label)["args"]
         .as_array()
         .unwrap()
         .iter()
@@ -54,7 +58,25 @@ fn run_task(root: &Path, label: &str, vars: &[(&str, &str)]) -> Output {
                 .fold(arg, |arg, (var, value)| arg.replace(var, value))
         })
         .collect::<Vec<_>>();
-    run_al_in(root, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    let definition = task_definition(label);
+    let env: Vec<_> = definition["env"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, var)| {
+            let (_, value) = vars
+                .iter()
+                .find(|(name, _)| Some(*name) == var.as_str())
+                .unwrap();
+            (key.as_str(), *value)
+        })
+        .collect();
+    super::run_al_with_env(
+        root,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+        &env,
+    )
 }
 
 const TESTS: &str = r#"codeunit 50100 "Task Tests"
@@ -87,6 +109,30 @@ const LIVE_ONLY: &str = r#"codeunit 50109 "Live Tests"
     end;
 }
 "#;
+
+#[test]
+fn inline_method_requires_an_explicit_unambiguous_selection() {
+    let dir = project();
+    let root = dir.path();
+    std::fs::write(root.join("Task Tests.al"), TESTS).unwrap();
+    let env = [("AL_ZED_TEST_METHOD", "Fails")];
+    let plain = ["test-run", "50100", "--method", "Posts Order"];
+    let run = super::run_al_with_env(root, &plain, None, &env);
+    assert!(run.status.success(), "{run:?}");
+    let both = super::run_al_with_env(root, &[&plain[..], &["--zed-method"]].concat(), None, &env);
+    assert_eq!(both.status.code(), Some(2), "{both:?}");
+    let empty = super::run_al_with_env(
+        root,
+        &["test-run", "50100", "--zed-method"],
+        None,
+        &[("AL_ZED_TEST_METHOD", "")],
+    );
+    assert!(!empty.status.success(), "{empty:?}");
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("AL_ZED_TEST_METHOD"),
+        "{empty:?}"
+    );
+}
 
 #[test]
 fn inline_task_runs_only_the_quoted_method_and_history_finds_it() {
@@ -642,15 +688,44 @@ fn shell_expansion_preserves_a_quoted_method_and_reports_missing_tools() {
     let root = dir.path();
     let home = tempfile::tempdir().unwrap();
     let bin = al_test_harness::al_explorer_binary();
-    std::fs::write(root.join("Task Tests.al"), TESTS).unwrap();
-    let shell_task = |label| {
+    let names = [
+        "--live",
+        "-x",
+        "O'Brien, café! (2)",
+        "Cost $HOME",
+        "One; Two",
+        "Pay `>marker`",
+        "$(>marker)",
+        "  spaced  ",
+        r#"A "B" C"#,
+        r#"A ""B"" C"#,
+        r#"ends with ""#,
+        "ราคาที่ดี",
+    ];
+    let mut source = TESTS.trim_end().strip_suffix('}').unwrap().to_owned();
+    for name in names {
+        let escaped = name.replace('"', "\"\"");
+        source.push_str(&format!(
+            "    [Test]\n    procedure \"{escaped}\"()\n    begin\n    end;\n"
+        ));
+    }
+    source.push('}');
+    std::fs::write(root.join("Task Tests.al"), source).unwrap();
+    let shell_task = |label, method: &str| {
         // Like Zed, give the shell one command line assembled from the
         // template and the runnable's source-spelled captures.
         let args = task(label)
             .join(" ")
             .replace("$ZED_CUSTOM_codeunit", "50100")
-            .replace("$ZED_CUSTOM_method", r#""Posts Order""#);
-        Command::new("/bin/sh")
+            .replace("$ZED_CUSTOM_method", method);
+        let mut command = Command::new("/bin/sh");
+        if let Some(env) = task_definition(label)["env"].as_object() {
+            for (key, capture) in env {
+                assert_eq!(capture, "$ZED_CUSTOM_method");
+                command.env(key, method);
+            }
+        }
+        command
             .args(["-c", &format!("al-explorer {args}")])
             .current_dir(root)
             .stdin(Stdio::null())
@@ -662,7 +737,7 @@ fn shell_expansion_preserves_a_quoted_method_and_reports_missing_tools() {
             .output()
             .unwrap()
     };
-    let run = shell_task("AL: Run Test $ZED_CUSTOM_method");
+    let run = shell_task("AL: Run Test $ZED_CUSTOM_method", r#""Posts Order""#);
     assert!(run.status.success(), "{run:?}");
     let text = String::from_utf8(run.stdout).unwrap();
     assert!(
@@ -670,7 +745,18 @@ fn shell_expansion_preserves_a_quoted_method_and_reports_missing_tools() {
         "{text}"
     );
     assert!(!text.contains("Selected failure"), "{text}");
-    let setup = shell_task("AL: Check Toolchain");
+    for name in names {
+        let capture = format!("\"{}\"", name.replace('"', "\"\""));
+        let run = shell_task("AL: Run Test $ZED_CUSTOM_method", &capture);
+        assert!(!root.join("marker").exists(), "{capture}");
+        assert!(run.status.success(), "{capture}: {run:?}");
+        let text = String::from_utf8(run.stdout).unwrap();
+        assert!(
+            text.contains("1/1 passed") && text.lines().any(|line| line == format!("  ✓ {name}")),
+            "{capture}: {text}"
+        );
+    }
+    let setup = shell_task("AL: Check Toolchain", "");
     assert_eq!(setup.status.code(), Some(1), "{setup:?}");
     let message = String::from_utf8(setup.stdout).unwrap();
     assert!(

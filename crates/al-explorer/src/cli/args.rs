@@ -746,6 +746,9 @@ Examples:
         /// Run only this specific test method
         #[arg(long)]
         method: Option<String>,
+        /// Read the source-spelled method from the inline Zed task environment
+        #[arg(long, hide = true, conflicts_with = "method")]
+        zed_method: bool,
         /// Named launch config of a live run (defaults to first)
         #[arg(long, requires = "live")]
         config: Option<String>,

@@ -825,6 +825,7 @@ fn every_al_test_task_runs_the_test_beside_the_button() {
             task["cwd"], "$ZED_DIRNAME",
             "the selected test can belong to any of several apps in the worktree"
         );
+        assert_eq!(task["env"]["AL_ZED_TEST_METHOD"], "$ZED_CUSTOM_method");
         let args: Vec<&str> = task
             .get("args")
             .and_then(Value::as_array)
@@ -832,12 +833,7 @@ fn every_al_test_task_runs_the_test_beside_the_button() {
             .unwrap_or_default();
         assert_eq!(
             args,
-            [
-                "test-run",
-                "$ZED_CUSTOM_codeunit",
-                "--method",
-                "$ZED_CUSTOM_method"
-            ],
+            ["test-run", "$ZED_CUSTOM_codeunit", "--zed-method"],
             "task {} must run the one test the button sits beside",
             task.get("label")
                 .and_then(Value::as_str)

@@ -272,7 +272,7 @@ fn selected_methods(declared: Option<&[&str]>, targets: &[&TestId]) -> Option<Ve
     let spelled: HashMap<String, &str> = declared
         .iter()
         .rev()
-        .map(|name| (al_name_key(name), *name))
+        .map(|name| (name.identifier_key(), *name))
         .collect();
     let named = targets
         .iter()
@@ -281,7 +281,14 @@ fn selected_methods(declared: Option<&[&str]>, targets: &[&TestId]) -> Option<Ve
     let mut seen = HashSet::new();
     let mut methods = Vec::new();
     for name in declared.iter().copied().filter(|_| whole).chain(named) {
-        let key = al_name_key(name);
+        // Discovery and the CLI already decoded AL escapes. Prefer that literal
+        // name before accepting a source-quoted spelling from an RPC caller.
+        let literal = name.identifier_key();
+        let key = if spelled.contains_key(&literal) {
+            literal
+        } else {
+            al_name_key(name)
+        };
         let name = spelled.get(&key).copied().unwrap_or(name);
         if seen.insert(key) {
             methods.push(name.to_string());
@@ -415,6 +422,20 @@ mod tests {
                 [("First".to_string(), names(&["Good", "Bad", "Über Test"]))]
             );
         }
+    }
+
+    #[test]
+    fn decoded_method_names_keep_literal_quotes_and_spaces() {
+        let declared = ["A", " A ", r#""A""#, r#"A "B""#, r#"A ""B"""#];
+        for name in declared {
+            let request = target(50110, Some(name));
+            assert_eq!(
+                selected_methods(Some(&declared), &[&request]),
+                names(&[name])
+            );
+        }
+        let all = target(50110, None);
+        assert_eq!(selected_methods(Some(&declared), &[&all]), names(&declared));
     }
 
     #[test]
