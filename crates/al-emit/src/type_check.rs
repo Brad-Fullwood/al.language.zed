@@ -3,7 +3,7 @@
 //! The checks read the syntax tree and report what Microsoft's compiler is
 //! known to refuse, under its own codes: `AL0118`, `AL0121`, `AL0122`,
 //! `AL0123`, `AL0126`, `AL0130`, `AL0133`, `AL0134`, `AL0135`, `AL0137`,
-//! `AL0139`, `AL0155`, `AL0173`, `AL0185` and `AL0873`. `binding` reports undeclared
+//! `AL0139`, `AL0155`, `AL0173`, `AL0185`, `AL0196` and `AL0873`. `binding` reports undeclared
 //! names and members, and both share its [`BindingSymbols`].
 //!
 //! Every answer is one of three. A fact the declarations prove is an error.
@@ -552,6 +552,64 @@ impl Signature {
             .map(|parameter| parameter.type_text.as_str())
             .collect();
         format!("'{}({})'", self.name, types.join(", "))
+    }
+}
+
+enum OverloadError<'a> {
+    NoMatch(&'a Signature),
+    Ambiguous(&'a Signature, &'a Signature),
+}
+
+/// Only decide calls with known, by-value scalar conversions. In particular,
+/// two applicable methods alone do not prove a tie (Integer converts to both
+/// BigInteger and Decimal, but alc prefers one).
+fn overload_error<'a>(
+    fitting: &[&'a Signature],
+    sources: &[(Type, &[u8])],
+    record_ref_by_value: bool,
+) -> Option<OverloadError<'a>> {
+    let mut viable = Vec::new();
+    for &candidate in fitting {
+        let mut applicable = true;
+        for (parameter, (source, _)) in candidate.parameters.iter().zip(sources) {
+            let target = parameter.variable.whole()?;
+            if parameter.by_reference
+                || matches!(target, Type::Closed(_))
+                || matches!(source, Type::Closed(_) | Type::Nothing)
+            {
+                return None;
+            }
+            applicable &= accepts_argument(&target, source, false, record_ref_by_value)?;
+        }
+        if applicable {
+            viable.push(candidate);
+        }
+    }
+    match viable.as_slice() {
+        // alc reports the conversions against the first same-arity declaration.
+        [] => Some(OverloadError::NoMatch(fitting.first()?)),
+        [left, right] => {
+            // With identical numeric inputs and reversed parameter types,
+            // each method wins one exact match and needs the same conversion.
+            // Equal types alone are insufficient. Narrow(1, 300) can
+            // select (Byte, Integer) because 300 does not fit in Byte.
+            let [(a, lhs), (b, rhs)] = sources else {
+                return None;
+            };
+            let first = left.parameters[0].variable.whole()?;
+            let second = left.parameters[1].variable.whole()?;
+            (lhs == rhs
+                && a == b
+                && a.is_number()
+                && first.is_number()
+                && second.is_number()
+                && first != second
+                && (a == &first || a == &second)
+                && right.parameters[0].variable.whole()? == second
+                && right.parameters[1].variable.whole()? == first)
+                .then_some(OverloadError::Ambiguous(left, right))
+        }
+        _ => None,
     }
 }
 
@@ -1613,6 +1671,36 @@ impl Checker<'_, '_, '_> {
         }
         if let [only] = candidates {
             self.check_arguments(&arguments, only, body);
+        } else if !language_data::is_builtin_function(&key)
+            && !GLOBAL_FUNCTIONS.contains(&key.as_str())
+        {
+            let Some(sources) = arguments
+                .iter()
+                .map(|&arg| {
+                    Some((
+                        self.expressions(body).type_of(arg)?,
+                        &self.src[arg.byte_range()],
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return;
+            };
+            match overload_error(&fitting, &sources, self.project.record_ref_by_value) {
+                Some(OverloadError::NoMatch(first)) => {
+                    self.check_arguments(&arguments, first, body)
+                }
+                Some(OverloadError::Ambiguous(left, right)) => self.proven(
+                    name,
+                    "AL0196",
+                    format!(
+                        "The call is ambiguous between the methods {} and {}.",
+                        left.text(),
+                        right.text()
+                    ),
+                ),
+                None => {}
+            }
         }
     }
 
@@ -1941,4 +2029,45 @@ mod arithmetic_tests {
             assert_eq!(inferred(expr), None, "{expr}");
         }
     }
+}
+
+#[test]
+fn local_overload_diagnostics_match_alc() {
+    // alc 18.1.43.24897. All calls after Mixed(true) also compile in isolation.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("app.json"),
+        r#"{
+        "id":"c6839c8b-cb16-4519-a039-721327209fa9","name":"Probe","publisher":"Test",
+        "version":"1.0.0.0","runtime":"16.0","idRanges":[{"from":50100,"to":50199}]
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Probe.al"),
+        include_str!("../tests/fixtures/OverloadProbe.Codeunit.al"),
+    )
+    .unwrap();
+    let built =
+        crate::build_verified_app_from_project(dir.path(), "16.0.0.0", "2026-01-01T00:00:00Z")
+            .unwrap();
+    let mut actual: Vec<_> = built
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == VerificationSeverity::Error)
+        .map(|d| (d.line, d.column, d.code))
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [
+            (5, 14, "AL0133"),
+            (6, 14, "AL0133"),
+            (6, 20, "AL0133"),
+            (7, 9, "AL0196"),
+            (8, 15, "AL0133"),
+        ],
+        "{:?}",
+        built.diagnostics
+    );
 }
