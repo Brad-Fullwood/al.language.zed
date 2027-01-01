@@ -108,8 +108,8 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   mapping fields across different tables are reported as unsupported.
 - AL the local runtime does not implement fails the test with a message that starts
   `Not supported by the local runtime:`, and `asserterror` does not catch it. This covers a
-  JSONPath step the runtime does not follow, the `CalcDate` unit `WD` and a number after the unit
-  (`<D10>`, `<W3>`), a TableRelation check the runtime cannot make, a Dictionary key type it does
+  JSONPath step the runtime does not follow, `CalcDate` terms such as `<1WD>`, `<CWD>`,
+  `<D10>` and `<W3>`, a TableRelation check the runtime cannot make, a Dictionary key type it does
   not support, a call to an object or procedure the workspace does not declare, and an enum no
   workspace object declares. A date formula Business Central refuses (`<CX>`, `<1X>`) raises its
   catchable error.
@@ -172,9 +172,10 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
     definition in the change. `alc` copies the moved control from the base page.
   - An anchor that names a base page area or group is written in the spelling of the source, `alc`
     writes the spelling of the base object.
-  - An extension of an enum in another app, and a column or data item that a report extension adds
-    to a report in another app, miss values `alc` reads from the base object: the order of the
-    implementations, the type of the column, the owner and depth of the data item.
+  - An extension of an enum in another app can miss the base implementation order.
+  - Report extensions use dependency symbols for column types and data item nesting.
+    Duplicate report or data item names prevent anchor resolution. Ambiguous table names
+    prevent field type inference.
   - The control add-in type of another app has no public key token.
   - The source files are in name order. `alc` writes them in the order the folder returns.
   - `alc` writes a permission set with documentation twice in `DocComments.xml`, native once.

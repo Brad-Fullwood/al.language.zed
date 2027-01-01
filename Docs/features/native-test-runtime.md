@@ -111,7 +111,8 @@ the length argument, and thousands grouped as BC's standard format groups them, 
 directions, where `'='` takes a midpoint away from zero as BC does, `Power`, `Maximum`,
 `Minimum`), `ArrayLen`, date/time (`Today`, `Time`, `CurrentDateTime`, `CreateDateTime`,
 `Date2DMY`, `Date2DWY` with ISO week and year, `DMY2Date`, `DT2Date`, `DT2Time`, `CalcDate` with
-D/W/M/Q/Y terms, C periods and month-end clamping, `WorkDate` with the session default of today),
+D/W/M/Q/Y terms, C periods, month-end clamping and weekdays `WD1` (Monday) through
+`WD7` (Sunday), `WorkDate` with the session default of today),
 `Evaluate` (writes back to its `var` argument, returns false in an expression and raises as a
 statement), deterministic `Random`/`Randomize`, `Clear`, and `GetLastErrorText`/`ClearLastError`
 wired to `asserterror` and try method capture. `Clear` sets a variable to its type's default. A codeunit variable
@@ -119,6 +120,10 @@ gets a new instance, a JSON variable refers to a new empty node, and a record ge
 its fields, filters and table globals reset. The table's rows stay, and a temporary record's rows go
 with its old view. `supports_global_builtin` is the shared safe list: the test router sends bare
 global calls outside it to live BC.
+
+`CalcDate` and `Evaluate` accept signed weekday terms in a date formula.
+`<WD2>` selects the next Tuesday and `<-WD2>` the previous Tuesday.
+If the starting date is a Tuesday, either formula moves a full week.
 
 Instance methods that run locally:
 
