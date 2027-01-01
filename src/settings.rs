@@ -76,6 +76,7 @@ fn merge_al_settings(
 /// `{"al": {"al.enableCodeAnalysis": false}}` reaches the server as
 /// `{"al": {"enableCodeAnalysis": false}}`. al-lsp applies its own defaults,
 /// so this carries only the user's values.
+#[cfg(any(al_full_editor, test))]
 pub fn build_initialization_options(
     workspace_path: &str,
     settings: Option<&serde_json::Value>,
@@ -148,6 +149,7 @@ fn set_nested_value_inner(
 }
 
 /// The program and arguments the extension hands Zed for the language server.
+#[cfg(any(al_full_editor, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerLaunch {
     /// A program to run instead of the one the extension resolves, or `None`
@@ -183,6 +185,7 @@ pub struct ServerLaunch {
 ///
 /// See `Docs/features/project-trust.md` and
 /// `Docs/current-limitations.md#zed-worktree-settings-and-executable-paths`.
+#[cfg(any(al_full_editor, test))]
 pub fn resolve_server_launch(
     _settings_binary_path: Option<&str>,
     _settings_binary_arguments: Option<&[String]>,
@@ -203,6 +206,7 @@ pub fn resolve_server_launch(
 /// built-in native server runs over stdio.
 ///
 /// `binary.arguments` is not a source here: see [`resolve_server_launch`].
+#[cfg(any(al_full_editor, test))]
 pub fn resolve_server_args(user_settings: Option<&serde_json::Value>) -> Vec<String> {
     if merged_bool(user_settings, "useOfficialLsp") {
         vec!["--official-lsp".to_string()]
@@ -213,7 +217,7 @@ pub fn resolve_server_args(user_settings: Option<&serde_json::Value>) -> Vec<Str
 
 /// Resolve which DAP backend flag `al-lsp` should launch with.
 ///
-/// Mirrors [`resolve_server_args`] (the LSP `useOfficialLsp` toggle), keeping
+/// Mirrors `resolve_server_args` (the LSP `useOfficialLsp` toggle), keeping
 /// the "native-first, opt-in official" stance consistent across backends:
 ///
 /// 1. Default: the native BC debug adapter (`--dap`) - our own implementation
