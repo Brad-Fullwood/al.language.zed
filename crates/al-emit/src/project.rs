@@ -37,68 +37,8 @@ pub(crate) fn read_manifest_text(project_dir: &Path) -> Result<String, EmitError
     })
 }
 
-/// Value collapses repeated keys. Revisit only object boundaries and quoted
-/// tokens, letting serde_json handle escapes. On malformed input only classify
-/// a comment at serde's first error, never accept JSONC or mask earlier errors.
-pub(crate) fn manifest_source_problem(
-    text: &str,
-    syntax_error: Option<&serde_json::Error>,
-) -> Option<VerificationDiagnostic> {
-    let mut objects = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(['{', '}', '"', '/']) {
-        let token = &rest[at..];
-        rest = &token[1..];
-        let (code, message, width) = match token.as_bytes()[0] {
-            b'{' if syntax_error.is_none() => {
-                objects.push(std::collections::HashSet::new());
-                continue;
-            }
-            b'}' if syntax_error.is_none() => {
-                objects.pop();
-                continue;
-            }
-            b'"' => {
-                let mut strings = serde_json::Deserializer::from_str(token).into_iter::<String>();
-                let name = strings.next()?.ok()?;
-                rest = &token[strings.byte_offset()..];
-                if syntax_error.is_some() || !rest.trim_start().starts_with(':') {
-                    continue;
-                }
-                let Some(name) = objects.last_mut()?.replace(name) else {
-                    continue;
-                };
-                (
-                    "AL0317",
-                    format!("The property '{name}' is specified more than once."),
-                    token[..strings.byte_offset()].encode_utf16().count(),
-                )
-            }
-            b'/' if token.starts_with("//") || token.starts_with("/*") => (
-                "AL1156",
-                "Comments are not allowed in app.json.".to_owned(),
-                2,
-            ),
-            _ => continue,
-        };
-        let prefix = &text[..text.len() - token.len()];
-        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-        let tail = prefix.rsplit('\n').next()?;
-        // serde reports byte columns. The LSP forwards our ranges as UTF-16.
-        if let Some(error) = syntax_error {
-            if (error.line(), error.column()) != (line, tail.len() + 1) {
-                return None;
-            }
-        }
-        let mut diagnostic = VerificationDiagnostic::error("app.json", code, message);
-        diagnostic.line = line as u32;
-        diagnostic.end_line = diagnostic.line;
-        diagnostic.column = tail.encode_utf16().count() as u32 + 1;
-        diagnostic.end_column = diagnostic.column + width as u32;
-        return Some(diagnostic);
-    }
-    None
-}
+mod manifest_source;
+pub(crate) use manifest_source::manifest_source_problem;
 
 /// Parsed dependency symbols keyed by package path, modification time, and size.
 static EXTERNAL_CACHE: std::sync::LazyLock<
@@ -530,7 +470,8 @@ pub fn build_verified_app_from_project_with_packages(
     let total_started = std::time::Instant::now();
     let input_started = std::time::Instant::now();
     let mut timings = BuildTimings::default();
-    let app_json_text = read_manifest_text(project_dir)?;
+    let (app_json_text, comments) =
+        al_types::jsonc::normalize_manifest(&read_manifest_text(project_dir)?);
     let app_json: serde_json::Value = match serde_json::from_str(&app_json_text) {
         Ok(value) => value,
         Err(error) => {
@@ -538,17 +479,16 @@ pub fn build_verified_app_from_project_with_packages(
             timings.total_ns = elapsed_ns(total_started);
             return Ok(VerifiedBuild {
                 app: None,
-                diagnostics: vec![manifest_source_problem(&app_json_text, Some(&error))
-                    .unwrap_or_else(|| VerificationDiagnostic {
-                        file: "app.json".to_string(),
-                        line: error.line() as u32,
-                        column: error.column() as u32,
-                        end_line: error.line() as u32,
-                        end_column: error.column().saturating_add(1) as u32,
-                        severity: VerificationSeverity::Error,
-                        code: "ALN0100",
-                        message: format!("Invalid app.json: {error}"),
-                    })],
+                diagnostics: vec![VerificationDiagnostic {
+                    file: "app.json".to_string(),
+                    line: error.line() as u32,
+                    column: error.column() as u32,
+                    end_line: error.line() as u32,
+                    end_column: error.column().saturating_add(1) as u32,
+                    severity: VerificationSeverity::Error,
+                    code: "ALN0100",
+                    message: format!("Invalid app.json: {error}"),
+                }],
                 timings,
             });
         }
@@ -557,15 +497,10 @@ pub fn build_verified_app_from_project_with_packages(
 
     let verification_started = std::time::Instant::now();
     let (app, problems) = AppJson::read(&app_json);
-    let mut refused = problems.iter().any(|p| p.kind == ProblemKind::Error);
-    let mut diagnostics = manifest_diagnostics(problems);
-    // Let AppJson decide which fields are supported before checking for repeats.
-    if !refused {
-        if let Some(problem) = manifest_source_problem(&app_json_text, None) {
-            diagnostics.push(problem);
-            refused = true;
-        }
-    }
+    let mut diagnostics = manifest_source::diagnostics(&app_json_text, comments, problems);
+    let refused = diagnostics
+        .iter()
+        .any(|d| d.severity == VerificationSeverity::Error);
     timings.semantic_verification_ns = elapsed_ns(verification_started);
     if refused {
         timings.total_ns = elapsed_ns(total_started);
@@ -1256,15 +1191,13 @@ mod tests {
             build_verified_app_from_project(dir.path(), "test", "2026-01-01T00:00:00Z").unwrap()
         };
         for (fields, code, column, end_column) in [
-            (r#""name":"é😀", "na\u006de":"B","#, "AL0317", 17, 28),
+            (r#""name":"é😀", "na\u006de":"B","#, "AL0317", 22, 28),
             (
                 r#""name":"A","build":{"by":"A","by":"B"},"#,
                 "AL0317",
                 32,
                 36,
             ),
-            (r#""name":"A", // note"#, "AL1156", 15, 17),
-            (r#""name":"é😀", /* note */"#, "AL1156", 17, 19),
         ] {
             let result = build(fields);
             assert!(result.app.is_none(), "{fields}");

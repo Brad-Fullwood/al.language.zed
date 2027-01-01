@@ -244,6 +244,12 @@ pub(crate) fn render_picture(value: &Value, picture: &str) -> Result<String, Str
                             render_picture(value, &with_precision)?
                         }
                         None if number == 0 => super::render::render_value(value),
+                        // Duration has no numeric picture. Reuse the numbered
+                        // renderer so unknown unit codes stay unsupported.
+                        None if matches!(value, Value::Duration(_)) && precision.is_none() => {
+                            super::render::render_standard_by_type(value, number)
+                                .ok_or_else(unsupported)?
+                        }
                         None => return Err(unsupported()),
                     },
                 };

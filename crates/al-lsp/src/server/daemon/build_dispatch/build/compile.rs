@@ -571,6 +571,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_manifest_diagnostics_appear_once_per_daemon_build() {
+        let ws = empty_ws();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Lib.al"), "codeunit 50100 T { }").unwrap();
+        for duplicate in [false, true] {
+            let extra = if duplicate { r#""name":"t","# } else { "" };
+            let manifest = format!(
+                r#"{{ /* note */
+"id":"aaaaaaaa-1111-2222-3333-444444444444","name":"t",
+{extra}"publisher":"p","version":"1.0.0.0","runtime":"14.0",}}"#
+            );
+            std::fs::write(tmp.path().join("app.json"), manifest).unwrap();
+            if !duplicate {
+                *ws.project.write().await =
+                    Some(al_project::project::find_project(tmp.path()).unwrap());
+            }
+            for response in [
+                dispatch_compile(&ws, 1).await,
+                dispatch_package(&ws, 2).await,
+            ] {
+                let result = response.result.unwrap();
+                assert_eq!(result["success"], !duplicate, "{result}");
+                let diagnostics = result["diagnostics"].as_array().unwrap();
+                assert_eq!(diagnostics.len(), 1 + usize::from(duplicate), "{result}");
+                assert_eq!(diagnostics[0]["code"], "AL1156");
+                assert_eq!(diagnostics[0]["severity"], "warning");
+                if duplicate {
+                    let error = &diagnostics[1];
+                    assert_eq!(error["code"], "AL0317");
+                    assert_eq!(error["severity"], "error");
+                    assert_eq!(error["line"], 3);
+                    assert_eq!(error["column"], 1);
+                    assert_eq!(error["endColumn"], 7);
+                    assert!(result["appPath"].is_null());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_profile_collision_reports_each_declaration_once() {
+        let ws = empty_ws();
+        let tmp = tempfile::tempdir().unwrap();
+        *ws.project.write().await = Some(make_project(tmp.path()));
+        std::fs::write(
+            tmp.path().join("app.json"),
+            r#"{"id":"aaaaaaaa-1111-2222-3333-444444444444","name":"t","publisher":"p","version":"1.0.0.0","runtime":"15.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("Profiles.al"),
+            r#"profile "Ärsbokslut" { Caption = 'A'; }
+profile "Årsbokslut" { Caption = 'B'; }"#,
+        )
+        .unwrap();
+        let result = dispatch_compile(&ws, 1).await.result.unwrap();
+        assert_eq!(result["success"], false, "{result}");
+        let mut lines: Vec<_> = result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "ALN1008")
+            .map(|d| d["line"].as_u64().unwrap())
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [1, 2], "{result}");
+    }
+
+    #[tokio::test]
     async fn compile_reports_native_syntax_diagnostics_and_writes_no_app() {
         let ws = empty_ws();
         let tmp = tempfile::TempDir::new().unwrap();

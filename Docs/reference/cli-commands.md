@@ -113,14 +113,23 @@ and writes paths only inside the project it has loaded. See
 
 ### Native manifest checks
 
-`pack-native --json` reports `AL0317` for a repeated property in the same
-JSON object, even if one spelling uses Unicode escapes. A comment at the
-first syntax error gives `AL1156`. Other JSON syntax errors give `ALN0100`.
-The duplicate and comment ranges use one-based UTF-16 columns. Fix syntax
-and field errors before checking for duplicates. Both native packaging
-commands limit `app.json` to 1 MiB. `pack-compiled` refuses the same three
-errors with `invalidManifest` and the diagnostic code, omitting manifest
-values and source locations.
+`pack-native --json` and native daemon builds accept trailing commas. Comments
+before or inside the root object give one `AL1156` warning at line 1, column 1.
+A comment after the root object gives no warning. A warning alone allows the
+package to be written.
+
+After syntax and field validation, each repeated property in the same object
+gives `AL0317` and blocks the build. Names are case-sensitive after decoding
+Unicode escapes. Duplicate locations use one-based UTF-16 columns. Invalid
+JSON syntax gives `ALN0100` in `pack-native`. The daemon can reject malformed
+JSON earlier during workspace checks. A duplicate identity field such as
+`name` can prevent discovery of a new project before the emitter runs.
+
+Both packaging commands limit `app.json` to 1 MiB. `pack-compiled` requires
+strict JSON. A comment at the first syntax error gives `AL1156` and other
+syntax errors give `ALN0100`. It rejects repeated properties with `AL0317`.
+These failures return `invalidManifest` and the code without manifest values
+or source locations.
 
 ### Compiled apps with generated AL
 

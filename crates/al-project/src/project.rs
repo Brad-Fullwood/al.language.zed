@@ -443,6 +443,8 @@ fn load_app_manifest_capped(project_root: &Path, cap: u64) -> Result<AppManifest
     let content = read_text_up_to(file, cap)
         .map_err(|error| invalid(format!("cannot read file: {error}")))?
         .ok_or_else(|| too_large("holds more bytes than the cap".to_string()))?;
+    // Keep typed deserialization so duplicate identity fields still fail discovery.
+    let (content, _) = al_types::jsonc::normalize_manifest(&content);
     serde_json::from_str(&content).map_err(|error| invalid(error.to_string()))
 }
 
@@ -1223,6 +1225,26 @@ mod tests {
 
         let manifest = load_app_manifest(&project).expect("a link to a regular file loads");
         assert_eq!(manifest.name, "Linked");
+    }
+
+    #[test]
+    fn app_json_comments_preserve_range_checks_and_discovery_errors() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("app.json");
+        let manifest = r#"{
+            // project identity
+            "id":"aaaaaaaa-1111-2222-3333-444444444444","name":"Test",
+            "publisher":"Test","version":"1.0.0.0",
+            "idRanges":[{"from":50100, /* inclusive */ "to":50199},],
+        }"#;
+        std::fs::write(&path, manifest).unwrap();
+        assert_eq!(load_app_manifest(project.path()).unwrap().name, "Test");
+        assert_eq!(load_id_ranges(project.path()), Some(vec![(50100, 50199)]));
+        std::fs::write(&path, manifest.replacen('{', r#"{"name":"Other","#, 1)).unwrap();
+        assert!(load_app_manifest(project.path()).is_err());
+        std::fs::write(&path, format!("{manifest} /*")).unwrap();
+        assert!(load_app_manifest(project.path()).is_err());
+        assert!(load_id_ranges(project.path()).is_none());
     }
 
     #[test]

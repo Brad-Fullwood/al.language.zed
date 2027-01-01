@@ -121,6 +121,11 @@ its fields, filters and table globals reset. The table's rows stay, and a tempor
 with its old view. `supports_global_builtin` is the shared safe list: the test router sends bare
 global calls outside it to live BC.
 
+For Duration, `<Standard Format,1>` and `<Standard Format,2>` use the same
+rendering as numbered formats 1 and 2. For 90 minutes these give
+`1 hour 30 minutes` and `1 2 30 5`. Format 2 only recognises the codes for
+one hour and plural minutes. Any unsupported component stops the operation.
+
 `CalcDate` and `Evaluate` accept signed weekday terms in a date formula.
 `<WD2>` selects the next Tuesday and `<-WD2>` the previous Tuesday.
 If the starting date is a Tuesday, either formula moves a full week.

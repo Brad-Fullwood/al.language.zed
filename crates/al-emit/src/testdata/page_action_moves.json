@@ -1,0 +1,139 @@
+{
+  "Pages": [
+    {
+      "Actions": [
+        {
+          "Actions": [
+            {
+              "Kind": 1,
+              "Actions": [
+                {
+                  "Kind": 2,
+                  "Properties": [
+                    {
+                      "Name": "Caption",
+                      "Value": "Test"
+                    }
+                  ],
+                  "Id": 353819756,
+                  "Name": "First, Value"
+                },
+                {
+                  "Kind": 2,
+                  "Id": 74662398,
+                  "Name": "SecondValue"
+                },
+                {
+                  "Kind": 1,
+                  "Actions": [
+                    {
+                      "Kind": 2,
+                      "Id": 1386944361,
+                      "Name": "ThirdValue"
+                    }
+                  ],
+                  "Id": 587087748,
+                  "Name": "Nested"
+                }
+              ],
+              "Id": 2008957843,
+              "Name": "Details"
+            },
+            {
+              "Kind": 1,
+              "Actions": [
+                {
+                  "Kind": 2,
+                  "Id": 1075321480,
+                  "Name": "FourthValue"
+                }
+              ],
+              "Id": 1776789398,
+              "Name": "OtherGroup"
+            },
+            {
+              "Kind": 2,
+              "Id": 279199888,
+              "Name": "LastValue"
+            }
+          ],
+          "Id": 1732064478,
+          "Name": "Processing"
+        }
+      ],
+      "ReferenceSourceFileName": "Moves.al",
+      "Properties": [
+        {
+          "Name": "PageType",
+          "Value": "Card"
+        }
+      ],
+      "Id": 50100,
+      "Name": "MoveCard"
+    }
+  ],
+  "PageExtensions": [
+    {
+      "TargetObject": "MoveCard",
+      "ActionChanges": [
+        {
+          "Anchor": "First, Value",
+          "ChangeKind": 3,
+          "Actions": [
+            {
+              "Kind": 2,
+              "Id": 875794124,
+              "Name": "BeforeItem"
+            }
+          ]
+        },
+        {
+          "Anchor": "Nested",
+          "ChangeKind": 4,
+          "Actions": [
+            {
+              "Kind": 2,
+              "Id": 998827823,
+              "Name": "AfterItem"
+            }
+          ]
+        },
+        {
+          "Anchor": "OtherGroup",
+          "ChangeKind": 1,
+          "Actions": [
+            {
+              "Kind": 2,
+              "Id": 1320853609,
+              "Name": "FirstItem"
+            }
+          ]
+        },
+        {
+          "Anchor": "ThirdValue",
+          "ChangeKind": 9,
+          "Properties": [
+            {
+              "Name": "Visible",
+              "Value": "false"
+            }
+          ]
+        },
+        {
+          "Anchor": "Processing",
+          "ChangeKind": 2,
+          "Actions": [
+            {
+              "Kind": 2,
+              "Id": 255177226,
+              "Name": "Extra"
+            }
+          ]
+        }
+      ],
+      "ReferenceSourceFileName": "Moves.al",
+      "Id": 50101,
+      "Name": "MoveExt"
+    }
+  ]
+}

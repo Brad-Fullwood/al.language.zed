@@ -341,7 +341,13 @@ fn rename_edits(
     // see. Renaming a published event, its publisher object or the table field
     // an event belongs to has to rewrite those arguments too, or the rename
     // leaves every subscriber pointing at a name that no longer exists.
-    let subscriber_target = subscriber_target_at(node, &text, clean_name);
+    // A qualified use belongs to the caller's syntax tree. Only its bound
+    // declaration identifies the publisher and the field's owning table.
+    let subscriber_target = if member_access {
+        declared_subscriber_target(workspace, &cursor_decl, clean_name)
+    } else {
+        subscriber_target_at(node, &text, clean_name)
+    };
 
     let refs = al_syntax::find_variable_references(&tree, &text, clean_name);
     let file = capture::File::new(workspace, uri, &text, &tree);
@@ -474,6 +480,21 @@ pub(crate) enum SubscriberArgumentKind {
     Element,
 }
 
+fn declared_subscriber_target(
+    workspace: &Workspace,
+    decl: &BindKey,
+    clean_name: &str,
+) -> Option<SubscriberTarget> {
+    let uri = Url::parse(&decl.0).ok()?;
+    let (text, tree) = binding::binding_source(workspace, &uri)?;
+    let position = Position {
+        line: decl.1,
+        character: decl.2,
+    };
+    let node = al_syntax::find_node_at_position(&tree, &text, position.into())?;
+    subscriber_target_at(node, &text, clean_name)
+}
+
 /// Classify the cursor node as the declaration of something an
 /// `[EventSubscriber]` names, or `None` when it is anything else.
 fn subscriber_target_at(
@@ -501,7 +522,11 @@ fn subscriber_target_at(
             // A table field: `field(2; "Posting Date"; Date)`. The 4th
             // subscriber argument names it for the field-level table events.
             "object_section" => {
-                let name = al_syntax::node_text_clean(section_header_name(ancestor)?, source)?;
+                let header = section_header_name(ancestor)?;
+                if node.start_byte() < header.start_byte() || node.end_byte() > header.end_byte() {
+                    return None;
+                }
+                let name = al_syntax::node_text_clean(header, source)?;
                 if !name.is_identifier(clean_name) {
                     return None;
                 }
@@ -2427,6 +2452,58 @@ page 50100 Worker
         assert!(
             renamed.iter().all(|(u, _)| u != &subscriber_uri),
             "renaming the publisher object edited a numeric subscriber: {renamed:?}"
+        );
+    }
+
+    #[test]
+    fn qualified_field_rename_updates_only_its_tables_subscriber() {
+        use super::test_support::Project;
+
+        let caller = r#"codeunit 50102 Reader
+{
+    procedure ReadDates()
+    var
+        A: Record Shipment;
+        B: Record Receipt;
+        "Posting Date": Date;
+    begin
+        "Posting Date" := A."posting DATE";
+        B."Posting Date" := "Posting Date";
+        Missing."Posting Date" := "Posting Date";
+    end;
+}"#;
+        let shipment = r#"table 50100 Shipment
+{
+    fields
+    {
+        field(2; "Posting Date"; Date) { }
+    }
+}"#;
+        let receipt = shipment.replace("50100 Shipment", "50101 Receipt");
+        let listeners = r#"codeunit 50103 Listeners
+{
+    [EventSubscriber(ObjectType::Table, Database::Shipment, 'OnAfterValidateEvent', 'Posting Date', false, false)]
+    local procedure First()
+    begin
+    end;
+
+    [EventSubscriber(ObjectType::Table, Database::Receipt, 'OnAfterValidateEvent', 'Posting Date', false, false)]
+    local procedure Second()
+    begin
+    end;
+}"#;
+        let project = Project::new(&[caller, shipment, &receipt, listeners]);
+        assert_eq!(
+            project
+                .rename(r#""posting DATE""#, "Posted Date")
+                .unwrap()
+                .unwrap(),
+            [
+                caller.replace("posting DATE", "Posted Date"),
+                shipment.replace("Posting Date", "Posted Date"),
+                receipt,
+                listeners.replacen("'Posting Date'", "'Posted Date'", 1),
+            ]
         );
     }
 

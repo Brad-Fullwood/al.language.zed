@@ -203,6 +203,9 @@ impl AppJson {
         let text = read_regular_text_file(&path, cap)
             .and_then(|text| text.ok_or_else(|| "file not found".to_string()))
             .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+        // Workspace checks read the same JSONC as the native emitter. Only
+        // the emitter reports comments, so a build gets one AL1156.
+        let (text, _) = crate::jsonc::normalize_manifest(&text);
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| format!("Invalid {}: {error}", path.display()))?;
         Ok(Self::read(&value))
