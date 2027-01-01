@@ -323,8 +323,16 @@ impl RecordView {
     }
 
     /// TransferFields changes the buffer but leaves xRec and filters alone.
-    pub(crate) fn transfer_fields_from(&mut self, other: &RecordView) {
-        self.current.clone_from(&other.current);
+    /// Only declared fields live here. BC timestamps and system fields are not modelled.
+    pub(crate) fn transfer_fields_from(&mut self, other: &RecordView, preserve: &[FieldNo]) {
+        // A missing cell means the field default, so an overlay alone would
+        // leave stale destination values or fill an unset destination key.
+        self.current.retain(|field, _| preserve.contains(field));
+        for (field, value) in &other.current {
+            if !preserve.contains(field) {
+                self.current.insert(*field, value.clone());
+            }
+        }
         self.calculated.clear();
         self.iter_pos = None;
     }

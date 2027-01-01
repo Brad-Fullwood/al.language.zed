@@ -9157,6 +9157,16 @@ fn unsupported_session_and_conversion_calls_escape_asserterror() {
     begin
         asserterror A.TransferFields(B);
     end;
+    procedure ThirdArgument()
+    var A: Record Item; B: Record Item;
+    begin
+        asserterror A.TransferFields(B, false, true);
+    end;
+    procedure InvalidFlag()
+    var A: Record Item; B: Record Item;
+    begin
+        asserterror A.TransferFields(B, 1);
+    end;
 }"#;
     for (proc, detail) in [
         ("Language", "1033"),
@@ -9164,6 +9174,8 @@ fn unsupported_session_and_conversion_calls_escape_asserterror() {
         ("JsonDate", "AsDate"),
         ("SharedCopy", "Copy"),
         ("OtherTable", "TransferFields"),
+        ("ThirdArgument", "TransferFields"),
+        ("InvalidFlag", "TransferFields"),
     ] {
         let result = run(
             &[
@@ -9285,4 +9297,103 @@ fn record_copy_shares_only_rows_and_keeps_invocations_isolated() {
         );
     }
     ok(run(&files, "Copy Cases", "Persistent", vec![]));
+}
+
+#[test]
+fn transfer_fields_respects_composite_keys_and_skips_validation() {
+    let table = r#"table 50110 "Transfer Line"
+{
+    fields
+    {
+        field(1; Amount; Integer)
+        {
+            trigger OnValidate()
+            begin
+                Error('TransferFields ran OnValidate');
+            end;
+        }
+        field(2; Document; Code[10]) { }
+        field(3; Note; Text[20]) { }
+        field(4; LineNo; Integer) { }
+    }
+    keys { key(PK; Document, LineNo) { } key(ByAmount; Amount) { } }
+}"#;
+    let cu = r#"codeunit 50111 "Transfer Cases"
+{
+    procedure CheckFields()
+    var Src: Record "Transfer Line"; Dest: Record "Transfer Line";
+    begin
+        Src.Document := 'A';
+        Src.LineNo := 10;
+        Src.Amount := 42;
+        Dest.Document := 'B';
+        Dest.LineNo := 20;
+        Dest.Note := 'stale';
+        Dest.Insert();
+        Dest.SetCurrentKey(Amount);
+        Dest.SetRange(Document, 'B');
+        Dest.TransferFields(Src, false);
+        Dest.TestField(Document, 'B');
+        Dest.TestField(LineNo, 20);
+        Dest.TestField(Amount, 42);
+        Dest.TestField(Note, '');
+        if Dest.GetFilter(Document) <> 'B' then
+            Error('Lost filter');
+        Dest.Get('B', 20);
+        Dest.TestField(Note, 'stale');
+        Dest.TransferFields(Src, true);
+        Dest.TestField(Document, 'A');
+        Dest.TestField(LineNo, 10);
+        Dest.TestField(Amount, 42);
+        Src.LineNo := 30;
+        Dest.TransferFields(Src);
+        Dest.TestField(LineNo, 30);
+    end;
+}"#;
+    ok(run(
+        &[("/ws/Line.al", table), ("/ws/Cases.al", cu)],
+        "Transfer Cases",
+        "CheckFields",
+        vec![],
+    ));
+}
+
+#[test]
+fn transfer_fields_reads_temporary_buffers_without_sharing_rows() {
+    let cu = r#"codeunit 50111 "Transfer Cases"
+{
+    procedure CheckBuffers()
+    var
+        Src: Record Item temporary;
+        AliasItem: Record Item temporary;
+        Dest: Record Item temporary;
+        Persisted: Record Item;
+    begin
+        Src."No." := 'A';
+        Src.Insert();
+        AliasItem.Copy(Src, true);
+        AliasItem.Description := 'unsaved';
+        Dest.TransferFields(AliasItem, false);
+        Dest.TestField("No.", '');
+        Dest.TestField(Description, 'unsaved');
+        if not Dest.IsEmpty() then
+            Error('Shared source rows');
+        Persisted.TransferFields(AliasItem, true);
+        Persisted.TestField("No.", 'A');
+        Persisted.TestField(Description, 'unsaved');
+        Persisted."No." := 'B';
+        Dest.TransferFields(Persisted);
+        Dest.Insert();
+        if Src.Get('B') or not Persisted.IsEmpty() then
+            Error('Leaked temporary insert');
+        Src.Get('A');
+        Src.TestField(Description, '');
+    end;
+}"#;
+    ok(run(
+        &[("/ws/Item.al", ITEM_TABLE), ("/ws/Cases.al", cu)],
+        "Transfer Cases",
+        "CheckBuffers",
+        vec![],
+    ));
 }
