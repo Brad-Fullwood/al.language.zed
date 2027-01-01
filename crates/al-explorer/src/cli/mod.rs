@@ -323,7 +323,9 @@ pub fn run(cli: Cli) -> ExitCode {
         Commands::Entrypoints => insight::cmd_entrypoints(cli.json),
         Commands::Graph { format } => insight::cmd_graph(&format, cli.json),
         Commands::InsightStats => insight::cmd_insight_stats(cli.json),
-        Commands::DeadCode => insight::cmd_dead_code(cli.json),
+        Commands::DeadCode { include_package } => {
+            insight::cmd_dead_code(include_package.as_deref(), cli.json)
+        }
         Commands::Impact { symbol, table } => insight::cmd_impact(&symbol, table, cli.json),
         Commands::SuggestEvent {
             object,

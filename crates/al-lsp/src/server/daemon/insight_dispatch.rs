@@ -224,8 +224,18 @@ pub(super) fn dispatch_insight_stats(workspace: &Workspace, id: u64) -> Response
     }
 }
 
-pub(super) fn dispatch_dead_code(workspace: &Workspace, id: u64) -> Response {
-    match al_analysis::queries::dead_code::dead_code(workspace) {
+pub(super) fn dispatch_dead_code(
+    workspace: &Workspace,
+    id: u64,
+    params: &serde_json::Value,
+) -> Response {
+    use al_analysis::queries::dead_code::{dead_code, dead_code_including_package};
+    let result = match super::optional_non_empty_string(params, "includePackage") {
+        Ok(Some(name)) => dead_code_including_package(workspace, name),
+        Ok(None) => dead_code(workspace).map_err(Into::into),
+        Err(error) => return rpc_error(id, error_codes::INVALID_PARAMS, &error),
+    };
+    match result {
         Ok(unused) => serialized_response(id, &unused, "deadCode"),
         Err(error) => Response {
             id,
@@ -1062,9 +1072,23 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_dead_code_validates_package_scope() {
+        let ws = Workspace::new();
+        for name in [serde_json::json!(false), serde_json::json!(" ")] {
+            assert_invalid_params(&dispatch_dead_code(
+                &ws,
+                10,
+                &serde_json::json!({"includePackage": name}),
+            ));
+        }
+        let resp = dispatch_dead_code(&ws, 10, &serde_json::json!({"includePackage": "Missing"}));
+        assert!(resp.error.unwrap().message.contains("Missing"));
+    }
+
+    #[test]
     fn dispatch_dead_code_returns_array_result() {
         let ws = Workspace::new();
-        let resp = dispatch_dead_code(&ws, 10);
+        let resp = dispatch_dead_code(&ws, 10, &serde_json::json!({}));
         assert!(resp.error.is_none());
         let value = resp.result.expect("dead_code must carry a result");
         assert!(

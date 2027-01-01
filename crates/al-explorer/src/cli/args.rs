@@ -649,7 +649,11 @@ Examples:
     InsightStats,
     /// Find unused code (procedures, fields, orphaned subscribers)
     #[command(name = "dead-code")]
-    DeadCode,
+    DeadCode {
+        /// Count callers in one loaded dependency by name. Requires embedded AL source.
+        #[arg(long)]
+        include_package: Option<String>,
+    },
     /// Dependency impact analysis — who consumes this symbol?
     Impact {
         /// Symbol to analyze (e.g., "Customer", "Customer.\"Credit Limit\"", "Sales-Post.PostDocument")
@@ -1128,6 +1132,30 @@ mod clap_wiring_tests {
                 "18",
                 "--source-dir",
                 "App"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dead_code_include_package_is_opt_in() {
+        assert!(matches!(
+            parse(&["dead-code"]).unwrap().command,
+            Commands::DeadCode {
+                include_package: None
+            }
+        ));
+        let cli = parse(&["dead-code", "--include-package", "Dependency Source"]).unwrap();
+        assert!(
+            matches!(cli.command, Commands::DeadCode { include_package: Some(name) } if name == "Dependency Source")
+        );
+        assert!(
+            parse(&[
+                "dead-code",
+                "--include-package",
+                "A",
+                "--include-package",
+                "B"
             ])
             .is_err()
         );

@@ -601,24 +601,45 @@ pub(crate) fn run_classified_report(
     format_fn: impl FnOnce(&serde_json::Value),
     exit_fn: impl Fn(&serde_json::Value) -> ExitCode,
 ) -> ExitCode {
-    run_report(method, None, json, None, format_fn, |client, result| {
-        let Some(total) = result["total"].as_u64() else {
-            return Ok(exit_fn(result));
-        };
-        let rows = list_rows(result)
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        if rows.iter().all(|row| row.get(column).is_some()) {
-            let code = exit_fn(result);
-            if rows.len() as u64 == total || code != ExitCode::SUCCESS {
-                return Ok(code);
+    run_scoped_classified_report(method, None, column, json, format_fn, exit_fn)
+}
+
+pub(crate) fn run_scoped_classified_report(
+    method: &str,
+    scope: Option<serde_json::Value>,
+    column: &str,
+    json: bool,
+    format_fn: impl FnOnce(&serde_json::Value),
+    exit_fn: impl Fn(&serde_json::Value) -> ExitCode,
+) -> ExitCode {
+    run_report(
+        method,
+        scope.clone(),
+        json,
+        None,
+        format_fn,
+        |client, result| {
+            let Some(total) = result["total"].as_u64() else {
+                return Ok(exit_fn(result));
+            };
+            let rows = list_rows(result)
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if rows.iter().all(|row| row.get(column).is_some()) {
+                let code = exit_fn(result);
+                if rows.len() as u64 == total || code != ExitCode::SUCCESS {
+                    return Ok(code);
+                }
             }
-        }
-        let params = serde_json::json!({"fields": [column], "limit": usize::MAX, "offset": 0});
-        let full = request_checked(client, method, Some(params))?;
-        Ok(exit_fn(&full))
-    })
+            let mut params = scope.unwrap_or_default();
+            params["fields"] = serde_json::json!([column]);
+            params["limit"] = serde_json::json!(usize::MAX);
+            params["offset"] = serde_json::json!(0);
+            let full = request_checked(client, method, Some(params))?;
+            Ok(exit_fn(&full))
+        },
+    )
 }
 
 fn run_report(

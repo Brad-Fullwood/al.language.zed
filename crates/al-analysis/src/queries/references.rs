@@ -1,6 +1,6 @@
 //! Find references query.
 pub mod journey;
-mod package;
+pub(super) mod package;
 pub use package::{references_including_package, PackageReferenceError};
 
 use al_syntax::IdentifierText;

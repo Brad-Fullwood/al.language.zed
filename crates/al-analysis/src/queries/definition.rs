@@ -64,6 +64,7 @@ pub(super) struct DefinitionSource<'tree> {
     pub(super) text: &'tree str,
     resolver: al_syntax::TypeResolver<'tree>,
     by_object: Option<HashMap<usize, ObjectBindings<'tree>>>,
+    require_member_binding: bool,
 }
 
 type ProcedureNames<'tree> = HashMap<String, Vec<tree_sitter::Node<'tree>>>;
@@ -81,6 +82,7 @@ impl<'tree> DefinitionSource<'tree> {
             text,
             resolver: al_syntax::TypeResolver::new(tree, text),
             by_object: None,
+            require_member_binding: false,
         }
     }
 
@@ -88,6 +90,16 @@ impl<'tree> DefinitionSource<'tree> {
         Self {
             by_object: Some(Default::default()),
             ..Self::single(tree, text)
+        }
+    }
+
+    /// Package callers can only establish use of a workspace member through
+    /// a resolved receiver. Navigation's last-resort procedure name search
+    /// would count an unrelated bare call as a use of the first match.
+    pub(super) fn bound_members(tree: &'tree tree_sitter::Tree, text: &'tree str) -> Self {
+        Self {
+            require_member_binding: true,
+            ..Self::batch(tree, text)
         }
     }
 
@@ -306,6 +318,10 @@ pub(super) fn definition_at<'tree>(
             }
         }
         None => {}
+    }
+
+    if file.require_member_binding {
+        return Ok(None);
     }
 
     // An enum value's own name in its header is that value. The object-name

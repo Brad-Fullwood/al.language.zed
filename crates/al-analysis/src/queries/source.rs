@@ -1210,7 +1210,7 @@ fn publisher_not_found(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use al_symbols::*;
 
@@ -1467,7 +1467,7 @@ mod tests {
     }
 
     /// Writes a NAVX package whose `NavxManifest.xml` is `manifest`.
-    fn write_package(
+    pub(in crate::queries) fn write_package(
         path: &std::path::Path,
         manifest: &str,
         symbols: &str,
