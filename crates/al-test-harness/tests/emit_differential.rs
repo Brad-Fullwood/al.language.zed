@@ -1339,3 +1339,46 @@ fn native_extension_target_names_the_declaring_app_like_alc() {
     assert_eq!(alc_target, target(&native_app));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+#[ignore = "requires AL_TOOL_PATH and dotnet"]
+fn report_extension_matches_alc_against_a_compiled_dependency() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let package = root.path().join("base.app");
+    let manifest = small_manifest(serde_json::json!({"name": "Report Base"}));
+    write_files(
+        &base,
+        &manifest,
+        &[(
+            "Base.al",
+            include_str!("../../al-emit/tests/fixtures/report_dependency/Base.al"),
+        )],
+    );
+    let output = run_alc(&base, &package, &base.join(".alpackages"));
+    assert!(package.is_file(), "alc wrote no base package:\n{output}");
+
+    let extension = small_manifest(serde_json::json!({
+        "id": "20000000-1111-2222-3333-123456789abc",
+        "name": "Report Extension",
+        "dependencies": [{
+            "id": manifest["id"], "name": manifest["name"],
+            "publisher": manifest["publisher"], "version": manifest["version"]
+        }]
+    }));
+    let built = build_copies(|project| {
+        write_files(
+            project,
+            &extension,
+            &[(
+                "Extension.al",
+                include_str!("../../al-emit/tests/fixtures/report_dependency/Extension.al"),
+            )],
+        );
+        std::fs::copy(&package, project.join(".alpackages/base.app")).unwrap();
+    });
+    assert_eq!(
+        BothBuilds::symbols(&built.native)["ReportExtensions"],
+        BothBuilds::symbols(&built.alc)["ReportExtensions"]
+    );
+}

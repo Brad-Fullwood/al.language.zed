@@ -116,6 +116,8 @@ pub struct ExternalSymbols {
     pub field_types: std::collections::HashMap<(String, String), String>,
     /// (table name, field name) → field number.
     pub field_ids: std::collections::HashMap<(String, String), i32>,
+    /// Dataset anchors of unambiguous dependency reports.
+    pub(crate) report_dataitems: BaseDataItems,
     /// Page name → its SourceTable name.
     pub page_source_tables: std::collections::HashMap<String, String>,
     /// `(kind, lowercase object name)` for binding checks that must distinguish
@@ -315,6 +317,7 @@ pub fn build_symbol_reference_with_internals(
         pages: &pages,
         page_source_tables: &page_source_tables,
         report_dataitems: &report_dataitems,
+        dependency_dataitems: &external.report_dataitems,
         enum_interfaces: &enum_interfaces,
     };
 
@@ -420,13 +423,14 @@ type FieldTypes = std::collections::HashMap<(String, String), String>;
 
 /// A dataitem of a base report: its table, the dataitem around it and how many
 /// dataitems enclose it.
-struct BaseDataItem {
-    table: String,
-    owner: Option<String>,
-    depth: usize,
+#[derive(Clone)]
+pub(crate) struct BaseDataItem {
+    pub(crate) table: String,
+    pub(crate) owner: Option<String>,
+    pub(crate) depth: usize,
 }
 
-type BaseDataItems = std::collections::HashMap<(String, String), BaseDataItem>;
+pub(crate) type BaseDataItems = std::collections::HashMap<(String, String), BaseDataItem>;
 
 /// The lookups every symbol-reference emitter needs, threaded as one reference.
 struct SymbolRefCtx<'a> {
@@ -437,6 +441,7 @@ struct SymbolRefCtx<'a> {
     pages: &'a std::collections::HashMap<i32, &'a EmitObject>,
     page_source_tables: &'a std::collections::HashMap<String, String>,
     report_dataitems: &'a BaseDataItems,
+    dependency_dataitems: &'a BaseDataItems,
     enum_interfaces: &'a std::collections::HashMap<String, Vec<String>>,
 }
 
@@ -705,17 +710,26 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         // Added dataitems (recursive) and the flattened added columns, resolved
         // against the base report's dataitem tables.
         let base_report = e.extends.as_deref().unwrap_or("").to_lowercase();
+        let external_report = lookup(resolver, ObjectKind::Report, &base_report)
+            .is_some_and(|reference| reference.module_id.is_some());
+        let report_dataitems = if external_report {
+            ctx.dependency_dataitems
+        } else {
+            *report_dataitems
+        };
         let dataitems: Vec<Value> = obj
             .dataset_changes
             .iter()
             .flat_map(|dc| {
                 let anchor = report_dataitems.get(&(base_report.clone(), dc.anchor.to_lowercase()));
-                let depth = anchor.map_or(0, |item| item.depth);
+
                 // `addafter` and `addbefore` put the dataitem next to the anchor.
-                let (owner, depth) = if matches!(dc.kind.as_str(), "addbefore" | "addafter") {
-                    (anchor.and_then(|item| item.owner.as_deref()), depth)
-                } else {
-                    (Some(dc.anchor.as_str()), depth + 1)
+                let (owner, depth) = match anchor {
+                    Some(item) if matches!(dc.kind.as_str(), "addbefore" | "addafter") => {
+                        (item.owner.as_deref(), item.depth)
+                    }
+                    Some(item) => (Some(dc.anchor.as_str()), item.depth + 1),
+                    None => (None, 0),
                 };
                 dc.dataitems.iter().map(move |item| (item, owner, depth))
             })
@@ -736,6 +750,12 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         for dc in &obj.dataset_changes {
             let table = report_dataitems
                 .get(&(base_report.clone(), dc.anchor.to_lowercase()))
+                // A local table can shadow the dependency in the merged field map.
+                .filter(|item| {
+                    !external_report
+                        || lookup(resolver, ObjectKind::Table, &item.table)
+                            .is_some_and(|table| table.module_id.is_some())
+                })
                 .map(|item| item.table.to_lowercase())
                 .unwrap_or_default();
             for QueryColumn { name, source, .. } in &dc.columns {
