@@ -12,6 +12,8 @@ mod arguments;
 mod chains;
 #[path = "fields/containers.rs"]
 mod containers;
+#[path = "fields/deprecated.rs"]
+mod deprecated;
 #[path = "fields/extensions.rs"]
 mod extensions;
 #[path = "fields/hints.rs"]

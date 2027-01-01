@@ -9,8 +9,8 @@ use url::Url;
 
 use super::call_context::{accepts_array, CallContext, ValueEdit};
 use super::completions::{
-    builtin_item, from_lsp_completion, needs_quoting, procedure_item, quoted_name, CompletionEntry,
-    CompletionKind,
+    append_overloads, builtin_item, from_lsp_completion, needs_quoting, procedure_item,
+    quoted_name, CompletionEntry, CompletionKind,
 };
 use super::{property_completions, signature, Position};
 use crate::resolution;
@@ -98,7 +98,7 @@ pub(super) fn argument_items(
         })
         .or_else(|| call.as_ref().and_then(|call| site.call_node(call)));
     let variables = std::cell::LazyCell::new(|| site.visible_variables(anchor, scope));
-    let accepts = site.accepts_edit(Some(&edit));
+    let score = site.edit_score(Some(&edit));
     let mut items = value_items(
         &site,
         assignment,
@@ -106,7 +106,7 @@ pub(super) fn argument_items(
         scope,
         None,
         |ty, context, owner| match variables.as_ref().map_err(|err| *err)? {
-            Some(vars) => site.values(ty, context, vars, owner, &accepts, edit.arguments.is_some()),
+            Some(vars) => site.values(ty, context, vars, owner, &score, edit.arguments.is_some()),
             None => Ok(None),
         },
     )?;
@@ -182,8 +182,8 @@ pub(super) fn member_value_items(
             let known = expected.accepts_value(&expected, context) == Some(true);
             let accepts = |member: &&CompletionCandidate| {
                 let method = match member.kind {
-                    CompletionCandidateKind::Method { accepts_call }
-                        if !accepts_call || context == ConversionContext::VarArgument =>
+                    CompletionCandidateKind::Method { call_score }
+                        if call_score.is_none() || context == ConversionContext::VarArgument =>
                     {
                         return false
                     }
@@ -618,7 +618,7 @@ impl CallContext<'_> {
         context: ConversionContext,
         variables: &[al_syntax::VariableDecl],
         owner: Option<&str>,
-        accepts: &impl Fn(resolution::completion::Callable<'_>) -> bool,
+        score: &impl Fn(resolution::completion::Callable<'_>) -> Option<usize>,
         replacing_call: bool,
     ) -> Items {
         let mut expected = TypeShape::parse(ty);
@@ -727,6 +727,7 @@ impl CallContext<'_> {
                             documentation: None,
                             insert_text: Some(ordinal.to_string()),
                             sort_text: None,
+                            deprecated: false,
                         });
                     }
                 }
@@ -741,6 +742,7 @@ impl CallContext<'_> {
                 items.push(CompletionEntry {
                     insert_text: needs_quoting(&variable.name).then(|| quoted_name(&variable.name)),
                     sort_text: Some(format!("0_{}", variable.name)),
+                    deprecated: false,
                     label: variable.name.clone(),
                     kind: CompletionKind::Variable,
                     detail: Some(candidate),
@@ -749,32 +751,45 @@ impl CallContext<'_> {
             }
         }
         if !by_ref {
+            let mut ranked = Vec::new();
             for procedure in self.procedures() {
-                if procedure
+                if !procedure
                     .detail
                     .as_deref()
                     .and_then(resolution::type_text::extract_return_type)
                     .is_some_and(compatible)
-                    && accepts(resolution::completion::Callable::Source(
-                        procedure,
-                        self.procedure_node(procedure),
-                    ))
                 {
-                    items.push(procedure_item(procedure));
+                    continue;
+                }
+                let declaration = self.procedure_node(procedure);
+                if let Some(exact) = score(resolution::completion::Callable::Source(
+                    procedure,
+                    declaration,
+                )) {
+                    ranked.push((
+                        Some(exact),
+                        procedure_item(procedure, declaration, self.text),
+                    ));
                 }
             }
+            append_overloads(&mut items, &mut ranked);
             // Explicit parentheses rule out every literal. Otherwise keep
             // small finite domains free of unrelated functions like Confirm.
             if !finite || replacing_call {
                 let types = signature::builtin_types(self.workspace)?;
-                items.extend(
-                    resolution::globals::functions(&types, self.target())
-                        .filter(|f| {
-                            f.return_type().is_some_and(compatible)
-                                && accepts(resolution::completion::Callable::Builtin(*f))
-                        })
-                        .map(builtin_item),
-                );
+                let deprecated =
+                    resolution::globals::deprecation_check(self.workspace, Some(self.uri));
+                for function in resolution::globals::functions(&types, self.target()) {
+                    if function.return_type().is_some_and(compatible) {
+                        if let Some(exact) =
+                            score(resolution::completion::Callable::Builtin(function))
+                        {
+                            ranked
+                                .push((Some(exact), builtin_item(function, deprecated(function))));
+                        }
+                    }
+                }
+                append_overloads(&mut items, &mut ranked);
             }
         }
         Ok(Some(items))

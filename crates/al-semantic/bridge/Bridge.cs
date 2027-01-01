@@ -854,6 +854,7 @@ internal class CodeAnalysisBridge
                 returnType = m.ReturnType,
                 isStatic = m.IsStatic,
                 onPremOnly = m.OnPremOnly,
+                deprecatedSince = m.DeprecatedSince,
                 documentation = "",
             }).ToArray(),
             enumValues = t.EnumValues.ToArray(),
@@ -1842,9 +1843,14 @@ internal class CodeAnalysisBridge
             // Scope is per overload. Keep every method in the shared catalog
             // so nested applications can have different deployment targets.
             var onPremOnly = Prop(ms, mst, "CompilationScope")?.ToString() == "OnPrem";
+            // Deprecation is scoped to an overload and the consuming app's
+            // runtime. Read the lower bound without parsing the localized message.
+            var deprecated = Prop(ms, mst, "Deprecated");
+            var since = Prop(deprecated, "GetFirstLowerBound")?.ToString();
             ti.Methods.Add(new BMethodInfo
             {
-                Name = name, IsStatic = isStatic, OnPremOnly = onPremOnly, Params = parms, ReturnType = retType
+                Name = name, IsStatic = isStatic, OnPremOnly = onPremOnly, Params = parms, ReturnType = retType,
+                DeprecatedSince = Version.TryParse(since, out var version) ? new[] { version.Major, version.Minor } : null
             });
         }
     }
@@ -2079,7 +2085,15 @@ internal class CodeAnalysisBridge
 }
 
 internal class BTypeInfo { public string Name = ""; public List<BMethodInfo> Methods = new(); public List<string> EnumValues = new(); }
-internal class BMethodInfo { public string Name = ""; public bool IsStatic; public bool OnPremOnly; public List<BParamInfo> Params = new(); public string? ReturnType; }
+internal class BMethodInfo
+{
+    public string Name = "";
+    public bool IsStatic;
+    public bool OnPremOnly;
+    public int[]? DeprecatedSince;
+    public List<BParamInfo> Params = new();
+    public string? ReturnType;
+}
 internal class BParamInfo
 {
     public string Name = "";

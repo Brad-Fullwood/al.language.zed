@@ -633,7 +633,8 @@ mod tests {
         let symbols = r#"{
             "InternalsVisibleToModules":[{"AppId":"c18eed3d-478c-416f-867a-7e0824179478","Name":"Carrier","Publisher":"Depot"}],
             "Namespaces":[{"Name":"Accounts","Tables":[{"Id":50131,"Name":"Routes",
-                "Methods":[{"Name":"Choose","IsProtected":true},{"Name":"Confirm"}]}],
+                "Methods":[{"Name":"Choose","IsProtected":true},
+                    {"Name":"Confirm","Attributes":[{"Name":"Obsolete","Arguments":[{"Value":"Use Choose."}]}]}]}],
                 "EnumTypes":[{"Id":50132,"Name":"Status","Values":[
                     {"Name":"Current"},
                     {"Name":"Old","Ordinal":1,"Properties":[{"Name":"ObsoleteState","Value":"Pending"}]}
@@ -664,6 +665,8 @@ mod tests {
             .unwrap()
             .methods;
         assert!(methods[0].is_protected);
+        assert!(methods[0].obsolete_attribute().is_none());
+        assert!(methods[1].obsolete_attribute().is_some());
         assert!(!methods[0].is_internal && !methods[0].is_local && !methods[1].is_protected);
         set_cached_schema(&cache, &path, 9);
         assert!(cache.load(&path).is_none());

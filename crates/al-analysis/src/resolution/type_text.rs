@@ -449,6 +449,7 @@ mod tests {
         let method = al_semantic::BuiltinMethod {
             is_static: false,
             on_prem_only: false,
+            deprecated_since: None,
             name: "Get".into(),
             parameters: vec![
                 al_semantic::MethodParameter {
@@ -476,6 +477,7 @@ mod tests {
         let method = al_semantic::BuiltinMethod {
             is_static: false,
             on_prem_only: false,
+            deprecated_since: None,
             name: "Init".into(),
             parameters: Vec::new(),
             return_type: None,

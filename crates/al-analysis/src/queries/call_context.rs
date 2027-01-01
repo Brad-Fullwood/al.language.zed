@@ -417,17 +417,17 @@ impl<'a> CallContext<'a> {
     /// Infer surviving operands once, even for a Record with hundreds
     /// of methods. For () check just the required count. A name without
     /// parentheses accepts every method: its arguments come next.
-    pub(super) fn accepts_edit(
+    pub(super) fn edit_score(
         &self,
         edit: Option<&ValueEdit<'_>>,
-    ) -> impl Fn(resolution::completion::Callable<'_>) -> bool + use<'_, 'a> {
+    ) -> impl Fn(resolution::completion::Callable<'_>) -> Option<usize> + use<'_, 'a> {
         use resolution::completion::Callable;
         let arguments = edit
             .and_then(|edit| edit.arguments.as_deref())
             .map(|ranges| self.infer_arguments(ranges));
         move |method| {
             let Some(arguments) = &arguments else {
-                return true;
+                return Some(0);
             };
             if arguments.is_empty() {
                 return match method {
@@ -436,11 +436,12 @@ impl<'a> CallContext<'a> {
                         .is_none_or(|counts| counts.contains(&0)),
                     Callable::Package(method) => method.parameters.is_empty(),
                     Callable::Builtin(method) => !method.requires_arguments(),
-                };
+                }
+                .then_some(0);
             }
             let signature = super::signature::for_candidate(method);
-            signature.accepts_arity(arguments.len())
-                && self.score_signature(arguments, &signature).is_some()
+            signature.accepts_arity(arguments.len()).then_some(())?;
+            self.score_signature(arguments, &signature)
         }
     }
 
