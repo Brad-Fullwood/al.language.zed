@@ -44,4 +44,3 @@ gap	codeunit.run.used	Codeunit.Run object IDs and transaction semantics are unsu
 gap	enum.cap.language	Changing language is unsupported. Local formatting and captions use English (1033).
 gap	codeunit.run.used.nowrite	Codeunit.Run object IDs and transaction semantics are unsupported.
 gap	codeunit.run.used.afterwrite	Codeunit.Run object IDs and transaction semantics are unsupported.
-gap	format.dur.2	not run locally: Format: standard format 2 of a Duration

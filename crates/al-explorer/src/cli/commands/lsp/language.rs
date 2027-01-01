@@ -360,6 +360,17 @@ pub fn cmd_hover(file: &str, line: u32, col: u32, json: bool) -> ExitCode {
 }
 
 pub fn cmd_position_query(method: &str, file: &str, line: u32, col: u32, json: bool) -> ExitCode {
+    cmd_position_query_with_package(method, file, line, col, json, None)
+}
+
+pub fn cmd_position_query_with_package(
+    method: &str,
+    file: &str,
+    line: u32,
+    col: u32,
+    json: bool,
+    package: Option<&str>,
+) -> ExitCode {
     let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
@@ -368,11 +379,14 @@ pub fn cmd_position_query(method: &str, file: &str, line: u32, col: u32, json: b
         Ok(uri) => uri,
         Err(error) => return report_error(&error, json),
     };
-    let params = serde_json::json!({
+    let mut params = serde_json::json!({
         "uri": uri,
         "line": line.saturating_sub(1),
         "character": col.saturating_sub(1),
     });
+    if let Some(package) = package {
+        params["includePackage"] = serde_json::json!(package);
+    }
     match request_checked(&mut client, method, Some(params)) {
         Ok(result) => {
             if json {

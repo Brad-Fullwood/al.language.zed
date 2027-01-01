@@ -217,6 +217,8 @@ pub struct CachedObjectInfo {
     pub name: String,
     /// Byte range of the object declaration in the file.
     pub range: tree_sitter::Range,
+    /// Captured when indexing so a type menu never reopens each source.
+    pub obsolete_state: Option<al_syntax::binding::ObsoleteState>,
 }
 
 /// One owner of an object name: the declaring file, the object kind
@@ -1604,6 +1606,10 @@ pub fn collect_object_declarations(
             id: info.id,
             name: info.name,
             range: info.range,
+            obsolete_state: tree
+                .root_node()
+                .descendant_for_byte_range(info.range.start_byte, info.range.end_byte)
+                .and_then(|node| al_syntax::binding::ObsoleteState::on(node, content.as_bytes())),
         })
         .collect()
 }

@@ -11,11 +11,20 @@
 use std::path::Path;
 
 fn main() {
+    // Zed builds the chosen directory with Cargo defaults. Only the root
+    // package may register language servers, locators and context servers.
+    println!("cargo:rustc-check-cfg=cfg(al_full_editor)");
+    match env!("CARGO_PKG_NAME") {
+        "zed-al" => println!("cargo:rustc-cfg=al_full_editor"),
+        "zed-al-debugger" => {}
+        name => panic!("unknown AL extension package: {name}"),
+    }
+
     // Declare the cfg so `#[cfg(zed_api_0_8)]` never trips the unexpected-cfg
     // lint (Rust 1.80+), whether or not we end up setting it.
     println!("cargo:rustc-check-cfg=cfg(zed_api_0_8)");
 
-    // The root package is the workspace root, so Cargo.lock sits next to this.
+    // Each extension is its own workspace root with its own Cargo.lock.
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
         .expect("Cargo must provide CARGO_MANIFEST_DIR to build scripts");
     let lock_path = Path::new(&manifest_dir).join("Cargo.lock");

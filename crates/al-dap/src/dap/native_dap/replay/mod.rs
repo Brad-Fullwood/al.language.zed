@@ -226,19 +226,30 @@ impl ReplaySession {
     }
 
     /// The recorded line a 1-based client line of a file stands for: a
-    /// snapshot source by its file name, anything else through the workspace
+    /// snapshot source by its registered path, anything else through the workspace
     /// index, which also gives the object's line shift.
     fn target_of(&self, path: &str, line: i64, resolve: Resolver<'_>) -> Option<LineKey> {
         let p = Path::new(path);
         let (object_type, number, shift) = if p.starts_with(&self.sources_dir) {
             let (t, n) = sources::object_of_file_name(&p.file_name()?.to_string_lossy())?;
+            // A nested copy or a differently spelled id can parse to the
+            // same object without being the source shown by this replay.
+            if self.files.get(&(t, n))?.as_path() != p {
+                return None;
+            }
             (t.as_i8(), n, 0)
         } else if let Some(r) = resolve(path, line) {
             (i8::try_from(r.object_type).ok()?, r.object_id, r.line_shift)
         } else {
             // A frame file that the workspace index does not know, such as a
             // dependency package's source.
-            let (t, n) = self.files.iter().find(|(_, f)| f.as_path() == p)?.0;
+            // Only the workspace resolver can disambiguate a shared file
+            // by line. HashMap iteration order cannot select the object.
+            let mut matches = self.files.iter().filter(|(_, f)| f.as_path() == p);
+            let (t, n) = matches.next()?.0;
+            if matches.next().is_some() {
+                return None;
+            }
             (t.as_i8(), *n, self.shift_of(*t, *n))
         };
         let line = u16::try_from(line.checked_sub(1)?.checked_add(shift)?).ok()?;
@@ -297,7 +308,11 @@ impl ReplaySession {
                 "column": 0,
                 "endLine": 0,
                 "endColumn": 0,
-                "message": "",
+                "message": if targets[i].is_none() {
+                    "Cannot resolve this source and line to a unique object in the snapshot."
+                } else {
+                    ""
+                },
             }));
         }
         if !kept.is_empty() {

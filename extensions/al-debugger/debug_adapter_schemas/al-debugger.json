@@ -1,0 +1,302 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$comment": "First-party native AL debugger configuration. See crates/al-dap/src/dap/bc_debug/session_config.rs and crates/al-dap/src/dap/request_mode.rs.",
+  "type": "object",
+  "required": [
+    "adapter",
+    "label",
+    "request"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "adapter": {
+      "type": "string",
+      "const": "al-debugger"
+    },
+    "label": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "request": {
+      "type": "string",
+      "enum": [
+        "launch",
+        "attach"
+      ],
+      "description": "Launch publishes and starts a session, or replays a snapshot. Attach connects to a running session or captures a snapshot."
+    },
+    "build": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object"
+        }
+      ],
+      "description": "Optional Zed build task. Native launch already performs a build."
+    },
+    "environmentType": {
+      "type": "string",
+      "enum": [
+        "OnPrem",
+        "Sandbox",
+        "Production"
+      ]
+    },
+    "environmentName": {
+      "type": "string"
+    },
+    "server": {
+      "type": "string",
+      "description": "Business Central server URL for an on-premises connection."
+    },
+    "serverInstance": {
+      "type": "string"
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "tenant": {
+      "type": "string",
+      "description": "Business Central tenant identifier."
+    },
+    "tenantPurpose": {
+      "type": "string",
+      "description": "Reason for connecting to this tenant."
+    },
+    "authentication": {
+      "type": "string",
+      "enum": [
+        "MicrosoftEntraID",
+        "AAD"
+      ],
+      "description": "The native adapter uses Microsoft Entra authentication."
+    },
+    "allowProduction": {
+      "type": "boolean",
+      "description": "Permit production snapshot capture. Tenant checks still apply."
+    },
+    "allowUnverifiedNative": {
+      "type": "boolean",
+      "description": "Allow launch to publish a package checked only by the native emitter."
+    },
+    "validateServerCertificate": {
+      "type": "boolean",
+      "description": "Set to false only if you accept the risk of server impersonation."
+    },
+    "acceptInvalidCerts": {
+      "type": "boolean",
+      "description": "Disables certificate verification when true. Must be the inverse of validateServerCertificate when both are set."
+    },
+    "startupCompany": {
+      "type": "string"
+    },
+    "startupObjectType": {
+      "type": "string",
+      "enum": [
+        "Page",
+        "Table",
+        "Report",
+        "Query"
+      ]
+    },
+    "startupObjectId": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "launchBrowser": {
+      "type": "boolean"
+    },
+    "schemaUpdateMode": {
+      "type": "string",
+      "enum": [
+        "Synchronize",
+        "Recreate",
+        "ForceSync"
+      ]
+    },
+    "dependencyPublishingOption": {
+      "type": "string",
+      "enum": [
+        "Default",
+        "Ignore",
+        "Strict"
+      ]
+    },
+    "sessionId": {
+      "type": "integer",
+      "minimum": -1,
+      "description": "Attach to this session. Use -1 to wait for the next matching session."
+    },
+    "userId": {
+      "type": "string"
+    },
+    "breakOnNext": {
+      "type": "string",
+      "enum": [
+        "WebServiceClient",
+        "WebClient",
+        "Background",
+        "ClientService",
+        "Agent"
+      ],
+      "description": "Choose the client to attach to. Capture requires this choice and cannot record an Agent session."
+    },
+    "breakOnError": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "None",
+            "False",
+            "All",
+            "True",
+            "ExcludeTry"
+          ]
+        }
+      ]
+    },
+    "breakOnRecordWrite": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "None",
+            "False",
+            "All",
+            "True",
+            "ExcludeTemporary"
+          ]
+        }
+      ]
+    },
+    "enableSqlInformationDebugger": {
+      "type": "boolean"
+    },
+    "enableLongRunningSqlStatements": {
+      "type": "boolean"
+    },
+    "longRunningSqlStatementsThreshold": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "numberOfSqlStatements": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "snapshot": {
+      "type": "string",
+      "enum": [
+        "capture"
+      ],
+      "description": "Record a snapshot during an attach request."
+    },
+    "snapshotFileName": {
+      "type": "string",
+      "pattern": "\\S",
+      "description": "Snapshot archive to replay with a launch request."
+    },
+    "snapshotVerbosity": {
+      "type": "string",
+      "enum": [
+        "SnapPoint",
+        "Full"
+      ],
+      "default": "SnapPoint"
+    },
+    "snapshotOutputPath": {
+      "type": "string",
+      "description": "Directory for captured snapshots."
+    },
+    "snapshotPort": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "snapshot"
+        ]
+      },
+      "then": {
+        "properties": {
+          "request": {
+            "const": "attach"
+          },
+          "breakOnNext": {
+            "not": {
+              "const": "Agent"
+            }
+          }
+        },
+        "required": [
+          "breakOnNext"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "snapshotFileName"
+        ]
+      },
+      "then": {
+        "properties": {
+          "request": {
+            "const": "launch"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "validateServerCertificate"
+        ],
+        "properties": {
+          "validateServerCertificate": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "acceptInvalidCerts": {
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "validateServerCertificate"
+        ],
+        "properties": {
+          "validateServerCertificate": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "acceptInvalidCerts": {
+            "const": true
+          }
+        }
+      }
+    }
+  ]
+}

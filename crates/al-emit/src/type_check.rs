@@ -207,7 +207,7 @@ enum Type {
     /// A literal of one character, which is a Text and converts as a Char.
     OneCharacter,
     /// A type that converts to and from itself and Variant only.
-    Closed(String),
+    Closed(Box<TypeShape>),
     /// The result of a procedure that returns nothing.
     Nothing,
 }
@@ -255,7 +255,7 @@ impl Type {
             "time" => Self::Time,
             "datetime" => Self::DateTime,
             "dateformula" => Self::DateFormula,
-            _ if CLOSED_TYPES.contains(&keyword.as_str()) => Self::Closed(shape.to_text()),
+            _ if CLOSED_TYPES.contains(&keyword.as_str()) => Self::Closed(Box::new(shape.clone())),
             _ => return None,
         })
     }
@@ -267,7 +267,8 @@ impl Type {
             Self::Text(None) => "Text".to_string(),
             Self::Code(None) => "Code".to_string(),
             Self::OneCharacter => "Char".to_string(),
-            Self::Enum(name) | Self::Closed(name) => name.clone(),
+            Self::Enum(name) => name.clone(),
+            Self::Closed(shape) => shape.to_text(),
             Self::Nothing => "None".to_string(),
             other => format!("{other:?}"),
         }
@@ -326,8 +327,19 @@ impl Type {
 fn accepts(target: &Type, source: &Type, argument: bool) -> Option<bool> {
     use Type::*;
     let option_like = matches!(source, Option | Enum(_));
+    if let (Closed(left), Closed(right)) = (target, source) {
+        // alc 18.1 rejects assignments across all distinct CLOSED_TYPES,
+        // even Record <-> RecordRef. Calls have separate conversion rules.
+        if argument {
+            return None;
+        }
+        if !left.keyword().eq_ignore_ascii_case(right.keyword()) {
+            return Some(false);
+        }
+        // Different subjects may still denote the same object.
+        return left.same_storage_type(right).filter(|same| *same);
+    }
     Some(match target {
-        Closed(_) if matches!(source, Closed(_)) => return None,
         Label | OneCharacter | Nothing => return None,
         Boolean => *source == Boolean,
         Integer | BigInteger => {
@@ -399,7 +411,9 @@ impl TypeShape {
     pub fn accepts_value(&self, value: &Self, context: ConversionContext) -> Option<bool> {
         let target = Type::of(self)?;
         let source = Type::of(value)?;
-        if matches!((&target, &source), (Type::Closed(_), Type::Closed(_))) {
+        if context != ConversionContext::Assignment
+            && matches!((&target, &source), (Type::Closed(_), Type::Closed(_)))
+        {
             // alc 18.1 allows Record <-> RecordRef by value, but neither
             // direction binds a var parameter. Assignment remains separate.
             if context == ConversionContext::Argument
@@ -410,12 +424,7 @@ impl TypeShape {
             {
                 return Some(true);
             }
-            let same = self.same_storage_type(value);
-            return if context == ConversionContext::Assignment {
-                same.filter(|same| *same)
-            } else {
-                same
-            };
+            return self.same_storage_type(value);
         }
         if context == ConversionContext::VarArgument
             && matches!(

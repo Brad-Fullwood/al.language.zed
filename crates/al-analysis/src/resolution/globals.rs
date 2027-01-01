@@ -51,6 +51,23 @@ impl<'a> Function<'a> {
     }
 }
 
+/// The watched manifest may change while a tab is open. Read it at
+/// most once per menu, only if an overload has a deprecation bound.
+pub(crate) fn deprecation_check<'a>(
+    workspace: &'a al_workspace::Workspace,
+    uri: Option<&'a url::Url>,
+) -> impl Fn(Function<'_>) -> bool + 'a {
+    let runtime = std::cell::LazyCell::new(move || {
+        workspace.file_index.runtime_for(&uri?.to_file_path().ok()?)
+    });
+    move |function| match function {
+        Function::Compiler(method) if method.deprecated_since.is_some() => {
+            method.deprecated_in(*runtime)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn functions(
     types: &[BuiltinType],
     target: Target,

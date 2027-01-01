@@ -2011,6 +2011,7 @@ mod resolve_object_metadata_tests {
             path.clone(),
             CachedObjectInfo {
                 kind: "codeunit".to_string(),
+                obsolete_state: None,
                 id: Some(i64::from(i32::MAX) + 1),
                 name: "Overflow".to_string(),
                 range: tree_sitter::Range {

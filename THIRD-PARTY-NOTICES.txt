@@ -4671,9 +4671,9 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  zbus 6.10.0  https://github.com/z-galaxy/zbus/
-  zbus_macros 6.10.0  https://github.com/z-galaxy/zbus/
-  zbus_utils 6.2.1  https://github.com/z-galaxy/zbus/
+  zbus 6.12.0  https://github.com/z-galaxy/zbus/
+  zbus_macros 6.12.0  https://github.com/z-galaxy/zbus/
+  zbus_utils 6.3.0  https://github.com/z-galaxy/zbus/
 --------------------------------------------------------------------------------
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -4805,7 +4805,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  zocket 0.2.2  https://github.com/z-galaxy/zocket
+  zocket 0.3.0  https://github.com/z-galaxy/zocket
 --------------------------------------------------------------------------------
 Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
 
@@ -4877,7 +4877,7 @@ Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 MIT License (MIT)
 
 Used by:
-  zruntime 0.3.0  https://github.com/z-galaxy/zruntime
+  zruntime 0.3.1  https://github.com/z-galaxy/zruntime
 --------------------------------------------------------------------------------
 Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
 
@@ -11530,9 +11530,9 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  zbus 6.10.0  https://github.com/z-galaxy/zbus/
-  zbus_macros 6.10.0  https://github.com/z-galaxy/zbus/
-  zbus_utils 6.2.1  https://github.com/z-galaxy/zbus/
+  zbus 6.12.0  https://github.com/z-galaxy/zbus/
+  zbus_macros 6.12.0  https://github.com/z-galaxy/zbus/
+  zbus_utils 6.3.0  https://github.com/z-galaxy/zbus/
 --------------------------------------------------------------------------------
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -11664,7 +11664,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  zocket 0.2.2  https://github.com/z-galaxy/zocket
+  zocket 0.3.0  https://github.com/z-galaxy/zocket
 --------------------------------------------------------------------------------
 Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
 
@@ -11736,7 +11736,7 @@ Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 MIT License (MIT)
 
 Used by:
-  zruntime 0.3.0  https://github.com/z-galaxy/zruntime
+  zruntime 0.3.1  https://github.com/z-galaxy/zruntime
 --------------------------------------------------------------------------------
 Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
 

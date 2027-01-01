@@ -253,7 +253,8 @@
   {
     "label": "AL: Run Test $ZED_CUSTOM_method",
     "command": "al-explorer",
-    "args": ["test-run", "$ZED_CUSTOM_codeunit", "--method", "$ZED_CUSTOM_method"],
+    "args": ["test-run", "$ZED_CUSTOM_codeunit", "--zed-method"],
+    "env": { "AL_ZED_TEST_METHOD": "$ZED_CUSTOM_method" },
     "cwd": "$ZED_DIRNAME",
     "tags": ["al-test"],
     "reveal": "always"

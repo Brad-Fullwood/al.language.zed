@@ -581,8 +581,16 @@ pub(super) fn subscriber_binding(
     paths.dedup();
     for path in paths {
         let owner = Url::from_file_path(path).ok()?;
-        let (source, tree) = super::binding::binding_source(workspace, &owner)?;
-        for info in al_syntax::find_object_declarations(&tree, &source) {
+        // Embedded subscribers are parsed for this request only. Their
+        // virtual files need not be open or indexed in the workspace.
+        let bound;
+        let (source, tree) = if owner == *uri {
+            (text, tree)
+        } else {
+            bound = super::binding::binding_source(workspace, &owner)?;
+            (bound.0.as_str(), &bound.1)
+        };
+        for info in al_syntax::find_object_declarations(tree, source) {
             let matches_selector = match selector.numeric_id {
                 Some(id) => info.id == Some(id),
                 None => info.name.is_identifier(&selector.name),
@@ -590,7 +598,7 @@ pub(super) fn subscriber_binding(
             if !matches_selector || !info.kind.eq_ignore_ascii_case(kind.al_keyword()) {
                 continue;
             }
-            let symbols = super::source_symbols(workspace, &owner, &tree, &source);
+            let symbols = super::source_symbols(workspace, &owner, tree, source);
             let ns = declared_namespace(&symbols).unwrap_or_default();
             let root = tree
                 .root_node()
@@ -605,7 +613,7 @@ pub(super) fn subscriber_binding(
                 [] if platform => Some(external(ns, &info.name, info.id)),
                 [name]
                     if matches!(
-                        super::events::event_role_at_node(&source, *name),
+                        super::events::event_role_at_node(source, *name),
                         Some(super::events::EventRole::Publisher { .. })
                     ) =>
                 {

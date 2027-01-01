@@ -13,19 +13,20 @@ mod settings;
 mod merge_json_test;
 #[cfg(test)]
 mod release_test;
-#[cfg(test)]
+#[cfg(all(test, al_full_editor))]
 mod repo_consistency_test;
 #[cfg(test)]
 mod settings_test;
 
-use serde_json::{json, Value};
+#[cfg(al_full_editor)]
+use serde_json::json;
+#[cfg(any(al_full_editor, test))]
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
-use zed_extension_api::{
-    self as zed,
-    settings::{ContextServerSettings, LspSettings},
-    Result,
-};
+#[cfg(al_full_editor)]
+use zed_extension_api::settings::ContextServerSettings;
+use zed_extension_api::{self as zed, settings::LspSettings, Result};
 
 /// Repository that publishes the extension's `al-lsp` release assets.
 const GITHUB_REPO: &str = "Brad-Fullwood/al.language.zed";
@@ -43,12 +44,14 @@ const RELEASE_DIR_PREFIX: &str = "al-lsp-";
 
 struct AlExtension {
     cached_release: Option<CachedRelease>,
+    #[cfg(al_full_editor)]
     cached_dotnet_path: Option<(u64, String)>,
 }
 
 /// Maximum nesting depth for `merge_json`. Above this, the override
 /// value is used as-is. Defends against stack-overflow / DoS from
 /// pathologically nested user settings.
+#[cfg(any(al_full_editor, test))]
 const MERGE_JSON_MAX_DEPTH: u32 = 64;
 
 /// Validate that a GitHub release version is safe to interpolate into a
@@ -68,6 +71,12 @@ fn is_safe_version(v: &str) -> bool {
 /// `make install` does not run on Windows, so there the text names a clone of
 /// a published release tag, which brings an extension whose release exists.
 fn release_unavailable_message(tag: &str, underlying: &str, windows: bool) -> String {
+    if !cfg!(al_full_editor) {
+        return format!(
+            "AL Debugger needs the matching al-lsp release {tag} ({underlying}). \
+             Check https://github.com/{GITHUB_REPO}/releases for this version and platform."
+        );
+    }
     let route = if windows {
         format!(
             "`make install` does not run on Windows. Choose a tag listed at \
@@ -91,6 +100,7 @@ fn release_unavailable_message(tag: &str, underlying: &str, windows: bool) -> St
     )
 }
 
+#[cfg(al_full_editor)]
 #[cfg_attr(not(zed_api_0_8), allow(dead_code))]
 fn al_settings_schema() -> Option<Value> {
     Some(
@@ -100,10 +110,12 @@ fn al_settings_schema() -> Option<Value> {
 }
 
 /// Deep-merge `overrides` into `base`, returning the merged result.
+#[cfg(any(al_full_editor, test))]
 fn merge_json(base: &Value, overrides: &Value) -> Value {
     merge_json_inner(base, overrides, 0)
 }
 
+#[cfg(any(al_full_editor, test))]
 fn merge_json_inner(base: &Value, overrides: &Value, depth: u32) -> Value {
     if depth >= MERGE_JSON_MAX_DEPTH {
         return overrides.clone();
@@ -711,16 +723,20 @@ impl AlExtension {
             return Ok(path.to_string());
         }
 
-        let _ = fs::remove_file(LEGACY_PATH_RECORD);
-
+        // Only the local editor supports a managed dev build. The debugger
+        // package always uses the release cache or a verified download.
         // Order: the managed copy `make install` writes to dev/, then the
         // session cache, then the GitHub release. PATH is not consulted: a
         // stale al-lsp there ran silently against a newer extension. Standard
         // route checked: Zed's `worktree.which` is what that lookup used, and
         // it cannot say which build it found, so it is dropped.
         let (os, arch) = zed::current_platform();
-        let dev =
-            dev_binary::find_dev_binary(std::path::Path::new(""), matches!(os, zed::Os::Windows));
+        let dev = if cfg!(al_full_editor) {
+            let _ = fs::remove_file(LEGACY_PATH_RECORD);
+            dev_binary::find_dev_binary(std::path::Path::new(""), matches!(os, zed::Os::Windows))
+        } else {
+            None
+        };
         if let Some(note) = dev
             .as_ref()
             .and_then(|dev| dev.stale_note(dev_binary::EXTENSION_BUILD))
@@ -880,10 +896,12 @@ impl zed::Extension for AlExtension {
     fn new() -> Self {
         Self {
             cached_release: None,
+            #[cfg(al_full_editor)]
             cached_dotnet_path: None,
         }
     }
 
+    #[cfg(al_full_editor)]
     fn language_server_command(
         &mut self,
         language_server_id: &zed::LanguageServerId,
@@ -918,6 +936,7 @@ impl zed::Extension for AlExtension {
         })
     }
 
+    #[cfg(al_full_editor)]
     fn language_server_initialization_options(
         &mut self,
         language_server_id: &zed::LanguageServerId,
@@ -940,7 +959,7 @@ impl zed::Extension for AlExtension {
     // (loads on Stable Zed, accepted by the registry) the cfg is off
     // and these compile out — same artifact as before. Schema content lives in
     // schemas/settings.json; see `al_settings_schema`.
-    #[cfg(zed_api_0_8)]
+    #[cfg(all(al_full_editor, zed_api_0_8))]
     fn language_server_workspace_configuration_schema(
         &mut self,
         _language_server_id: &zed::LanguageServerId,
@@ -949,7 +968,7 @@ impl zed::Extension for AlExtension {
         al_settings_schema()
     }
 
-    #[cfg(zed_api_0_8)]
+    #[cfg(all(al_full_editor, zed_api_0_8))]
     fn language_server_initialization_options_schema(
         &mut self,
         _language_server_id: &zed::LanguageServerId,
@@ -966,6 +985,7 @@ impl zed::Extension for AlExtension {
         })
     }
 
+    #[cfg(al_full_editor)]
     fn language_server_workspace_configuration(
         &mut self,
         language_server_id: &zed::LanguageServerId,
@@ -983,6 +1003,7 @@ impl zed::Extension for AlExtension {
         Ok(Some(json!({ "al": al_config })))
     }
 
+    #[cfg(al_full_editor)]
     fn context_server_command(
         &mut self,
         context_server_id: &zed::ContextServerId,
@@ -1028,7 +1049,7 @@ impl zed::Extension for AlExtension {
         _user_provided_debug_adapter_path: Option<String>,
         worktree: &zed::Worktree,
     ) -> Result<zed::DebugAdapterBinary> {
-        // Resolve al-lsp via the same chain used for LSP: managed dev/ copy →
+        // Resolve al-lsp via the managed dev/ copy (local editor only) →
         // in-memory session cache → on-disk cached download (offline) → GitHub
         // release download. No LanguageServerId exists on the DAP path (and the
         // released API has no way to construct one), so the `status_id`
@@ -1047,7 +1068,7 @@ impl zed::Extension for AlExtension {
         // path has no LanguageServerId, so key the lookup on the server id.
         let lsp_settings = LspSettings::for_worktree("al-lsp", worktree)?;
         let user_settings = lsp_settings.settings.as_ref();
-        dap::build_dap_binary(config, al_lsp_path, worktree, user_settings)
+        dap::build_dap_binary(config, al_lsp_path, worktree.root_path(), user_settings)
     }
 
     fn dap_request_kind(
@@ -1062,6 +1083,7 @@ impl zed::Extension for AlExtension {
         dap::dap_config_to_scenario(config)
     }
 
+    #[cfg(al_full_editor)]
     fn dap_locator_create_scenario(
         &mut self,
         _locator_name: String,

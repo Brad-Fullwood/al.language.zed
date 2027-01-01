@@ -270,6 +270,9 @@ pub struct BuiltinMethod {
     /// Compiler scope for this overload, which can differ from its siblings.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_prem_only: bool,
+    /// Inclusive first runtime where this overload reports AL0667.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated_since: Option<(u32, u32)>,
     #[serde(default)]
     pub parameters: Vec<MethodParameter>,
     #[serde(default)]
@@ -295,6 +298,12 @@ impl BuiltinType {
 impl BuiltinMethod {
     pub fn available_in(&self, target: al_types::app_json::Target) -> bool {
         !self.on_prem_only || target == al_types::app_json::Target::OnPrem
+    }
+
+    /// Without a manifest the editor uses the latest toolchain's defaults.
+    pub fn deprecated_in(&self, runtime: Option<(u32, u32)>) -> bool {
+        self.deprecated_since
+            .is_some_and(|since| runtime.is_none_or(|value| value >= since))
     }
 }
 
@@ -1395,6 +1404,7 @@ mod tests {
                 BuiltinMethod {
                     is_static: false,
                     on_prem_only: false,
+                    deprecated_since: None,
                     name: "StrLen".to_string(),
                     parameters: vec![],
                     return_type: Some("Integer".to_string()),
@@ -1403,6 +1413,7 @@ mod tests {
                 BuiltinMethod {
                     is_static: false,
                     on_prem_only: false,
+                    deprecated_since: None,
                     name: "CopyStr".to_string(),
                     parameters: vec![
                         MethodParameter {

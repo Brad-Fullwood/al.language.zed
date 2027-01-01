@@ -7,11 +7,14 @@ use zed_extension_api as zed;
 mod request_mode;
 use request_mode::RequestMode;
 
-/// Parse and validate a debug task's raw JSON configuration string. Pulled out
-/// of `build_dap_binary` so its error paths (malformed JSON, non-object
-/// config) are unit-testable without a `zed::Worktree` — a WASM host
-/// resource that cannot be constructed outside a real extension host, so it
-/// can never appear in a native `#[cfg(test)]` unit test.
+// The registry companion must not claim the local editor's adapter name.
+const ADAPTER_ID: &str = if cfg!(al_full_editor) {
+    "al"
+} else {
+    "al-debugger"
+};
+
+/// Parse a debug task before constructing the adapter command.
 fn parse_debug_task_config(raw: &str) -> zed::Result<Value> {
     let config_json: Value = serde_json::from_str(raw).map_err(|e| {
         format!(
@@ -66,15 +69,13 @@ pub fn absolute_adapter_path(path: String, work_dir: Option<&std::path::Path>) -
 pub fn build_dap_binary(
     config: zed::DebugTaskDefinition,
     al_lsp_path: String,
-    worktree: &zed::Worktree,
+    workspace_path: String,
     user_settings: Option<&Value>,
 ) -> zed::Result<zed::DebugAdapterBinary> {
     let config_json = parse_debug_task_config(&config.config)?;
     let request = dap_request_kind(config_json.clone())?;
     let configuration = serde_json::to_string(&with_label(config_json, &config.label))
         .map_err(|error| format!("AL DAP: cannot serialize debug task configuration: {error}"))?;
-
-    let workspace_path = worktree.root_path();
 
     let backend_flag = crate::settings::resolve_dap_backend_flag(user_settings);
     // `al-lsp --dap`/`--dap-legacy` take no launch-config CLI flags: the
@@ -112,7 +113,7 @@ pub fn build_dap_binary(
         command: Some(al_lsp_path),
         arguments: args,
         envs,
-        cwd: Some(workspace_path.to_string()),
+        cwd: Some(workspace_path),
         connection: None,
         request_args: zed::StartDebuggingRequestArguments {
             configuration,
@@ -138,11 +139,11 @@ pub fn dap_config_to_scenario(config: zed::DebugConfig) -> zed::Result<zed::Debu
     let mut al_config = serde_json::Map::new();
 
     // `adapter` and `label` are the schema's *required* properties
-    // (debug_adapter_schemas/al.json) — `type`/`name`/`projectDir` are not
+    // (for either package) — `type`/`name`/`projectDir` are not
     // declared there at all (and `projectDir` is never parsed by
     // `BcDebugConfig::from_dap_args`), so a scenario built from those instead
     // failed schema validation on the "new debug session" flow.
-    al_config.insert("adapter".to_string(), json!("al"));
+    al_config.insert("adapter".to_string(), json!(ADAPTER_ID));
     al_config.insert("label".to_string(), json!(config.label));
 
     match &config.request {
@@ -171,7 +172,7 @@ pub fn dap_config_to_scenario(config: zed::DebugConfig) -> zed::Result<zed::Debu
 
     Ok(zed::DebugScenario {
         label: config.label,
-        adapter: "al".to_string(),
+        adapter: ADAPTER_ID.to_string(),
         build,
         config: Value::Object(al_config).to_string(),
         tcp_connection: None,
@@ -181,6 +182,60 @@ pub fn dap_config_to_scenario(config: zed::DebugConfig) -> zed::Result<zed::Debu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(al_full_editor)]
+    const DEBUG_SCHEMA: &str = include_str!("../debug_adapter_schemas/al.json");
+    #[cfg(not(al_full_editor))]
+    const DEBUG_SCHEMA: &str =
+        include_str!("../extensions/al-debugger/debug_adapter_schemas/al-debugger.json");
+
+    #[test]
+    fn debug_task_uses_the_verified_binary_and_only_adapter_settings() {
+        let task = |config: Value, settings: Option<&Value>| {
+            build_dap_binary(
+                zed::DebugTaskDefinition {
+                    adapter: ADAPTER_ID.into(),
+                    label: "Replay".into(),
+                    config: config.to_string(),
+                    tcp_connection: None,
+                },
+                "/verified/al-lsp".into(),
+                "/project".into(),
+                settings,
+            )
+        };
+        let replay = json!({"request": "launch", "snapshotFileName": "trace.zip"});
+        let settings = json!({
+            "al.useOfficialLsp": true,
+            "al.useOfficialDap": "true",
+            "al.packageCachePath": "cache",
+            "binary": {"path": "./other"}
+        });
+        let binary = task(replay.clone(), Some(&settings)).unwrap();
+        assert_eq!(binary.command.as_deref(), Some("/verified/al-lsp"));
+        assert_eq!(binary.cwd.as_deref(), Some("/project"));
+        assert_eq!(binary.arguments[0], "--dap");
+        assert_eq!(
+            binary.envs,
+            vec![(
+                "AL_DAP_SETTINGS_JSON".into(),
+                r#"{"packageCachePath":"cache"}"#.into()
+            )]
+        );
+        let config: Value = serde_json::from_str(&binary.request_args.configuration).unwrap();
+        assert_eq!(config, with_label(replay, "Replay"));
+        let legacy = task(
+            json!({"request":"attach"}),
+            Some(&json!({"al.useOfficialDap":true})),
+        )
+        .unwrap();
+        assert_eq!(legacy.arguments[0], "--dap-legacy");
+        assert!(task(
+            json!({"request":"attach","snapshotFileName":"trace.zip"}),
+            None
+        )
+        .is_err());
+    }
 
     #[test]
     fn a_downloaded_relative_adapter_path_is_joined_onto_the_work_folder() {
@@ -266,7 +321,7 @@ mod tests {
     fn launch_config(label: &str, program: &str) -> zed::DebugConfig {
         zed::DebugConfig {
             label: label.to_string(),
-            adapter: "al".to_string(),
+            adapter: ADAPTER_ID.to_string(),
             request: zed::DebugRequest::Launch(zed::LaunchRequest {
                 program: program.to_string(),
                 cwd: None,
@@ -280,7 +335,7 @@ mod tests {
     fn attach_config(label: &str) -> zed::DebugConfig {
         zed::DebugConfig {
             label: label.to_string(),
-            adapter: "al".to_string(),
+            adapter: ADAPTER_ID.to_string(),
             request: zed::DebugRequest::Attach(zed::AttachRequest { process_id: None }),
             stop_on_entry: None,
         }
@@ -291,8 +346,8 @@ mod tests {
     /// `type`/`name`/`projectDir` instead of the schema's required
     /// `adapter`/`label`.
     fn assert_scenario_validates_against_schema(scenario: &zed::DebugScenario) {
-        let schema: Value =
-            serde_json::from_str(include_str!("../debug_adapter_schemas/al.json")).unwrap();
+        let schema: Value = serde_json::from_str(DEBUG_SCHEMA).unwrap();
+        assert_eq!(schema["properties"]["adapter"]["const"], ADAPTER_ID);
         let required: Vec<&str> = schema["required"]
             .as_array()
             .unwrap()
@@ -319,7 +374,7 @@ mod tests {
         for key in config_obj.keys() {
             assert!(
                 known_keys.contains(key.as_str()),
-                "scenario config emits {key:?}, which debug_adapter_schemas/al.json does not declare: {}",
+                "scenario config emits {key:?}, which the adapter schema does not declare: {}",
                 scenario.config
             );
         }
@@ -330,12 +385,12 @@ mod tests {
         let scenario =
             dap_config_to_scenario(launch_config("My Session", "http://bcserver")).unwrap();
         assert_eq!(scenario.label, "My Session");
-        assert_eq!(scenario.adapter, "al");
+        assert_eq!(scenario.adapter, ADAPTER_ID);
         assert!(scenario.build.is_none());
         assert_scenario_validates_against_schema(&scenario);
 
         let config: Value = serde_json::from_str(&scenario.config).unwrap();
-        assert_eq!(config["adapter"], json!("al"));
+        assert_eq!(config["adapter"], json!(ADAPTER_ID));
         assert_eq!(config["label"], json!("My Session"));
         assert_eq!(config["request"], json!("launch"));
         assert_eq!(config["server"], json!("http://bcserver"));
@@ -360,7 +415,7 @@ mod tests {
         assert_scenario_validates_against_schema(&scenario);
 
         let config: Value = serde_json::from_str(&scenario.config).unwrap();
-        assert_eq!(config["adapter"], json!("al"));
+        assert_eq!(config["adapter"], json!(ADAPTER_ID));
         assert_eq!(config["request"], json!("attach"));
         // Launch-only defaults must not leak into an attach scenario.
         assert!(config.get("launchBrowser").is_none());
@@ -376,7 +431,7 @@ mod tests {
         [
             (
                 json!({
-                    "adapter": "al",
+                    "adapter": ADAPTER_ID,
                     "label": "Capture next web client session",
                     "request": "attach",
                     "snapshot": "capture",
@@ -393,7 +448,7 @@ mod tests {
             ),
             (
                 json!({
-                    "adapter": "al",
+                    "adapter": ADAPTER_ID,
                     "label": "Replay a snapshot",
                     "request": "launch",
                     "snapshotFileName": ".snapshots/example.zip",
@@ -428,8 +483,8 @@ mod tests {
 
     #[test]
     fn snapshot_configurations_use_only_fields_the_schema_declares() {
-        let schema: Value =
-            serde_json::from_str(include_str!("../debug_adapter_schemas/al.json")).unwrap();
+        let schema: Value = serde_json::from_str(DEBUG_SCHEMA).unwrap();
+        assert_eq!(schema["properties"]["adapter"]["const"], ADAPTER_ID);
         let known = schema["properties"].as_object().unwrap();
         for (config, _) in snapshot_configs() {
             for key in config.as_object().unwrap().keys() {

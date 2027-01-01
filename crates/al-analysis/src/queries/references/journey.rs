@@ -780,6 +780,7 @@ fn visit_field_sites(
         start,
         SearchScope::Workspace { scope_locals: true },
         || false,
+        super::workspace_only,
         |site| {
             found_declaration |= site.declaration && site.uri == uri && site.range.start == start;
             emit(site);

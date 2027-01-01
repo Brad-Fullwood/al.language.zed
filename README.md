@@ -480,6 +480,8 @@ Install **AL Language (Business Central)** (ID `al`) from a clone with
 This project [isn't listed in the gallery](https://github.com/Brad-Fullwood/al.language.zed/issues/40).
 The gallery entry [AL (Business Central)](https://zed.dev/extensions/al-business-central)
 (`al-business-central`) is a separate extension by Malthe Hensberg.
+If you already use that extension, the [debugger-only companion](extensions/al-debugger/README.md)
+adds debugging without starting another language server. The full extension already includes debugging.
 
 Zed builds the extension locally. Install Git and [Rust with rustup](https://rustup.rs/).
 On Windows, include the Visual Studio C++ Build Tools that rustup offers.

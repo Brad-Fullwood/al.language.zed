@@ -89,7 +89,7 @@ and writes paths only inside the project it has loaded. See
 | --- | --- | --- |
 | `hover <file> <line> <col>` | | Type/signature info at position |
 | `definition <file> <line> <col>` | | Go-to-definition locations |
-| `references <file> <line> <col>` | | Find references (workspace source) |
+| `references <file> <line> <col>` | `--include-package "Base Application"` | Find workspace references. Optionally include read-only locations in one loaded dependency’s indexed AL source. Generated outlines and metadata supply no additional hits. |
 | `signature <file> <line> <col>` | | Signature help |
 | `completions <file> <line> <col>` | | Completions at position |
 | `symbols <file>` | | Document outline |

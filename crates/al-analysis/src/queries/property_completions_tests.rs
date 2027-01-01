@@ -643,3 +643,74 @@ fn field_type_triggers_and_attributes_come_from_the_compiler() {
         assert_no_globals(&items, code);
     }
 }
+
+#[test]
+fn declaration_types_follow_the_cursor_before_and_after_indexing() {
+    for fixture in [
+        "codeunit 1 C { var A: <|>",
+        "codeunit 1 C { procedure P()\nvar\n A: <|>;",
+        "codeunit 1 C { procedure P(A: <|>)",
+        "codeunit 1 C { procedure P(A: Text; var B: <|>",
+        "codeunit 1 C { procedure P(): <|>",
+        "codeunit 1 C { procedure P() Result: <|>",
+    ] {
+        let (text, pos) = cursor_position(fixture);
+        let startup =
+            super::completions::completions_before_index(&Workspace::new(), &uri(), &text, pos)
+                .unwrap()
+                .unwrap();
+        let items = complete(fixture);
+        assert_eq!(labels(&startup), labels(&items), "{fixture}");
+        for name in ["Integer", "Text", "Dictionary", "Record", "Array", "List"] {
+            assert!(has(&items, name), "{fixture}: {name}");
+        }
+        for name in ["actionref", "views", "Joker", "None", "Message"] {
+            assert!(!has(&items, name), "{fixture}: {name}");
+        }
+        assert_eq!(
+            has(&items, "Label"),
+            fixture.contains("var A") || fixture.contains("\nvar\n")
+        );
+    }
+}
+
+#[test]
+fn declaration_types_filter_partial_and_nested_references() {
+    for (suffix, expected) in [
+        ("var \"🚀 Value\": iNtEGe<|>r;", "Integer"),
+        ("procedure P(): dic<|>", "Dictionary"),
+        ("var A: List o<|>", "of"),
+        ("var A: List of [\n  Intege<|>]", "Integer"),
+        ("var A: Dictionary of [Te<|>, Integer]", "Text"),
+        ("var A: Dictionary of [Text, List of [Bo<|>]]", "Boolean"),
+        ("var A: Dictionary of [Code[20], Dec<|>]", "Decimal"),
+        ("var A: array[2, 3] o<|>", "of"),
+        ("var A: array[2] of Dec<|>", "Decimal"),
+        ("var A: Record \"Sales Header\" te<|>", "temporary"),
+    ] {
+        let fixture = format!("codeunit 1 C {{ {suffix}");
+        assert_eq!(labels(&complete(&fixture)), [expected], "{fixture}");
+    }
+    let workspace = workspace_with_objects();
+    let items = complete_in(
+        &workspace,
+        "codeunit 1 C { var A: array[2] of Record \"Cust<|>",
+    );
+    assert_eq!(labels(&items), ["Customer"]);
+    assert_eq!(items[0].insert_text, None);
+}
+
+#[test]
+fn declaration_types_leave_value_expressions_alone() {
+    for body in [
+        "case X of 1: ",
+        "case X of Flag: ",
+        "case X of Status::Open: ",
+        "X := ",
+    ] {
+        let fixture = format!("codeunit 1 C {{ procedure P(X: Boolean) begin {body}<|>");
+        let items = complete(&fixture);
+        assert!(!has(&items, "Dictionary"), "{fixture}");
+        assert!(has(&items, "true"), "{fixture}");
+    }
+}

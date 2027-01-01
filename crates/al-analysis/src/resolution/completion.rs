@@ -6,7 +6,7 @@
 //! per symbol-index generation, because otherwise every keystroke after a `.`
 //! re-read and re-parsed several thousand lines of extracted source.
 
-use al_syntax::IdentifierText;
+use al_syntax::{binding::ObsoleteState, IdentifierText};
 use std::path::{Path, PathBuf};
 
 use al_workspace::{Workspace, WorkspaceStateError};
@@ -22,6 +22,27 @@ use super::workspace_objects::visit_receiver_sources;
 use super::xml_doc::format_xml_doc;
 use super::ResolvedType;
 
+/// Read attributes on this declaration once. Overloads with the same
+/// name may differ on both flags.
+#[derive(Default)]
+pub(crate) struct ProcedureAttributes {
+    pub deprecated: bool,
+    is_try: bool,
+}
+
+impl ProcedureAttributes {
+    pub fn read(procedure: Option<tree_sitter::Node>, source: &[u8]) -> Self {
+        let mut result = Self::default();
+        if let Some(node) = procedure {
+            for (name, _) in al_insight::calls::procedure_attribute_nodes(node, source) {
+                result.deprecated |= name.eq_ignore_ascii_case("Obsolete");
+                result.is_try |= name.eq_ignore_ascii_case("TryFunction");
+            }
+        }
+        result
+    }
+}
+
 /// Transport-agnostic completion candidate returned by resolution helpers.
 /// Callers in al-lsp convert this to `tower_lsp::lsp_types::CompletionItem`.
 #[derive(Debug, Clone)]
@@ -32,14 +53,26 @@ pub(crate) struct CompletionCandidate {
     pub documentation: Option<String>,
     pub insert_text: Option<String>,
     pub sort_text: Option<String>,
+    pub deprecated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompletionCandidateKind {
     Variable,
-    Method { accepts_call: bool },
+    Method { call_score: Option<usize> },
     Field,
     EnumMember,
+}
+
+impl CompletionCandidate {
+    // Dedup keeps the first signature. Honour exact argument matches before
+    // preferring a current overload on a tie, including an unfinished call.
+    fn overload_order(&self) -> (std::cmp::Reverse<Option<usize>>, bool) {
+        let CompletionCandidateKind::Method { call_score } = self.kind else {
+            unreachable!("only method groups are ranked")
+        };
+        (std::cmp::Reverse(call_score), self.deprecated)
+    }
 }
 
 /// `procedure name (lowercased) -> formatted XML doc` for one symbol-package
@@ -205,7 +238,7 @@ pub(crate) fn completion_items_for_receiver(
     workspace: &Workspace,
     receiver: &ResolvedType,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
-    member_items(workspace, receiver, None, MemberList::Instance, |_| true)
+    member_items(workspace, receiver, None, MemberList::Instance, |_| Some(0))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -236,7 +269,7 @@ pub(crate) fn field_items(
         receiver,
         Some(caller),
         MemberList::Fields,
-        |_| true,
+        |_| Some(0),
     )
 }
 
@@ -257,7 +290,7 @@ pub(crate) fn member_items(
     receiver: &ResolvedType,
     caller: Option<(&url::Url, Position)>,
     list: MemberList,
-    accepts: impl Fn(Callable<'_>) -> bool,
+    score: impl Fn(Callable<'_>) -> Option<usize>,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
     let fields_only = list == MemberList::Fields;
     tracing::debug!(
@@ -313,31 +346,26 @@ pub(crate) fn member_items(
                         documentation: None,
                         insert_text: None,
                         sort_text: None,
+                        deprecated: false,
                     });
                 }
             }
+            let start = items.len();
             for (child, declaration) in source.procedures(None, Some(&lines)) {
                 workspace_symbols += 1;
+                let attributes = ProcedureAttributes::read(declaration, source.text.as_bytes());
                 let documentation =
                     doc_comment_at(&lines, child.selection_range.start.line as usize)
                         .map(|d| format_xml_doc(&d));
                 items.push(CompletionCandidate {
                     label: child.name.clone(),
                     kind: CompletionCandidateKind::Method {
-                        accepts_call: accepts(Callable::Source(child, declaration)),
+                        call_score: score(Callable::Source(child, declaration)),
                     },
                     detail: child.detail.as_ref().map(|detail| {
                         // Workspace signatures reflect the written declaration.
                         // AL supplies the implicit Boolean in compiled symbols.
-                        if detail.ends_with(')')
-                            && declaration.is_some_and(|procedure| {
-                                al_insight::calls::procedure_attribute_nodes(
-                                    procedure,
-                                    source.text.as_bytes(),
-                                )
-                                .any(|(name, _)| name.eq_ignore_ascii_case("TryFunction"))
-                            })
-                        {
+                        if detail.ends_with(')') && attributes.is_try {
                             format!("{detail}: Boolean")
                         } else {
                             detail.clone()
@@ -346,8 +374,10 @@ pub(crate) fn member_items(
                     documentation,
                     insert_text: None,
                     sort_text: None,
+                    deprecated: attributes.deprecated,
                 });
             }
+            items[start..].sort_by_key(CompletionCandidate::overload_order);
         });
 
         let uri = caller.map(|(uri, _)| uri);
@@ -358,12 +388,13 @@ pub(crate) fn member_items(
         };
         for members in composed_members_for(workspace, subtype, &receiver.type_name, caller) {
             if !fields_only {
+                let start = items.len();
                 for method in members.methods() {
                     index_methods += 1;
                     items.push(CompletionCandidate {
                         label: method.name.clone(),
                         kind: CompletionCandidateKind::Method {
-                            accepts_call: accepts(Callable::Package(method)),
+                            call_score: score(Callable::Package(method)),
                         },
                         detail: Some(format_method_signature(
                             method.name.as_str(),
@@ -373,8 +404,12 @@ pub(crate) fn member_items(
                         documentation: proc_doc(&pkg_docs, &method.name),
                         insert_text: None,
                         sort_text: None,
+                        deprecated: method.obsolete_attribute().is_some(),
                     });
                 }
+                // Prefer an active overload when it fits the edit, without
+                // letting a built-in shadow a procedure on the receiver.
+                items[start..].sort_by_key(CompletionCandidate::overload_order);
             }
             for field in members.fields() {
                 index_fields += 1;
@@ -385,6 +420,10 @@ pub(crate) fn member_items(
                     documentation: None,
                     insert_text: None,
                     sort_text: None,
+                    deprecated: field
+                        .properties
+                        .iter()
+                        .any(al_symbols::PropertyValue::is_pending),
                 });
             }
         }
@@ -399,6 +438,7 @@ pub(crate) fn member_items(
                 documentation: Some("Platform-owned system field".to_string()),
                 insert_text: None,
                 sort_text: None,
+                deprecated: false,
             });
         }
     }
@@ -439,12 +479,14 @@ pub(crate) fn member_items(
             component: "semantic_cache",
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
+        let start = items.len();
+        let deprecated = super::globals::deprecation_check(workspace, caller.map(|(uri, _)| uri));
         for method in builtin_methods(workspace, caller.map(|(uri, _)| uri), builtin, receiver) {
             builtin_count += 1;
             items.push(CompletionCandidate {
                 label: method.name.clone(),
                 kind: CompletionCandidateKind::Method {
-                    accepts_call: accepts(Callable::Builtin(super::globals::Function::Compiler(
+                    call_score: score(Callable::Builtin(super::globals::Function::Compiler(
                         &method,
                     ))),
                 },
@@ -456,8 +498,10 @@ pub(crate) fn member_items(
                 },
                 insert_text: None,
                 sort_text: None,
+                deprecated: deprecated(super::globals::Function::Compiler(&method)),
             });
         }
+        items[start..].sort_by_key(CompletionCandidate::overload_order);
     }
     drop(cache);
 
@@ -474,11 +518,14 @@ pub(crate) fn member_items(
             builtin_count += 1;
             items.push(CompletionCandidate {
                 label: name.clone(),
-                kind: CompletionCandidateKind::Method { accepts_call: true },
+                kind: CompletionCandidateKind::Method {
+                    call_score: Some(0),
+                },
                 detail: Some("Record method".to_string()),
                 documentation: None,
                 insert_text: None,
                 sort_text: None,
+                deprecated: false,
             });
         }
     }
@@ -530,6 +577,7 @@ fn option_items(name: &str, values: impl IntoIterator<Item = String>) -> Vec<Com
             documentation: None,
             insert_text: None,
             sort_text: None,
+            deprecated: false,
         })
         .collect();
     quote_member_names(&mut items);
@@ -583,8 +631,19 @@ pub(crate) fn enum_completion_items(
         type_subtype: Some(enum_name.into()),
     };
     visit_receiver_sources(workspace, &receiver, caller, |source| {
+        let lines = al_syntax::SourceLines::new(source.text.as_bytes());
         for child in source.children() {
             if AlSymbolKind::from(child.kind) != AlSymbolKind::EnumMember || child.name.is_empty() {
+                continue;
+            }
+            let state = lines
+                .node_at_position(source.tree, child.selection_range.start)
+                .and_then(|node| {
+                    al_syntax::binding::ancestors(node)
+                        .find(|n| n.kind() == "enum_value_declaration")
+                })
+                .and_then(|node| ObsoleteState::on(node, source.text.as_bytes()));
+            if state.is_some_and(ObsoleteState::is_unavailable) {
                 continue;
             }
             workspace_values += 1;
@@ -595,6 +654,7 @@ pub(crate) fn enum_completion_items(
                 documentation: None,
                 insert_text: None,
                 sort_text: None,
+                deprecated: state == Some(ObsoleteState::Pending),
             });
         }
     });
@@ -616,6 +676,7 @@ pub(crate) fn enum_completion_items(
             documentation: None,
             insert_text: None,
             sort_text: None,
+            deprecated: value.is_obsolete,
         });
     }
 
@@ -646,6 +707,12 @@ fn workspace_field_items_where(
         .filter(|node| keep(*node))
         .filter_map(|node| {
             let (name_part, ty, _) = parse_field_node(node, content)?;
+            let state = node
+                .parent()
+                .and_then(|field| ObsoleteState::on(field, src));
+            if state.is_some_and(ObsoleteState::is_unavailable) {
+                return None;
+            }
             Some(CompletionCandidate {
                 label: al_syntax::clean_identifier(name_part),
                 kind: CompletionCandidateKind::Field,
@@ -653,6 +720,7 @@ fn workspace_field_items_where(
                 documentation: None,
                 insert_text: None,
                 sort_text: None,
+                deprecated: state == Some(ObsoleteState::Pending),
             })
         })
         .collect()
@@ -827,6 +895,7 @@ mod tests {
                 methods: vec![al_semantic::BuiltinMethod {
                     is_static: false,
                     on_prem_only: false,
+                    deprecated_since: None,
                     name: "FindSet".to_string(),
                     parameters: Vec::new(),
                     return_type: Some("Boolean".to_string()),

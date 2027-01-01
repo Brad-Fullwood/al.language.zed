@@ -22,7 +22,7 @@ enum Target {
     Both,
 }
 
-struct CallLine<'a> {
+pub(super) struct CallLine<'a> {
     client: &'a mut LspClient,
     source: &'a str,
     initial: &'a str,
@@ -37,7 +37,7 @@ impl<'a> CallLine<'a> {
         Self::at(client, source, "Rec.Validate(Blocked, Ready)")
     }
 
-    fn at(client: &'a mut LspClient, source: &'a str, initial: &'a str) -> Self {
+    pub(super) fn at(client: &'a mut LspClient, source: &'a str, initial: &'a str) -> Self {
         let (row, col) = find_position(source, initial).unwrap();
         Self {
             client,
@@ -49,7 +49,7 @@ impl<'a> CallLine<'a> {
         }
     }
 
-    async fn replace(&mut self, next: &str) {
+    pub(super) async fn replace(&mut self, next: &str) {
         let (row, col) = (self.row, self.col);
         self.client
             .change_range_no_wait(FILE, (row, col)..(row, col + self.len), next)
@@ -59,7 +59,7 @@ impl<'a> CallLine<'a> {
 
     /// Apply the same UTF-16 edit to a copy of the complete file and to
     /// the live server. The next keystroke starts at the accepted version.
-    async fn accept_value(
+    pub(super) async fn accept_value(
         &mut self,
         before: &str,
         prefix: &str,

@@ -207,9 +207,19 @@ pub fn run(cli: Cli) -> ExitCode {
             sources,
             source_dirs,
         } => commands::journey::run(&file, line, col, sources, &source_dirs, cli.json, export),
-        Commands::References { file, line, col } => {
-            lsp::cmd_position_query("references", &file, line, col, cli.json)
-        }
+        Commands::References {
+            file,
+            line,
+            col,
+            include_package,
+        } => lsp::cmd_position_query_with_package(
+            "references",
+            &file,
+            line,
+            col,
+            cli.json,
+            include_package.as_deref(),
+        ),
         Commands::Signature { file, line, col } => {
             lsp::cmd_position_query("signatureHelp", &file, line, col, cli.json)
         }
@@ -343,18 +353,36 @@ pub fn run(cli: Cli) -> ExitCode {
             codeunit,
             name,
             method,
+            zed_method,
             config,
             live,
             debug_context,
-        } => lsp::cmd_test_run(
-            codeunit,
-            name.as_deref(),
-            method.as_deref(),
-            config.as_deref(),
-            &live,
-            debug_context.as_deref(),
-            cli.json,
-        ),
+        } => {
+            // Task args are shell text. Read only this task's explicit environment
+            // binding so an inherited value never narrows a normal test-run.
+            let method = if zed_method {
+                match std::env::var("AL_ZED_TEST_METHOD") {
+                    Ok(value) if !value.trim().is_empty() => Some(value),
+                    _ => {
+                        return commands::report_error(
+                            "Run Test requires AL_ZED_TEST_METHOD",
+                            use_json,
+                        );
+                    }
+                }
+            } else {
+                method
+            };
+            lsp::cmd_test_run(
+                codeunit,
+                name.as_deref(),
+                method.as_deref(),
+                config.as_deref(),
+                &live,
+                debug_context.as_deref(),
+                cli.json,
+            )
+        }
         Commands::TestCoverage => lsp::cmd_tests_coverage(cli.json),
         Commands::TestAffected { files } => lsp::cmd_test_affected(&files, cli.json),
         Commands::TestClassify => lsp::cmd_test_classify(cli.json),

@@ -99,6 +99,11 @@ codeunit 50103 "Names"
     end;
 
     [Test]
+    procedure "O'Brien, ""yes"" $(echo x)!"()
+    begin
+    end;
+
+    [Test]
     procedure "One; Two"()
     begin
     end;
@@ -195,8 +200,12 @@ fn each_test_procedure_gets_one_runnable_with_its_codeunit_and_method() {
         ("50103", "\"Zahlung Prüfen 2.0-a_b\""),
         // Thai vowel and tone signs are combining marks, not letters.
         ("50103", "\"ราคาที่ดี\""),
-        // A `-` inside the name is allowed. At the start the name would read
-        // as an option after `--method`, so "-x" and "--x" get no button.
+        ("50103", r#""Pay `touch x`""#),
+        ("50103", r#""Cost $HOME""#),
+        ("50103", r#""One; Two""#),
+        ("50103", r#""O'Brien, ""yes"" $(echo x)!""#),
+        ("50103", r#""-x""#),
+        ("50103", r#""--x""#),
         ("50103", "\"x-y\""),
     ]
     .into_iter()
@@ -208,76 +217,4 @@ fn each_test_procedure_gets_one_runnable_with_its_codeunit_and_method() {
         expected.len(),
         "one match per procedure: {found:?}"
     );
-}
-
-/// The args of the `al-test` task in `languages/al/tasks.json`.
-#[cfg(unix)]
-fn run_test_task_args() -> Vec<String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../languages/al/tasks.json");
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let tasks: serde_json::Value = serde_json::from_str(&text).expect("tasks.json parses");
-    let task = tasks
-        .as_array()
-        .expect("tasks.json is an array")
-        .iter()
-        .find(|t| {
-            t["tags"]
-                .as_array()
-                .is_some_and(|tags| tags.iter().any(|tag| tag == "al-test"))
-        })
-        .expect("a task carries the al-test tag");
-    task["args"]
-        .as_array()
-        .expect("the al-test task has args")
-        .iter()
-        .map(|a| a.as_str().expect("each arg is a string").to_string())
-        .collect()
-}
-
-/// Zed pastes the captured text into the task's args unchanged and runs the
-/// joined line with the user's shell (`/bin/bash -i -c '...'` in the
-/// container harness). Each matched name must reach `al-explorer` as one
-/// argument after `--method`, and must not start with `-`, which clap would
-/// read as an option.
-#[cfg(unix)]
-#[test]
-fn the_run_test_task_hands_each_name_to_al_explorer_as_one_argument() {
-    let args = run_test_task_args();
-    for (codeunit, method, _, _) in runnables(FIXTURE) {
-        let line = args
-            .iter()
-            .map(|a| {
-                a.replace("$ZED_CUSTOM_codeunit", &codeunit)
-                    .replace("$ZED_CUSTOM_method", &method)
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!("al_explorer() {{ printf '%s\\n' \"$@\"; }}\nal_explorer {line}");
-        let out = std::process::Command::new("bash")
-            .args(["--norc", "--noprofile", "-c", &script])
-            .output()
-            .expect("bash runs");
-        assert!(out.status.success(), "bash failed for {line}: {out:?}");
-        let got: Vec<String> = String::from_utf8(out.stdout)
-            .expect("utf-8 output")
-            .lines()
-            .map(str::to_string)
-            .collect();
-        let name = method.trim_matches('"').to_string();
-        assert!(
-            !name.starts_with('-'),
-            "{line}: the name would read as an option"
-        );
-        assert_eq!(
-            got,
-            vec![
-                "test-run".to_string(),
-                codeunit.clone(),
-                "--method".to_string(),
-                name
-            ],
-            "command line: {line}"
-        );
-    }
 }

@@ -253,3 +253,97 @@ async fn run_follows_the_instances_table_no_in_an_unsaved_tab() {
     }
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn replacing_a_method_name_uses_its_overload_and_the_open_apps_runtime() {
+    const SAMPLE: &str = r#"codeunit 50146 "Shipment Batch"
+{
+    procedure Update()
+    var
+        Rows: RecordRef;
+        Ready: Boolean;
+    begin
+        Ready := Rows.FindSet(false, false);
+        Ready := Rows.FindSet(false);
+        Ready := Rows.FindSet();
+        Ready := IsServiceTier();
+        Rows.Reset();
+    end;
+}"#;
+    let (project, mut client) = start(false).await;
+    let mut config = super::manifest();
+    client.change_file_no_wait(FILE, SAMPLE).await;
+    for (runtime, warning) in [("18.0", true), ("10.0", false), ("11.0", true)] {
+        config["runtime"] = json!(runtime);
+        fs::write(project.path().join("app.json"), config.to_string()).unwrap();
+        client.files_changed_on_disk(&[("app.json", 2)]).await;
+        let (row, col) = at(SAMPLE, "Rows.Fin|dSet(false, false)");
+        // An app.json change may finish after the first completion response.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let items = client.completion(FILE, row, col).await;
+                if let Some(method) = items.iter().find(|m| m["label"] == "FindSet") {
+                    if (method["tags"] == json!([1])) == warning {
+                        assert_eq!(items.iter().filter(|m| m["label"] == "FindSet").count(), 1);
+                        break;
+                    }
+                }
+                client.next_notification(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("FindSet(Boolean, Boolean) did not follow runtime {runtime}"));
+        for (mark, name, deprecated) in [
+            ("Rows.F|indSet(false);", "FindSet", false),
+            ("Rows.|FindSet();", "FindSet", false),
+            ("Ready := Is|ServiceTier();", "IsServiceTier", true),
+            ("Rows.|Reset();", "FindSet", false),
+        ] {
+            let (row, col) = at(SAMPLE, mark);
+            let items = client.completion(FILE, row, col).await;
+            let mut matches = items.iter().filter(|item| item["label"] == name);
+            let method = matches
+                .next()
+                .unwrap_or_else(|| panic!("{runtime} {mark} missing {name}"));
+            assert!(matches.next().is_none(), "{mark} repeated {name}");
+            assert_eq!(
+                method["tags"] == json!([1]),
+                deprecated,
+                "{runtime} {mark} {method}"
+            );
+        }
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn value_menus_keep_methods_whose_arguments_will_be_typed_next() {
+    const TYPING: &str = r#"codeunit 50147 "Shipment Lookup"
+{
+    procedure Lookup()
+    var
+        Entries: Dictionary of [Integer, Text];
+        Description: Text;
+        Due: Date;
+    begin
+        Description := For;
+        Due := Calc;
+        Description := Entries.Ge;
+    end;
+}"#;
+    let (_project, mut client) = start(false).await;
+    client.change_file_no_wait(FILE, TYPING).await;
+    for (mark, label) in [
+        ("Description := For|;", "Format"),
+        ("Due := Calc|;", "CalcDate"),
+        ("Entries.Ge|;", "Get"),
+    ] {
+        let (row, col) = at(TYPING, mark);
+        let items = client.completion(FILE, row, col).await;
+        assert!(
+            completion_labels(&items).contains(&label),
+            "{mark} missing {label}"
+        );
+    }
+    client.shutdown().await;
+}

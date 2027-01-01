@@ -721,10 +721,7 @@ fn two_extensions_downloading_the_same_release_both_get_the_whole_release() {
                 archives: archives.clone(),
             };
             std::thread::spawn(move || {
-                let mut extension = crate::AlExtension {
-                    cached_release: None,
-                    cached_dotnet_path: None,
-                };
+                let mut extension = <crate::AlExtension as zed::Extension>::new();
                 extension.download_matching_release(
                     &host,
                     &work_dir,
