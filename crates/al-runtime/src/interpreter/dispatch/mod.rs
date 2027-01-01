@@ -190,6 +190,9 @@ pub struct DispatchCtx {
     /// gets its own filter/cursor/buffer view over the shared table store
     /// (BC semantics); the handle is stored on the variable's `RecordValue`.
     pub next_record_handle: u64,
+    /// Copy(..., true) maps a view directly to a temporary store identity.
+    /// Unshared views use their own handle. Clear allocates a fresh handle.
+    pub temporary_owners: HashMap<u64, u64>,
     /// True while the innermost call being dispatched sits in *statement*
     /// position (`Rec.Get(...);` as its own statement). Consumed (reset)
     /// by the record-method dispatcher: BC raises a runtime error when a
@@ -287,6 +290,7 @@ impl DispatchCtx {
             test_handlers: TestHandlers::default(),
             handlers_called: std::collections::HashSet::new(),
             next_record_handle: 0,
+            temporary_owners: HashMap::new(),
             stmt_position: false,
             pending_call_statement: None,
             last_error: None,

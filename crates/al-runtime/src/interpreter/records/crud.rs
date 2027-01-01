@@ -223,6 +223,10 @@ pub(crate) fn dispatch_record_method(
         }
     }
 
+    if lower == "copy" {
+        return copy_record(table, handle, &values, &nodes, source, stack, ctx);
+    }
+
     if lower == "rename" {
         return dispatch_rename(table, handle, values, stmt_position, stack, ctx);
     }
@@ -279,7 +283,7 @@ pub(crate) fn dispatch_record_method(
         };
 
         let store = ctx.records.get_mut(&key).expect("store just ensured");
-        if matches!(lower.as_str(), "copy" | "transferfields") {
+        if lower == "transferfields" {
             // Sharing temporary tables and mapping unlike table schemas need
             // different semantics from copying a view of this physical table.
             let [Value::Record(source)] = values.as_slice() else {
@@ -300,13 +304,9 @@ pub(crate) fn dispatch_record_method(
                 .and_then(|h| store.views.get(&h))
                 .cloned()
                 .unwrap_or_else(|| store.record.new_view());
-            if lower == "copy" {
-                store.put_view(handle, from);
-            } else {
-                let mut view = store.take_view(handle);
-                view.transfer_fields_from(&from);
-                store.put_view(handle, view);
-            }
+            let mut view = store.take_view(handle);
+            view.transfer_fields_from(&from);
+            store.put_view(handle, view);
             return Eval::Normal(Value::Empty);
         }
         let mut view = store.take_view(handle);
@@ -356,6 +356,75 @@ pub(crate) fn dispatch_record_method(
         }
         None => operate(ctx),
     }
+}
+
+// The server fixture rec.copy covers the buffer and filters. ShareTable
+// changes which rows the view addresses, never the identity of the view.
+fn copy_record(
+    table: &TableRef,
+    handle: u64,
+    values: &[Value],
+    nodes: &[Node<'_>],
+    source: &[u8],
+    stack: &mut ScopeStack,
+    ctx: &mut DispatchCtx,
+) -> Eval {
+    use super::store::{record_binding, temporary_owner};
+    use crate::interpreter::unsupported_error;
+
+    let (from, share) = match values {
+        [Value::Record(from)] => (from, false),
+        [Value::Record(from), Value::Boolean(share)] => (from, *share),
+        _ => return unsupported_error("Copy with these arguments"),
+    };
+    if !from.table_name.eq_ignore_ascii_case(&table.name) {
+        return unsupported_error("Copy across tables");
+    }
+    if share && (!from.temporary || table.temp_owner.is_none()) {
+        return eval_error("Copy with ShareTable requires two temporary records");
+    }
+
+    // A never-used source needs an identity before the first shared write.
+    let mut from_handle = from.handle;
+    if share && from_handle.is_none() {
+        let Some((_, h)) = record_binding(&node_text(nodes[0], source), stack, ctx) else {
+            return unsupported_error("Copy cannot bind this temporary source");
+        };
+        from_handle = Some(h);
+    }
+    let origin = TableRef {
+        name: table.name.clone(),
+        temp_owner: from_handle
+            .filter(|_| from.temporary)
+            .map(|h| temporary_owner(ctx, h)),
+    };
+    let target = if share { &origin } else { table };
+    let key = match ensure_store(ctx, target) {
+        Ok(key) => key,
+        Err(e) => return unsupported_error(e),
+    };
+    let mut view = from_handle
+        .and_then(|h| ctx.records.get(&origin.key())?.views.get(&h).cloned())
+        .unwrap_or_else(|| ctx.records[&key].record.new_view());
+    if &origin != target {
+        // Cached iteration keys and FlowField results belong to the source rows.
+        view.clear_cursor();
+        view.clear_flow_filter_values();
+    }
+    if table != target {
+        if let Some(old) = ctx.records.get_mut(&table.key()) {
+            old.views.remove(&handle);
+        }
+        ctx.temporary_owners.insert(
+            handle,
+            target.temp_owner.expect("temporary source bound above"),
+        );
+    }
+    ctx.records
+        .get_mut(&key)
+        .expect("store just ensured")
+        .put_view(handle, view);
+    Eval::Normal(Value::Empty)
 }
 
 /// `TableCaption()`, `TableName()`, `FieldCaption(Field)`, `FieldNo(Field)`

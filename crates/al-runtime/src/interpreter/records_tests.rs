@@ -9148,7 +9148,7 @@ fn unsupported_session_and_conversion_calls_escape_asserterror() {
         asserterror D := J.AsDate();
     end;
     procedure SharedCopy()
-    var A: Record Item; B: Record Item;
+    var A: Record Item temporary; B: Record Num temporary;
     begin
         asserterror A.Copy(B, true);
     end;
@@ -9185,4 +9185,104 @@ fn unsupported_session_and_conversion_calls_escape_asserterror() {
         );
         assert!(error.message.contains(detail), "{proc}: {error:?}");
     }
+}
+
+const COPY_CASES: &str = r#"codeunit 50101 "Copy Cases"
+{
+    procedure Shared(): Text
+    var
+        A: Record Item temporary;
+        B: Record Item temporary;
+        Result: Text;
+    begin
+        B.Copy(A, true);
+        B."No." := 'A';
+        B.Insert();
+        A.Get('A');
+        A.Description := 'changed';
+        A.Modify();
+        B.Get('A');
+        Result := B.Description;
+        A."No." := 'B';
+        A.Insert();
+        A.SetRange("No.", 'A', 'B');
+        A.FindSet();
+        B.Copy(A, true);
+        B.Next();
+        Result := Result + A."No." + B."No.";
+        B.SetRange("No.", 'B');
+        Result := Result + Format(A.Count()) + Format(B.Count());
+        B.Delete();
+        exit(Result + Format(A.Count()));
+    end;
+
+    procedure Rebind(): Text
+    var
+        A: Record Item temporary;
+        B: Record Item temporary;
+        C: Record Item temporary;
+        D: Record Item temporary;
+    begin
+        A."No." := 'A';
+        A.Insert();
+        B.Copy(A, true);
+        D.Copy(B, true);
+        A.Copy(C, true);
+        C."No." := 'C';
+        C.Insert();
+        Clear(B);
+        D.Get('A');
+        A.Get('C');
+        exit(D."No." + A."No." + Format(B.Count()));
+    end;
+
+    procedure PrivateCopy(): Text
+    var
+        A: Record Item temporary;
+        B: Record Item temporary;
+        C: Record Item temporary;
+    begin
+        A."No." := 'A';
+        A.Insert();
+        A.SetRange("No.", 'A');
+        A.FindFirst();
+        B."No." := 'B';
+        B.Insert();
+        B.Copy(A);
+        C.Copy(A, false);
+        if B.Count() + C.Count() <> 0 then
+            Error('Rows shared');
+        B.Reset();
+        exit(B."No." + C.GetFilter("No.") + Format(B.Count()) + Format(C.Count()));
+    end;
+
+    procedure Persistent()
+    var
+        A: Record Item;
+        B: Record Item;
+        T: Record Item temporary;
+    begin
+        asserterror A.Copy(B, true);
+        asserterror T.Copy(A, true);
+        asserterror A.Copy(T, true);
+    end;
+}
+"#;
+
+#[test]
+fn record_copy_shares_only_rows_and_keeps_invocations_isolated() {
+    let files = [("/ws/Item.al", ITEM_TABLE), ("/ws/Copy.al", COPY_CASES)];
+    for (proc, expected) in [
+        ("Shared", "changedAB211"),
+        ("Rebind", "AC0"),
+        ("PrivateCopy", "AA10"),
+        ("Shared", "changedAB211"),
+    ] {
+        assert_eq!(
+            ok(run(&files, "Copy Cases", proc, vec![])),
+            Value::Text(expected.into()),
+            "{proc}"
+        );
+    }
+    ok(run(&files, "Copy Cases", "Persistent", vec![]));
 }
