@@ -252,6 +252,7 @@ pub fn build_symbol_reference_with_internals(
     // SourceExpression types. Seeded from referenced apps; project tables override.
     let mut field_types = external.field_types.clone();
     let mut field_ids = external.field_ids.clone();
+    let mut pages = std::collections::HashMap::new();
     // page name → its SourceTable, so page extensions can resolve added-field
     // types. Seeded from referenced apps; project pages override.
     let mut page_source_tables = external.page_source_tables.clone();
@@ -276,6 +277,7 @@ pub fn build_symbol_reference_with_internals(
             }
         }
         if o.entry.kind == ObjectKind::Page {
+            pages.insert(o.entry.id, o);
             if let Some(st) = o
                 .entry
                 .properties
@@ -310,6 +312,7 @@ pub fn build_symbol_reference_with_internals(
         meta,
         field_types: &field_types,
         field_ids: &field_ids,
+        pages: &pages,
         page_source_tables: &page_source_tables,
         report_dataitems: &report_dataitems,
         enum_interfaces: &enum_interfaces,
@@ -431,6 +434,7 @@ struct SymbolRefCtx<'a> {
     meta: &'a SymbolRefMeta,
     field_types: &'a FieldTypes,
     field_ids: &'a std::collections::HashMap<(String, String), i32>,
+    pages: &'a std::collections::HashMap<i32, &'a EmitObject>,
     page_source_tables: &'a std::collections::HashMap<String, String>,
     report_dataitems: &'a BaseDataItems,
     enum_interfaces: &'a std::collections::HashMap<String, Vec<String>>,
@@ -456,6 +460,22 @@ pub(super) fn metadata_name(name: &str) -> String {
                 '_'
             }
         })
+        .collect()
+}
+
+fn page_source_table(page: &EmitObject) -> String {
+    page.entry
+        .properties
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("SourceTable"))
+        .map(|p| p.value.unquote_identifier().into_owned())
+        .unwrap_or_default()
+}
+
+fn local_types(e: &SymbolEntry) -> LocalTypes {
+    e.variables
+        .iter()
+        .map(|v| (v.name.to_lowercase(), v.type_name.clone()))
         .collect()
 }
 
@@ -489,11 +509,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         m.insert(key.into(), json!(value));
     }
 
-    let locals: LocalTypes = e
-        .variables
-        .iter()
-        .map(|v| (v.name.to_lowercase(), v.type_name.clone()))
-        .collect();
+    let locals = local_types(e);
 
     // alc records an object's globals under `Variables` whatever the object
     // kind, ahead of the kind's own sections: a report writes
@@ -513,14 +529,14 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
     }
 
     let add_in_token = control_addin_public_key_token(app_name);
+    let base_page = e
+        .extends
+        .as_deref()
+        .and_then(|page| lookup(resolver, ObjectKind::Page, &page.unquote_identifier()));
     let base_controls = ControlCtx {
         object_id: e.id,
         // An extension's `actionref` names an action of its own or of the base page.
-        base_object_id: e
-            .extends
-            .as_deref()
-            .and_then(|page| lookup(resolver, ObjectKind::Page, &page.unquote_identifier()))
-            .map_or(e.id, |page| page.id),
+        base_object_id: base_page.map_or(e.id, |page| page.id),
         own_actions: &declared_actions(obj),
         add_in_token: &add_in_token,
         source_table: "",
@@ -531,12 +547,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
     };
 
     if e.kind == ObjectKind::Page {
-        let source_table = e
-            .properties
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case("SourceTable"))
-            .map(|p| p.value.unquote_identifier().into_owned())
-            .unwrap_or_default();
+        let source_table = page_source_table(obj);
         insert_controls(
             &mut m,
             obj,
@@ -560,6 +571,23 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             .and_then(|t| page_source_tables.get(&t.unquote_identifier().to_lowercase()))
             .cloned()
             .unwrap_or_default();
+        // Referenced apps supply a page id and source table, but no control definitions.
+        let page = base_page
+            .filter(|p| e.kind == ObjectKind::PageExtension && p.module_id.is_none())
+            .and_then(|p| ctx.pages.get(&p.id).copied());
+        let page_table = page.map(page_source_table).unwrap_or_default();
+        let page_locals = page.map(|p| local_types(&p.entry)).unwrap_or_default();
+        let page_actions = page.map(declared_actions).unwrap_or_default();
+        let layout = page.map(|p| BaseLayout {
+            controls: &p.page_controls,
+            ctx: ControlCtx {
+                object_id: p.entry.id,
+                source_table: &page_table,
+                locals: &page_locals,
+                own_actions: &page_actions,
+                ..base_controls
+            },
+        });
         let ctx = ControlCtx {
             source_table: &base_table,
             // alc forces every field added by a page customization non-editable in
@@ -572,7 +600,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             Value::Array(
                 obj.control_changes
                     .iter()
-                    .map(|change| control_change_json(change, &ctx))
+                    .map(|change| layout_change_json(change, &ctx, layout.as_ref()))
                     .collect(),
             ),
         );
@@ -1644,10 +1672,45 @@ fn change_kind(keyword: &str) -> i32 {
     }
 }
 
+struct BaseLayout<'a> {
+    controls: &'a [PageControl],
+    ctx: ControlCtx<'a>,
+}
+
+fn find_control<'a>(controls: &'a [PageControl], name: &str) -> Option<&'a PageControl> {
+    controls.iter().find_map(|control| {
+        if control.name.eq_ignore_ascii_case(name) {
+            Some(control)
+        } else {
+            find_control(&control.children, name)
+        }
+    })
+}
+
 fn control_change_json(ch: &ControlChange, ctx: &ControlCtx<'_>) -> Value {
-    let controls: Vec<Value> = ch.controls.iter().map(|c| control_json(c, ctx)).collect();
+    layout_change_json(ch, ctx, None)
+}
+
+fn layout_change_json(
+    ch: &ControlChange,
+    ctx: &ControlCtx<'_>,
+    layout: Option<&BaseLayout<'_>>,
+) -> Value {
+    let mut controls: Vec<Value> = ch.controls.iter().map(|c| control_json(c, ctx)).collect();
+    let mut anchor = &ch.anchor;
+    if let Some(base) = layout {
+        if let Some(control) = find_control(base.controls, anchor) {
+            anchor = &control.name;
+        }
+        // A move publishes the original subtree with the base page's IDs and field types.
+        for name in &ch.moved_names {
+            if let Some(control) = find_control(base.controls, name) {
+                controls.push(control_json(control, &base.ctx));
+            }
+        }
+    }
     let mut m = Map::new();
-    m.insert("Anchor".into(), json!(ch.anchor));
+    m.insert("Anchor".into(), json!(anchor));
     m.insert("ChangeKind".into(), json!(change_kind(&ch.kind)));
     if !ch.properties.is_empty() {
         m.insert(

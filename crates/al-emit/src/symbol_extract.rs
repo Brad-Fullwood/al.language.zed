@@ -89,6 +89,8 @@ pub struct ControlChange {
     /// verifier needs them to reject page-customization property kinds that
     /// Microsoft's compiler does not permit.
     pub properties: Vec<PropertyValue>,
+    /// Names after the anchor, in the order of a move directive.
+    pub moved_names: Vec<String>,
     /// Added controls (for add operations).
     pub controls: Vec<PageControl>,
 }
@@ -638,10 +640,15 @@ fn extract_control_changes(layout_body: Node, src: &[u8]) -> Vec<ControlChange> 
         if !is_change_keyword(&kw) {
             continue;
         }
-        let anchor = child_of_kind(child, "parenthesized_block")
+        let parts = child_of_kind(child, "parenthesized_block")
             .map(|p| paren_parts(p, src))
-            .and_then(|p| p.first().map(|s| unquote(s)))
             .unwrap_or_default();
+        let anchor = parts.first().map(|s| unquote(s)).unwrap_or_default();
+        let moved_names = if is_move_keyword(&kw) {
+            parts.iter().skip(1).map(|s| unquote(s)).collect()
+        } else {
+            Vec::new()
+        };
         let body = child.child_by_field_name("body");
         let properties = body
             .map(|body| extract_object_properties(body, src))
@@ -651,6 +658,7 @@ fn extract_control_changes(layout_body: Node, src: &[u8]) -> Vec<ControlChange> 
             .unwrap_or_default();
         out.push(ControlChange {
             kind: kw,
+            moved_names,
             anchor,
             properties,
             controls,

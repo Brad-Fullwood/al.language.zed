@@ -658,3 +658,59 @@ fn qualified_reference_resolves_the_dependency_object_of_the_same_name() {
     );
     assert_eq!(subtype(2)["Id"], 50100, "{parameters:#}");
 }
+
+#[test]
+fn page_extension_moves_copy_base_controls_in_source_order() {
+    // ControlChanges from alc 18.1.43.24897. The group keeps its original subtree,
+    // even though the preceding move targets that group.
+    let objects = extract_objects(include_str!("testdata/page_moves.al"), "Moves.al");
+    let doc = build_symbol_reference(&objects, &min_app_meta(), &Default::default());
+    let groups = &doc["Pages"][0]["Controls"][0]["Controls"];
+    let fields = &groups[0]["Controls"];
+    assert_eq!(fields[0]["Id"], 353819756);
+    assert_eq!(fields[0]["TypeDefinition"]["Name"], "Decimal");
+    assert_eq!(fields[0]["Properties"][1]["Value"], "Amount");
+    assert_eq!(groups[1]["Controls"][0]["Id"], 1386944361);
+    let changes = &doc["PageExtensions"][0]["ControlChanges"];
+    assert_eq!(
+        changes[0],
+        serde_json::json!({
+            "Anchor": "OtherGroup", "ChangeKind": 5, "Controls": [fields[1], fields[0]]
+        })
+    );
+    assert_eq!(
+        changes[1],
+        serde_json::json!({
+            "Anchor": "Details", "ChangeKind": 8, "Controls": [groups[1]]
+        })
+    );
+    assert_eq!(changes[2]["Anchor"], "ThirdValue");
+    assert_eq!(changes[3]["Anchor"], "Content");
+    assert_eq!(changes[3]["Controls"][0]["Id"], 255177226);
+}
+
+#[test]
+fn page_extension_moves_leave_unknown_external_controls_unresolved() {
+    let mut external = ExternalSymbols::default();
+    external.resolver.insert(
+        (ObjectKind::Page, "remote".into()),
+        ObjectRef {
+            id: 42,
+            name: "Remote".into(),
+            namespace: String::new(),
+            module_id: Some("437dbf0e-84ff-417a-965d-ed2bb9650972".into()),
+        },
+    );
+    let objects = extract_objects(
+        r#"page 50100 Unrelated { layout { area(Content) { group(Details) {} } } }
+           pageextension 50101 PE extends Remote { layout { movefirst(content; details) } }"#,
+        "Remote.al",
+    );
+    let doc = build_symbol_reference(&objects, &min_app_meta(), &external);
+    assert_eq!(
+        doc["PageExtensions"][0]["ControlChanges"],
+        serde_json::json!([
+            { "Anchor": "content", "ChangeKind": 5 }
+        ])
+    );
+}
