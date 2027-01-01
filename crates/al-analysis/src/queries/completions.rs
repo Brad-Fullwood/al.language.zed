@@ -111,7 +111,7 @@ pub fn completions_before_index(
     }
     if !matches!(
         detect_context(text, position.into()),
-        CompletionContext::Default
+        CompletionContext::Default | CompletionContext::TypePosition
     ) {
         return Ok(None);
     }
@@ -291,10 +291,9 @@ fn expression_items(
                 }
             }
         }
-        CompletionContext::TypePosition => {
-            items = super::property_completions::type_items(false);
-        }
-        CompletionContext::Default => {
+        // The declaration scanner already handled real type slots. The
+        // line-only heuristic also matches case labels and earlier parameters.
+        CompletionContext::TypePosition | CompletionContext::Default => {
             if let Some(mut arguments) = super::argument_completions::argument_items(
                 workspace,
                 uri,

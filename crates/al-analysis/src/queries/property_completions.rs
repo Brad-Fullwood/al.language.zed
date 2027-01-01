@@ -14,7 +14,7 @@ use crate::resolution;
 use al_symbols::ObjectKind;
 use al_syntax::property_catalog::{property_catalog, Modification, PropertyInfo};
 use al_syntax::property_position::{
-    completion_site_with_tree, CompletionSite, Frame, PropertyPosition, TokenKind,
+    completion_site_with_tree, CompletionSite, Frame, PropertyPosition, TokenKind, TypeSlot,
 };
 use al_workspace::{Workspace, WorkspaceStateError};
 
@@ -30,7 +30,16 @@ pub(crate) fn property_completions(
         CompletionSite::Silent => return Ok(Some(Vec::new())),
         CompletionSite::Expression => return Ok(None),
         CompletionSite::Property(at) => at,
-        CompletionSite::Type { field } => return Ok(Some(type_items(field))),
+        CompletionSite::Type { slot, prefix } => return Ok(Some(type_items(slot, &prefix))),
+        CompletionSite::Modifier { keyword, prefix } => {
+            return Ok(Some(
+                keyword
+                    .starts_with(&prefix.to_ascii_lowercase())
+                    .then(|| entry(keyword, CompletionKind::Keyword, None))
+                    .into_iter()
+                    .collect(),
+            ));
+        }
         CompletionSite::Object {
             keyword,
             prefix,
@@ -458,23 +467,64 @@ fn objects(
         .collect()
 }
 
-pub(super) fn type_items(field: bool) -> Vec<CompletionEntry> {
-    if field {
+fn type_items(slot: TypeSlot, prefix: &str) -> Vec<CompletionEntry> {
+    if slot == TypeSlot::Field {
         return property_catalog()
             .field_types
             .iter()
             .map(|name| entry(name, CompletionKind::Keyword, None))
             .collect();
     }
+    // The grammar also accepts layout keywords and compiler placeholders.
+    // Use the compiler's spelling and keep declaration-only Label separate.
+    let prefix = prefix.to_ascii_lowercase();
     al_syntax::language_data::keywords()
         .r#type
         .iter()
-        .map(|ty| {
-            entry(
-                al_syntax::language_data::nav_type_kind_name(&ty.keyword).unwrap_or(&ty.keyword),
-                CompletionKind::Keyword,
-                None,
-            )
+        .filter(|ty| ty.keyword.starts_with(&prefix))
+        .filter_map(|ty| al_syntax::language_data::nav_type_kind_name(&ty.keyword))
+        .filter(|name| !matches!(*name, "None" | "Joker" | "Table"))
+        .chain((slot == TypeSlot::Variable && "label".starts_with(&prefix)).then_some("Label"))
+        .filter(|name| match slot {
+            TypeSlot::DictionaryKey => matches!(
+                *name,
+                "BigInteger"
+                    | "Boolean"
+                    | "Byte"
+                    | "Char"
+                    | "Code"
+                    | "Date"
+                    | "DateTime"
+                    | "Decimal"
+                    | "Duration"
+                    | "Guid"
+                    | "Integer"
+                    | "Option"
+                    | "Text"
+                    | "Time"
+            ),
+            TypeSlot::Signature | TypeSlot::Element => *name != "TextConst",
+            _ => true,
+        })
+        .map(|name| {
+            let mut item = entry(name, CompletionKind::Keyword, Some("AL type".into()));
+            if matches!(
+                name,
+                "Record"
+                    | "Text"
+                    | "Code"
+                    | "Integer"
+                    | "Boolean"
+                    | "Decimal"
+                    | "Date"
+                    | "Enum"
+                    | "Codeunit"
+                    | "List"
+                    | "Dictionary"
+            ) {
+                item.sort_text = Some(format!("0_{}", name.to_ascii_lowercase()));
+            }
+            item
         })
         .collect()
 }

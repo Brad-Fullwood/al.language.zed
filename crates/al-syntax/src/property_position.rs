@@ -58,6 +58,15 @@ pub enum PropertyPosition {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeSlot {
+    Field,
+    Variable,
+    Signature,
+    Element,
+    DictionaryKey,
+}
+
 /// Completions that can be decided before asking the expression resolver.
 /// In an incomplete declaration tree-sitter may place the cursor under an
 /// ERROR node. Use the same prefix scan as properties so a missing semicolon,
@@ -67,9 +76,13 @@ pub enum CompletionSite {
     Property(PropertyPosition),
     /// Inside a comment, literal or new declaration name.
     Silent,
-    /// A type name, optionally restricted to the types of a table field.
     Type {
-        field: bool,
+        slot: TypeSlot,
+        prefix: String,
+    },
+    Modifier {
+        keyword: &'static str,
+        prefix: String,
     },
     /// The subtype of a variable, an extension target or an object ID.
     Object {
@@ -260,7 +273,10 @@ fn declaration_site(scan: &Scan, end: usize) -> Option<CompletionSite> {
         if word(head, "field") && scan.frames.last().is_some_and(|f| f.keyword == "fields") {
             let separators = before.iter().filter(|t| t.kind == Punct(';')).count();
             if separators == 2 && before.last().is_some_and(|t| t.kind == Punct(';')) {
-                return Some(CompletionSite::Type { field: true });
+                return Some(CompletionSite::Type {
+                    slot: TypeSlot::Field,
+                    prefix: prefix.into(),
+                });
             }
             if separators < 2 {
                 return Some(CompletionSite::Silent);
@@ -290,36 +306,122 @@ fn declaration_site(scan: &Scan, end: usize) -> Option<CompletionSite> {
         if word(last, "procedure") || word(last, "var") {
             return Some(CompletionSite::Silent);
         }
-        if last.kind == Punct(':') && !matches!(before, [.., t, _] if t.kind == Punct(':')) {
-            return Some(CompletionSite::Type { field: false });
-        }
     }
-    if let [.., colon, ty] = before {
-        if ty.kind == Word
-            && (colon.kind == Punct(':')
-                || (colon.kind == Punct(';')
-                    && tokens.first().is_some_and(|head| word(head, "field"))))
-        {
-            let keyword = ty.text.to_ascii_lowercase();
-            if matches!(
-                keyword.as_str(),
-                "record"
-                    | "page"
-                    | "report"
-                    | "codeunit"
-                    | "enum"
-                    | "query"
-                    | "xmlport"
-                    | "interface"
-                    | "testpage"
-                    | "testrequestpage"
-            ) {
-                return Some(object(&keyword));
-            }
+    if let [head, .., sep, ty] = before {
+        if word(head, "field") && sep.kind == Punct(';') && ty.kind == Word {
+            return subtype_site(ty, prefix, open_quote);
         }
     }
     if scan.in_var && before.is_empty() {
         return Some(CompletionSite::Silent);
+    }
+    type_reference_site(scan, before, prefix, open_quote)
+}
+
+fn type_reference_site(
+    scan: &Scan,
+    before: &[Token],
+    prefix: &str,
+    open_quote: bool,
+) -> Option<CompletionSite> {
+    use TokenKind::{Punct, Quoted, Word};
+    let word = |t: &Token, s: &str| t.kind == Word && t.text.eq_ignore_ascii_case(s);
+    let modifier = |keyword| {
+        Some(CompletionSite::Modifier {
+            keyword,
+            prefix: prefix.into(),
+        })
+    };
+    // A colon elsewhere on this line can belong to an earlier parameter,
+    // assignment or scope operator. Only consume the current type reference.
+    let i = before.iter().rposition(|t| t.kind == Punct(':'))?;
+    let (head, tail) = before.split_at(i);
+    let signature = head
+        .iter()
+        .any(|t| word(t, "procedure") || word(t, "trigger"));
+    if !(scan.in_var || signature || scan.frames.is_empty())
+        || !head
+            .last()
+            .is_some_and(|t| matches!(t.kind, Word | Quoted | Punct(')')))
+        || tail
+            .iter()
+            .any(|t| matches!(t.kind, Punct('=' | ';' | ')')))
+    {
+        return None;
+    }
+    let mut slot = if scan.in_var {
+        TypeSlot::Variable
+    } else {
+        TypeSlot::Signature
+    };
+    let mut rest = &tail[1..];
+    // Peel complete outer constructors, keeping the innermost slot.
+    loop {
+        match rest {
+            [ty, of, bracket, more @ ..]
+                if (word(ty, "list") || word(ty, "dictionary"))
+                    && word(of, "of")
+                    && bracket.kind == Punct('[') =>
+            {
+                slot = TypeSlot::Element;
+                rest = more;
+                if word(ty, "dictionary") {
+                    // Keys may have a length, e.g. Code[20].
+                    if let Some(comma) = more.iter().position(|t| t.kind == Punct(',')) {
+                        rest = &more[comma + 1..];
+                    } else {
+                        slot = TypeSlot::DictionaryKey;
+                    }
+                }
+            }
+            [ty, bracket, more @ ..] if word(ty, "array") && bracket.kind == Punct('[') => {
+                let close = more.iter().position(|t| t.kind == Punct(']'))?;
+                let Some((of, element)) = more[close + 1..].split_first() else {
+                    return modifier("of");
+                };
+                if !word(of, "of") {
+                    return None;
+                }
+                rest = element;
+                slot = TypeSlot::Element;
+            }
+            _ => break,
+        }
+    }
+    match rest {
+        [] if !open_quote => Some(CompletionSite::Type {
+            slot,
+            prefix: prefix.into(),
+        }),
+        [ty] if word(ty, "list") || word(ty, "dictionary") => modifier("of"),
+        [ty, name] if word(ty, "record") && matches!(name.kind, Word | Quoted) => {
+            modifier("temporary")
+        }
+        [ty] if ty.kind == Word => subtype_site(ty, prefix, open_quote),
+        _ => None,
+    }
+}
+
+fn subtype_site(ty: &Token, prefix: &str, open_quote: bool) -> Option<CompletionSite> {
+    let keyword = ty.text.to_ascii_lowercase();
+    if matches!(
+        keyword.as_str(),
+        "record"
+            | "page"
+            | "report"
+            | "codeunit"
+            | "enum"
+            | "query"
+            | "xmlport"
+            | "interface"
+            | "testpage"
+            | "testrequestpage"
+    ) {
+        return Some(CompletionSite::Object {
+            keyword,
+            prefix: prefix.into(),
+            open_quote,
+        });
     }
     None
 }
