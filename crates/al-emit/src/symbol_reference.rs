@@ -566,6 +566,11 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         );
     }
 
+    // Referenced apps supply a page id and source table, but no control or action tree.
+    let page = base_page
+        .filter(|p| e.kind == ObjectKind::PageExtension && p.module_id.is_none())
+        .and_then(|p| ctx.pages.get(&p.id).copied());
+
     // Page extensions and page customizations record layout change operations
     // against the base page, resolving added-field types through its SourceTable.
     if matches!(
@@ -579,10 +584,6 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             .and_then(|t| page_source_tables.get(&t.unquote_identifier().to_lowercase()))
             .cloned()
             .unwrap_or_default();
-        // Referenced apps supply a page id and source table, but no control definitions.
-        let page = base_page
-            .filter(|p| e.kind == ObjectKind::PageExtension && p.module_id.is_none())
-            .and_then(|p| ctx.pages.get(&p.id).copied());
         let page_table = page.map(page_source_table).unwrap_or_default();
         let page_locals = page.map(|p| local_types(&p.entry)).unwrap_or_default();
         let page_actions = page.map(declared_actions).unwrap_or_default();
@@ -614,12 +615,14 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         );
     }
 
-    // alc does not record a move of an action.
+    // alc 18.1 omits action moves, even in a mixed block. Other changes
+    // still name their anchors as declared in the original action tree.
+    let base_actions = page.map_or(&[][..], |p| p.page_actions.as_slice());
     let action_changes: Vec<Value> = obj
         .action_changes
         .iter()
         .filter(|change| !is_move_keyword(&change.kind))
-        .map(|change| action_change_json(change, &base_controls))
+        .map(|change| action_change_json(change, &base_controls, base_actions))
         .collect();
     if !action_changes.is_empty() {
         m.insert("ActionChanges".into(), Value::Array(action_changes));
@@ -1792,9 +1795,15 @@ fn layout_change_json(
     Value::Object(m)
 }
 
-fn action_change_json(change: &ControlChange, ctx: &ControlCtx<'_>) -> Value {
+fn action_change_json(
+    change: &ControlChange,
+    ctx: &ControlCtx<'_>,
+    base_actions: &[PageControl],
+) -> Value {
+    let anchor =
+        find_control(base_actions, &change.anchor).map_or(&change.anchor, |action| &action.name);
     let mut m = Map::new();
-    m.insert("Anchor".into(), json!(change.anchor));
+    m.insert("Anchor".into(), json!(anchor));
     m.insert("ChangeKind".into(), json!(change_kind(&change.kind)));
     insert_properties(&mut m, &change.properties, control_property_json);
     if !change.controls.is_empty() {

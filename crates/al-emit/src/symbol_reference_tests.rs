@@ -715,6 +715,71 @@ fn page_extension_moves_leave_unknown_external_controls_unresolved() {
     );
 }
 
+#[test]
+fn page_extension_action_moves_preserve_the_base_tree_and_other_changes() {
+    // Pages and PageExtensions from alc 18.1.43.24897, runtime 17.0.
+    // Removing the four moves produced the same SymbolReference.json.
+    let source = include_str!("testdata/page_action_moves.al");
+    let expected: Value =
+        serde_json::from_str(include_str!("testdata/page_action_moves.json")).unwrap();
+    let meta = SymbolRefMeta {
+        runtime_version: "17.0".into(),
+        ..min_app_meta()
+    };
+    let mut objects = extract_objects(source, "Moves.al");
+    let doc = build_symbol_reference(&objects, &meta, &Default::default());
+    assert_eq!(doc["Pages"], expected["Pages"]);
+    assert_eq!(doc["PageExtensions"], expected["PageExtensions"]);
+
+    let changes = &mut objects[1].action_changes;
+    let moves: Vec<_> = changes.drain(..4).collect();
+    assert_eq!(moves[0].moved_names, ["secondvalue", "first, value"]);
+    assert_eq!(
+        doc,
+        build_symbol_reference(&objects, &meta, &Default::default())
+    );
+
+    objects[1].action_changes = moves;
+    let only_moves = build_symbol_reference(&objects, &meta, &Default::default());
+    assert_eq!(only_moves["Pages"], expected["Pages"]);
+    assert!(only_moves["PageExtensions"][0]
+        .get("ActionChanges")
+        .is_none());
+}
+
+#[test]
+fn page_extension_action_moves_keep_unknown_external_anchors_as_written() {
+    let mut external = ExternalSymbols::default();
+    external.resolver.insert(
+        (ObjectKind::Page, "remote".into()),
+        ObjectRef {
+            id: 50100,
+            name: "Remote".into(),
+            namespace: String::new(),
+            module_id: Some("437dbf0e-84ff-417a-965d-ed2bb9650972".into()),
+        },
+    );
+    // The unrelated local page has the same numeric ID as the external one.
+    let objects = extract_objects(
+        r#"page 50100 Unrelated { actions { area(Processing) { action(DoIt) {} } } }
+           pageextension 50101 PE extends Remote {
+               actions {
+                   movefirst(processing; doit)
+                   modify(doit) { Visible = false; }
+               }
+           }"#,
+        "Remote.al",
+    );
+    let doc = build_symbol_reference(&objects, &min_app_meta(), &external);
+    assert_eq!(
+        doc["PageExtensions"][0]["ActionChanges"],
+        serde_json::json!([{
+            "Anchor": "doit", "ChangeKind": 9,
+            "Properties": [{"Name": "Visible", "Value": "false"}]
+        }])
+    );
+}
+
 const ENUM_EXTENSION: &str = r#"enumextension 50150 MoreKinds extends "Ordered Kind"
 {
     value(50150; Both) { Implementation = IAlpha = AlphaImpl, IZed = ZedImpl; }
