@@ -217,8 +217,8 @@ fn escape_attribute(value: &str) -> String {
 }
 
 /// The text of an element's content with each inline element written as its
-/// `equiv-text`. `None` when a placeholder has none, because the text it stands
-/// for is then unknown.
+/// `equiv-text`. Foreign markup and placeholders without a known equivalent
+/// cannot safely be compared with plain AL text.
 fn flattened(content: &[Token]) -> Option<String> {
     let mut flat = String::new();
     // For each open element, whether it stands for other text.
@@ -228,11 +228,14 @@ fn flattened(content: &[Token]) -> Option<String> {
             Token::Text(_) if elements.contains(&true) => {}
             Token::Text(text) => flat.push_str(text),
             Token::Open {
-                local, attributes, ..
+                space: Space::Xliff,
+                local,
+                attributes,
             } => {
-                let equivalent = attributes
-                    .iter()
-                    .find(|attribute| attribute.local == "equiv-text");
+                // A tool's namespaced attribute can share the local name.
+                let equivalent = attributes.iter().find(|attribute| {
+                    attribute.space == Space::None && attribute.local == "equiv-text"
+                });
                 let marks_text = matches!(local.as_str(), "g" | "mrk" | "sub");
                 if let Some(attribute) = equivalent.filter(|_| !marks_text) {
                     flat.push_str(&attribute.value);
@@ -241,6 +244,7 @@ fn flattened(content: &[Token]) -> Option<String> {
                 }
                 elements.push(!marks_text);
             }
+            Token::Open { .. } => return None,
             Token::Close => {
                 elements.pop();
             }
@@ -456,7 +460,7 @@ impl<'a> Plan<'a> {
             if has_inline_elements(source) && flattened(&source.content).is_none() {
                 return refuse(
                     "unreadable-source",
-                    "has a placeholder without equiv-text in its source, so the source cannot be compared with the generated text",
+                    "has foreign source markup or a placeholder without unprefixed equiv-text. Check the original source in your translation tool and re-export it as XLIFF with the correct placeholder text before refreshing",
                 );
             }
             if language.child("seg-source").is_some() {

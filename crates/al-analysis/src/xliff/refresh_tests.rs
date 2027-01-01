@@ -215,6 +215,47 @@ fn a_source_placeholder_made_by_a_tool_is_the_same_source() {
 }
 
 #[test]
+fn only_unprefixed_equiv_text_identifies_the_source_placeholder() {
+    for attributes in [
+        r#"tool:equiv-text="%2" equiv-text="%1""#,
+        r#"equiv-text="%1" tool:equiv-text="%2""#,
+    ] {
+        let source = format!(r#"Invoice <x xmlns:tool="urn:cat" id="1" {attributes}/>"#);
+        let target = r#"<target state="final">Facture <x id="1" equiv-text="%1"/></target>"#;
+        let note = r#"<note from="Translator">Keep the invoice number.</note>"#;
+        let language = language(&unit("T1", &source, target, note))
+            .replace("<trans-unit", r#"<trans-unit approved="yes""#);
+        let current = refresh(&generated(&unit("T1", "Invoice %1", "", "")), &language);
+        assert_eq!(current.content, language);
+
+        let changed = refresh(&generated(&unit("T1", "Invoice %2", "", "")), &language);
+        assert_eq!(changed.result.changed, ["T1"]);
+        assert_eq!(
+            changed.content,
+            language
+                .replace(&source, "Invoice %2")
+                .replace(r#"approved="yes""#, r#"approved="no""#)
+                .replace(r#"state="final""#, r#"state="needs-review-translation""#)
+        );
+    }
+}
+
+#[test]
+fn foreign_names_cannot_supply_a_missing_placeholder_or_hide_source_markup() {
+    for source in [
+        r#"Invoice <x xmlns:t="urn:cat" id="1" t:equiv-text="%1"/>"#,
+        r#"Invoice <t:x xmlns:t="urn:cat" equiv-text="%1"/>"#,
+        r#"Invoice <t:g xmlns:t="urn:cat">%1</t:g>"#,
+    ] {
+        let language = language(&unit("T1", source, "<target>Facture %1</target>", ""));
+        assert_eq!(
+            language_code(&generated(&unit("T1", "Invoice %1", "", "")), &language),
+            "unreadable-source"
+        );
+    }
+}
+
+#[test]
 fn constructs_the_refresh_cannot_carry_stop_it_and_name_the_unit() {
     let generated_file = generated(&unit("T1", "Goodbye %1", "", ""));
     let placeholder = language(&unit(
