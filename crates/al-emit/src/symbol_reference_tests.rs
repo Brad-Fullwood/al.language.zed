@@ -715,6 +715,12 @@ fn page_extension_moves_leave_unknown_external_controls_unresolved() {
     );
 }
 
+const ENUM_EXTENSION: &str = r#"enumextension 50150 MoreKinds extends "Ordered Kind"
+{
+    value(50150; Both) { Implementation = IAlpha = AlphaImpl, IZed = ZedImpl; }
+    value(50151; Partial) { Implementation = IAlpha = AlphaImpl; }
+}"#;
+
 // alc 18.1.43.24897, two apps. The extension lists assignments in reverse
 // order, then omits the first slot despite the base having a default for it.
 #[test]
@@ -725,14 +731,7 @@ fn enum_extension_uses_dependency_slots_only_for_an_unambiguous_target() {
         "EnumBase",
     )
     .unwrap();
-    let objects = extract_objects(
-        r#"enumextension 50150 MoreKinds extends "Ordered Kind"
-        {
-            value(50150; Both) { Implementation = IAlpha = AlphaImpl, IZed = ZedImpl; }
-            value(50151; Partial) { Implementation = IAlpha = AlphaImpl; }
-        }"#,
-        "Ext.al",
-    );
+    let objects = extract_objects(ENUM_EXTENSION, "Ext.al");
     let values = |external: &ExternalSymbols| {
         let doc = build_symbol_reference(&objects, &min_app_meta(), external);
         let values = &doc["EnumExtensionTypes"][0]["Values"];
@@ -785,4 +784,56 @@ fn enum_default_and_unknown_implementations_keep_distinct_slots() {
     assert_eq!(properties[0]["Value"], "50101,50102");
     assert_eq!(properties[1]["Name"], "UnknownValueImplementation");
     assert_eq!(properties[1]["Value"], "0,50102");
+}
+
+#[test]
+fn enum_extension_reads_interface_order_from_packaged_base() {
+    let base = tempfile::tempdir().unwrap();
+    let extension = tempfile::tempdir().unwrap();
+    std::fs::write(
+        base.path().join("app.json"),
+        r#"{"id":"85000000-1000-4000-8000-000000000001","name":"EnumBase",
+            "publisher":"Probe","version":"1.0.0.0","platform":"29.0.0.0",
+            "runtime":"18.0","idRanges":[{"from":50100,"to":50149}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.path().join("Base.al"),
+        r#"interface IZed { }
+        interface IAlpha { }
+        codeunit 50101 ZedImpl implements IZed { }
+        codeunit 50102 AlphaImpl implements IAlpha { }
+        enum 50100 "Ordered Kind" implements IZed, IAlpha
+        {
+            Extensible = true;
+            DefaultImplementation = IAlpha = AlphaImpl, IZed = ZedImpl;
+            UnknownValueImplementation = IAlpha = AlphaImpl;
+            value(0; Original) { }
+        }"#,
+    )
+    .unwrap();
+    let build = |dir: &std::path::Path| {
+        crate::build_app_from_project(dir, "18.1.43.24897", "2027-01-01T00:00:00Z").unwrap()
+    };
+    let dependency = build(base.path());
+    let packages = extension.path().join(".alpackages");
+    std::fs::create_dir(&packages).unwrap();
+    std::fs::write(packages.join(dependency.file_name), dependency.bytes).unwrap();
+    std::fs::write(
+        extension.path().join("app.json"),
+        r#"{"id":"85000000-1000-4000-8000-000000000002","name":"EnumExt",
+            "publisher":"Probe","version":"1.0.0.0","platform":"29.0.0.0",
+            "runtime":"18.0","idRanges":[{"from":50150,"to":50199}],
+            "dependencies":[{"id":"85000000-1000-4000-8000-000000000001",
+                "name":"EnumBase","publisher":"Probe","version":"1.0.0.0"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(extension.path().join("Ext.al"), ENUM_EXTENSION).unwrap();
+    let built = build(extension.path());
+    let bytes =
+        al_symbols::app_inspect::read_app_entry(&built.bytes, "SymbolReference.json").unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    let values = &doc["EnumExtensionTypes"][0]["Values"];
+    assert_eq!(values[0]["Properties"][0]["Value"], "50101,50102");
+    assert_eq!(values[1]["Properties"][0]["Value"], "0,50102");
 }

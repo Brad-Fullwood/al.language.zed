@@ -313,6 +313,9 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
             ext.package_versions.insert(app_id, pkg.version.clone());
         }
         for obj in &pkg.objects {
+            if obj.kind == ObjectKind::Enum && obj.is_declared_object() {
+                ext.enum_interfaces.record(&pkg.app_id, obj);
+            }
             ext.object_kinds.insert((obj.kind, obj.name.to_lowercase()));
             // The resolver answers "which app declares this object", for
             // `TargetObject`, `Subtype.ModuleId` and referenced ids. An
