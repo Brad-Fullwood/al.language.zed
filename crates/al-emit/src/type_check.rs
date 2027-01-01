@@ -58,6 +58,7 @@ pub(crate) struct Project<'a> {
     extended_tables: HashSet<String>,
     /// The `continue` statement exists.
     has_continue: bool,
+    record_ref_by_value: bool,
     /// Objects already reported as undecided.
     undecided: HashSet<(ObjectKind, String)>,
     /// Binding messages already reported as undecided.
@@ -91,6 +92,8 @@ impl<'a> Project<'a> {
             extended_tables,
             has_continue: version_key(&app.runtime)
                 .is_none_or(|version| version[0] >= CONTINUE_RUNTIME),
+            // alc 18.1 first accepts Record <-> RecordRef arguments at runtime 16.
+            record_ref_by_value: version_key(&app.runtime).is_none_or(|v| v[0] >= 16),
             undecided: HashSet::new(),
             undecided_messages: HashSet::new(),
         }
@@ -206,7 +209,7 @@ enum Type {
     DateFormula,
     /// A literal of one character, which is a Text and converts as a Char.
     OneCharacter,
-    /// A type that converts to and from itself and Variant only.
+    /// A type whose arguments can require an exact storage type.
     Closed(Box<TypeShape>),
     /// The result of a procedure that returns nothing.
     Nothing,
@@ -330,9 +333,7 @@ fn accepts(target: &Type, source: &Type, argument: bool) -> Option<bool> {
     if let (Closed(left), Closed(right)) = (target, source) {
         // alc 18.1 rejects assignments across all distinct CLOSED_TYPES,
         // even Record <-> RecordRef. Calls have separate conversion rules.
-        if argument {
-            return None;
-        }
+        debug_assert!(!argument);
         if !left.keyword().eq_ignore_ascii_case(right.keyword()) {
             return Some(false);
         }
@@ -377,6 +378,33 @@ fn accepts_by_reference(target: &Type, source: &Type) -> Option<bool> {
     })
 }
 
+/// The editor and verifier share argument conversions. Assignments use
+/// different rules, including for Record and RecordRef.
+fn accepts_argument(
+    target: &Type,
+    source: &Type,
+    by_reference: bool,
+    record_ref_by_value: bool,
+) -> Option<bool> {
+    use Type::*;
+    match (target, source) {
+        (Closed(left), Closed(right)) => {
+            if !by_reference
+                && matches!(
+                    (left.keyword(), right.keyword()),
+                    ("Record", "RecordRef") | ("RecordRef", "Record")
+                )
+            {
+                return Some(record_ref_by_value);
+            }
+            left.same_storage_type(right)
+        }
+        (Closed(_), _) | (_, Closed(_)) if by_reference => Some(false),
+        _ if by_reference => accepts_by_reference(target, source),
+        _ => accepts(target, source, true),
+    }
+}
+
 impl TypeShape {
     // Containers are invariant. An overload key drops text lengths, but
     // alc rejects List of [Text[8]] as an argument of type List of [Text].
@@ -411,33 +439,15 @@ impl TypeShape {
     pub fn accepts_value(&self, value: &Self, context: ConversionContext) -> Option<bool> {
         let target = Type::of(self)?;
         let source = Type::of(value)?;
-        if context != ConversionContext::Assignment
-            && matches!((&target, &source), (Type::Closed(_), Type::Closed(_)))
-        {
-            // alc 18.1 allows Record <-> RecordRef by value, but neither
-            // direction binds a var parameter. Assignment remains separate.
-            if context == ConversionContext::Argument
-                && matches!(
-                    (self.keyword(), value.keyword()),
-                    ("Record", "RecordRef") | ("RecordRef", "Record")
-                )
-            {
-                return Some(true);
-            }
-            return self.same_storage_type(value);
-        }
-        if context == ConversionContext::VarArgument
-            && matches!(
-                (&target, &source),
-                (Type::Closed(_), _) | (_, Type::Closed(_))
-            )
-        {
-            return Some(false);
-        }
         match context {
             ConversionContext::Assignment => accepts(&target, &source, false),
-            ConversionContext::Argument => accepts(&target, &source, true),
-            ConversionContext::VarArgument => accepts_by_reference(&target, &source),
+            // Without a manifest, allow conversions available on newer runtimes.
+            _ => accepts_argument(
+                &target,
+                &source,
+                context == ConversionContext::VarArgument,
+                true,
+            ),
         }
     }
 }
@@ -1530,11 +1540,17 @@ impl Checker<'_, '_, '_> {
         {
             return;
         }
+        let suffix = postfix.named_child(1);
         let key = self.text(name).identifier_key();
+        if let Some(member) = suffix.filter(|s| s.kind() == "member_call_suffix") {
+            if let Some(receiver) = self.variable(&key, body) {
+                self.codeunit_call(receiver, member, body);
+                return;
+            }
+        }
         if body.locals.contains_key(&key) {
             return;
         }
-        let suffix = postfix.named_child(1);
         let call = suffix.filter(|suffix| suffix.kind() == "call_suffix");
         let facts = self.facts;
         let candidates = match facts.lookup(self.project.symbols, &key) {
@@ -1595,14 +1611,59 @@ impl Checker<'_, '_, '_> {
             self.proven(name, "AL0126", message);
             return;
         }
-        // Overloads are told apart by the types of the arguments, and the
-        // error for none that fits names no argument.
         if let [only] = candidates {
-            for (index, (argument, parameter)) in arguments.iter().zip(&only.parameters).enumerate()
+            self.check_arguments(&arguments, only, body);
+        }
+    }
+
+    // Only the current codeunit's signatures are available here. A different
+    // receiver may have an unrelated method of the same name.
+    fn codeunit_call(&mut self, receiver: Variable, member: Node, body: &Body) {
+        let Some(Type::Closed(shape)) = receiver.whole() else {
+            return;
+        };
+        let Some(TypeSubject::Name(parts)) = &shape.subject else {
+            return;
+        };
+        if self.facts.kind != "codeunit"
+            || shape.keyword() != "Codeunit"
+            || !matches!(parts.as_slice(), [name] if name.is_identifier(&self.facts.name))
+        {
+            return;
+        }
+        let Some(method) = member.child_by_field_name("member") else {
+            return;
+        };
+        let facts = self.facts;
+        if let Some(Binding::Procedures([only])) = facts.own(&self.text(method).identifier_key()) {
+            self.check_arguments(&arguments(member), only, body);
+        }
+    }
+
+    fn check_arguments(&mut self, arguments: &[Node], signature: &Signature, body: &Body) {
+        if arguments.len() == signature.parameters.len() {
+            for (index, (argument, parameter)) in
+                arguments.iter().zip(&signature.parameters).enumerate()
             {
                 self.argument(index + 1, *argument, parameter, body);
             }
         }
+    }
+
+    fn known_argument_shape(&self, shape: &TypeShape) -> bool {
+        if let Some(kind) = type_keyword_kind(shape.keyword()) {
+            let Some(name) = shape.subject.as_ref().and_then(TypeSubject::object_name) else {
+                return false;
+            };
+            return self
+                .project
+                .objects
+                .contains(&(kind, name.identifier_key()));
+        }
+        shape
+            .arguments
+            .iter()
+            .all(|arg| self.known_argument_shape(arg))
     }
 
     fn argument(&mut self, position: usize, argument: Node, parameter: &Parameter, body: &Body) {
@@ -1617,29 +1678,32 @@ impl Checker<'_, '_, '_> {
                 target.name()
             )
         };
-        if !parameter.by_reference {
-            if let Some(source) = source {
-                if accepts(&target, &source, true) == Some(false) {
-                    let message = refused(&source, "");
-                    self.proven(argument, "AL0133", message);
-                }
-            }
-            return;
-        }
-        if matches!(target, Type::Closed(_)) {
-            return;
-        }
         if let Some(source) = &source {
-            // A character of a text is a Char by value. What it is by
-            // reference was not recorded.
-            if self.is_text_index(argument, body) {
+            if parameter.by_reference && self.is_text_index(argument, body) {
                 return;
             }
-            if accepts_by_reference(&target, source) == Some(false) {
-                let message = refused(source, "var ");
+            // A missing object may still be supplied by an unloaded package.
+            for ty in [&target, source] {
+                if let Type::Closed(shape) = ty {
+                    if !self.known_argument_shape(shape) {
+                        return;
+                    }
+                }
+            }
+            if accepts_argument(
+                &target,
+                source,
+                parameter.by_reference,
+                self.project.record_ref_by_value,
+            ) == Some(false)
+            {
+                let message = refused(source, if parameter.by_reference { "var " } else { "" });
                 self.proven(argument, "AL0133", message);
                 return;
             }
+        }
+        if !parameter.by_reference || matches!(target, Type::Closed(_)) {
+            return;
         }
         if self.is_value(argument, body) {
             // Microsoft reports a text value passed by reference as a failed
