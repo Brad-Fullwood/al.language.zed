@@ -118,6 +118,7 @@ pub struct ExternalSymbols {
     pub field_ids: std::collections::HashMap<(String, String), i32>,
     /// Dataset anchors of unambiguous dependency reports.
     pub(crate) report_dataitems: BaseDataItems,
+    pub(crate) enum_interfaces: DependencyEnumInterfaces,
     /// Page name → its SourceTable name.
     pub page_source_tables: std::collections::HashMap<String, String>,
     /// `(kind, lowercase object name)` for binding checks that must distinguish
@@ -319,6 +320,7 @@ pub fn build_symbol_reference_with_internals(
         report_dataitems: &report_dataitems,
         dependency_dataitems: &external.report_dataitems,
         enum_interfaces: &enum_interfaces,
+        dependency_interfaces: &external.enum_interfaces,
     };
 
     let namespaces = namespace_tree(objects);
@@ -443,6 +445,7 @@ struct SymbolRefCtx<'a> {
     report_dataitems: &'a BaseDataItems,
     dependency_dataitems: &'a BaseDataItems,
     enum_interfaces: &'a std::collections::HashMap<String, Vec<String>>,
+    dependency_interfaces: &'a DependencyEnumInterfaces,
 }
 
 /// The auto-generated strong-name `PublicKeyToken` alc assigns to an inline
@@ -784,7 +787,7 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
                     .get(i)
                     .map(|p| p.as_slice())
                     .unwrap_or(&[]);
-                enum_value_json(v, props, &interfaces, resolver)
+                enum_value_json(v, props, interfaces, resolver)
             })
             .collect();
         m.insert("Values".into(), Value::Array(values));
@@ -966,25 +969,70 @@ fn split_unquoted(text: &str, separator: char) -> Vec<&str> {
     .collect()
 }
 
-/// The interfaces of an enum, or of the enum an extension extends. `None` when
-/// that enum is in another app, whose symbols do not carry the list here.
-fn implemented_interfaces(e: &SymbolEntry, ctx: &SymbolRefCtx<'_>) -> Option<Vec<String>> {
-    match &e.extends {
-        Some(base) => ctx
-            .enum_interfaces
-            .get(&base.unquote_identifier().to_lowercase())
-            .cloned(),
-        None => Some(e.implements.clone()),
+/// The resolver keeps the first matching dependency. For positional enum
+/// slots we must also know whether another declaration made that name ambiguous.
+#[derive(Clone, Default)]
+pub(crate) struct DependencyEnumInterfaces {
+    by_name: std::collections::HashMap<String, Option<EnumDeclaration>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct EnumDeclaration {
+    module: String,
+    id: i32,
+    interfaces: Vec<String>,
+}
+
+impl DependencyEnumInterfaces {
+    pub(crate) fn record(&mut self, module: &str, entry: &SymbolEntry) {
+        let declaration = EnumDeclaration {
+            module: module.to_owned(),
+            id: entry.id,
+            interfaces: entry.implements.clone(),
+        };
+        for key in std::iter::once(entry.name.to_lowercase())
+            .chain(qualified_key(&entry.namespace, &entry.name))
+        {
+            self.by_name
+                .entry(key)
+                .and_modify(|existing| {
+                    if existing.as_ref() != Some(&declaration) {
+                        *existing = None;
+                    }
+                })
+                .or_insert_with(|| Some(declaration.clone()));
+        }
+    }
+
+    fn resolve(&self, name: &str, target: &ObjectRef) -> Option<&[String]> {
+        let declaration = self.by_name.get(name)?.as_ref()?;
+        (target.module_id.as_ref()? == &declaration.module
+            && target.id == declaration.id
+            && !declaration.interfaces.is_empty())
+        .then_some(declaration.interfaces.as_slice())
+    }
+}
+
+/// A missing or ambiguous dependency order keeps the original assignment order.
+fn implemented_interfaces<'a>(
+    e: &'a SymbolEntry,
+    ctx: &'a SymbolRefCtx<'_>,
+) -> Option<&'a [String]> {
+    let Some(base) = &e.extends else {
+        return Some(&e.implements);
+    };
+    let name = base.unquote_identifier().to_lowercase();
+    let target = lookup(ctx.resolver, ObjectKind::Enum, &name)?;
+    if target.module_id.is_some() {
+        ctx.dependency_interfaces.resolve(&name, target)
+    } else {
+        ctx.enum_interfaces.get(&name).map(Vec::as_slice)
     }
 }
 
 /// `IA = "Impl A", IB = "Impl B"` as alc writes it: the codeunit id for each
 /// interface of the enum in declaration order, 0 for one that is not named.
-fn implementation_ids(
-    value: &str,
-    interfaces: &Option<Vec<String>>,
-    resolver: &Resolver,
-) -> String {
+fn implementation_ids(value: &str, interfaces: Option<&[String]>, resolver: &Resolver) -> String {
     let key = |name: &str| {
         split_unquoted(name, '.')
             .last()
@@ -2154,7 +2202,7 @@ fn insert_properties(
 fn enum_value_json(
     v: &EnumValueSymbol,
     properties: &[PropertyValue],
-    interfaces: &Option<Vec<String>>,
+    interfaces: Option<&[String]>,
     resolver: &Resolver,
 ) -> Value {
     let mut m = Map::new();
@@ -2228,7 +2276,7 @@ fn object_property_json(p: &PropertyValue, object: &SymbolEntry, ctx: &SymbolRef
         let interfaces = implemented_interfaces(object, ctx);
         return json!({
             "Name": p.name,
-            "Value": implementation_ids(&p.value, &interfaces, resolver),
+            "Value": implementation_ids(&p.value, interfaces, resolver),
         });
     }
     if p.name.eq_ignore_ascii_case("ODataKeyFields") {

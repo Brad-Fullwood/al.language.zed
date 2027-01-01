@@ -714,3 +714,75 @@ fn page_extension_moves_leave_unknown_external_controls_unresolved() {
         ])
     );
 }
+
+// alc 18.1.43.24897, two apps. The extension lists assignments in reverse
+// order, then omits the first slot despite the base having a default for it.
+#[test]
+fn enum_extension_uses_dependency_slots_only_for_an_unambiguous_target() {
+    let entries = al_symbols::app_reader::read_symbol_reference_bytes(
+        br#"{"EnumTypes":[{"Id":50100,"Name":"Ordered Kind","ImplementedInterfaces":["IZed","IAlpha"]}],
+             "Codeunits":[{"Id":50101,"Name":"ZedImpl"},{"Id":50102,"Name":"AlphaImpl"}]}"#,
+        "EnumBase",
+    )
+    .unwrap();
+    let objects = extract_objects(
+        r#"enumextension 50150 MoreKinds extends "Ordered Kind"
+        {
+            value(50150; Both) { Implementation = IAlpha = AlphaImpl, IZed = ZedImpl; }
+            value(50151; Partial) { Implementation = IAlpha = AlphaImpl; }
+        }"#,
+        "Ext.al",
+    );
+    let values = |external: &ExternalSymbols| {
+        let doc = build_symbol_reference(&objects, &min_app_meta(), external);
+        let values = &doc["EnumExtensionTypes"][0]["Values"];
+        [0, 1].map(|i| {
+            values[i]["Properties"][0]["Value"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    let mut external = ExternalSymbols::default();
+    let module = "85000000-1000-4000-8000-000000000001";
+    for entry in &entries {
+        external.resolver.insert(
+            (entry.kind, entry.name.to_lowercase()),
+            ObjectRef {
+                id: entry.id,
+                name: entry.name.clone(),
+                module_id: Some(module.into()),
+                ..Default::default()
+            },
+        );
+    }
+    let base = entries.iter().find(|e| e.kind == ObjectKind::Enum).unwrap();
+    assert_eq!(values(&external), ["50102,50101", "50102"]);
+    external.enum_interfaces.record(module, base);
+    assert_eq!(values(&external), ["50101,50102", "0,50102"]);
+    external
+        .enum_interfaces
+        .record("85000000-1000-4000-8000-000000000002", base);
+    assert_eq!(values(&external), ["50102,50101", "50102"]);
+}
+
+#[test]
+fn enum_default_and_unknown_implementations_keep_distinct_slots() {
+    let objects = extract_objects(
+        r#"codeunit 50101 ZedImpl implements IZed { }
+        codeunit 50102 AlphaImpl implements IAlpha { }
+        enum 50100 "Ordered Kind" implements IZed, IAlpha
+        {
+            DefaultImplementation = IAlpha = AlphaImpl, IZed = ZedImpl;
+            UnknownValueImplementation = IAlpha = AlphaImpl;
+            value(0; Original) { }
+        }"#,
+        "Base.al",
+    );
+    let doc = build_symbol_reference(&objects, &min_app_meta(), &ExternalSymbols::default());
+    let properties = &doc["EnumTypes"][0]["Properties"];
+    assert_eq!(properties[0]["Name"], "DefaultImplementation");
+    assert_eq!(properties[0]["Value"], "50101,50102");
+    assert_eq!(properties[1]["Name"], "UnknownValueImplementation");
+    assert_eq!(properties[1]["Value"], "0,50102");
+}
