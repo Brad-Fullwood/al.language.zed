@@ -259,6 +259,11 @@ pub(crate) fn handle_code_action(
 
     if kind_requested(only, &CodeActionKind::REFACTOR) {
         actions.extend(object_actions(server, uri, range.start.line));
+        actions.extend(super::field_journey::actions(
+            &server.workspace,
+            uri,
+            range.start,
+        ));
     }
 
     if actions.is_empty() {

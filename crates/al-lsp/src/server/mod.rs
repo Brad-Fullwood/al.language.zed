@@ -14,6 +14,7 @@ pub mod daemon;
 pub mod dap_mode;
 pub mod definition;
 pub mod diagnostics;
+mod field_journey;
 mod first_check;
 pub mod formatting;
 pub mod handlers;
