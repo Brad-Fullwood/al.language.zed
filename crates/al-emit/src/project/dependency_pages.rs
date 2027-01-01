@@ -257,7 +257,8 @@ mod tests {
             .unwrap();
             let raw =
                 al_symbols::app_inspect::read_app_entry(&bytes, "SymbolReference.json").unwrap();
-            serde_json::from_slice::<Value>(&raw).unwrap()["PageExtensions"].clone()
+            let text = al_types::regular_file::strip_utf8_bom(std::str::from_utf8(&raw).unwrap());
+            serde_json::from_str::<Value>(text).unwrap()["PageExtensions"].clone()
         };
         let expected: Value =
             serde_json::from_str(include_str!("../testdata/dependency_page/ext/symbols.json"))

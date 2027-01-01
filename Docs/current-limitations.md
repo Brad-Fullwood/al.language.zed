@@ -70,8 +70,10 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   `references`, `dead-code` and `field-journey`. All three default to local source.
   Field Journey requires a single matching package with complete embedded AL
   source. Package results support text and JSON only. Dynamic `RecordRef.Field`
-  lookups remain local. Editor Field Journey, rename and highlights stay within
-  the workspace. Generated outlines cannot establish uses or call sites.
+  lookups remain local. The Field Journey code action reads the saved project
+  and optionally one named dependency. Save the selected file first. Rename
+  and highlights stay within the workspace. Generated outlines cannot establish
+  uses or call sites.
 - Package navigation distinguishes workspace source, extractable embedded source,
   generated public-API outlines, and identity-only metadata. Generated outlines
   are not original package source, and extraction failures are reported as the
@@ -110,7 +112,9 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   The test router sends tests that call through an interface to Business Central.
 - Record marks belong to one variable. `Copy` requires the same table and
   accepts an optional Boolean. Setting it to true requires two temporary records.
-  `TransferFields` supports one argument on the same persistent table only.
+  `TransferFields` accepts persistent and temporary records of the same table.
+  Pass `false` as the second argument to keep the destination primary key.
+  Cross-table transfers and the third argument remain unsupported.
 - AL the local runtime does not implement fails the test with a message that starts
   `Not supported by the local runtime:`, and `asserterror` does not catch it. This covers a
   JSONPath step the runtime does not follow, `CalcDate` terms such as `<1WD>`, `<CWD>`,
@@ -178,11 +182,11 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   native fallback and to `al.useOfficialCompiler: false`. `pack-native --validate` compares the
   native package of a project with the one `alc` writes and names the differences. Known ones:
   - Page extension layout moves copy controls in the requested order and resolve
-    anchor spelling when the base page is in the project. For external pages
-    without control definitions, the emitter keeps the source anchor spelling
+    anchor spelling from the project or a single matching declared dependency.
+    Without unambiguous symbols the emitter keeps the source anchor spelling
     and omits unresolved controls. Like `alc` 18.1, the emitter omits action
     moves from `ActionChanges`. Other action changes use the base page’s
-    declared anchor spelling when its action tree is available locally.
+    declared anchor spelling when its action tree is available.
   - Enum extensions use the declared interface order of an unambiguous dependency
     enum, including zeroes for missing implementations. Missing or ambiguous
     base metadata leaves implementations in source order.
@@ -193,7 +197,12 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   - The source files are in name order. `alc` writes them in the order the folder returns.
   - `alc` writes a permission set with documentation twice in `DocComments.xml`, native once.
   - Captions in an unknown `...ML` language code are left out.
-  - The features `GenerateCaptions`, `AllTranslationItems`, `LcgTranslationFile` and
+  - With `TranslationFile`, `GenerateCaptions` adds missing captions to the packaged
+    `.g.xlf` for tables, pages, reports, queries, XMLports, page actions and action
+    groups. It also derives missing option captions from table field members.
+    Projects containing object kinds outside the tested set (these five object
+    kinds plus enums and codeunits) still get warning `ALN0109`.
+  - The features `AllTranslationItems`, `LcgTranslationFile` and
     `TranslationsWithNamespaces` change the translation files of `alc` and not the native ones. The
     build names the feature in the warning `ALN0109`.
   - Some resource folders `alc` accepts are refused with `ALN0108`: a link to a folder, a path that
