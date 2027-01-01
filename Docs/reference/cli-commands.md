@@ -121,7 +121,9 @@ package to be written.
 After syntax and field validation, each repeated property in the same object
 gives `AL0317` and blocks the build. Names are case-sensitive after decoding
 Unicode escapes. Duplicate locations use one-based UTF-16 columns. Invalid
-JSON syntax gives `ALN0100`.
+JSON syntax gives `ALN0100` in `pack-native`. The daemon can reject malformed
+JSON earlier during workspace checks. A duplicate identity field such as
+`name` can prevent discovery of a new project before the emitter runs.
 
 Both packaging commands limit `app.json` to 1 MiB. `pack-compiled` requires
 strict JSON. A comment at the first syntax error gives `AL1156` and other
