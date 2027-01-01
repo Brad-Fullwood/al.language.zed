@@ -60,6 +60,10 @@ Compatibility depends heavily on the shape and identifiers in `SymbolReference.j
   `Hash.Combine` (`((h<<5)+h+(h>>27))^h2`) and the system-codeunit positive-range adjustment.
 - `serde_json` is configured with `preserve_order` so `Map` keeps insertion order and reproduces
   `alc`'s key ordering.
+- Page extension layout moves preserve the base page's control IDs, field types,
+  source expressions and nested controls in the requested order. The emitter
+  resolves anchors against pages in the project. When an external page supplies
+  no control definitions, the move retains its anchor and omits unresolved controls.
 - A focused golden fixture checks serialized `SymbolReference.json` bytes. The differential fixture
   compares parsed JSON values because archive metadata and output ordering are not a general
   byte-for-byte package contract. The benchmark harness additionally compares complete entry sets,

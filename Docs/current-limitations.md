@@ -23,7 +23,10 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
     Time, DateTime, Duration, Guid, Option, Enum, Record).
   - AL0126, AL0135, AL0133 and AL0130: a call to a procedure of the project with too few
     arguments, no overload for the argument count, an argument of the wrong type, or a `var`
-    argument that is not a variable.
+    argument that is not a variable. For a single known signature, AL0133 also checks
+    complex arguments such as JSON variables and typed lists. The verifier accepts
+    conversions between Record and RecordRef by value from runtime 16. The same
+    conversion is invalid for a `var` parameter.
   - AL0137, AL0139, AL0173, and AL0118 or AL0873 for `continue`: `break` or `continue` outside a
     loop, `exit` with a value in a procedure without a return type, `not` on a type that is not
     Boolean or a number, and `continue` before runtime 15.
@@ -33,9 +36,9 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   and the result says that the project's symbols are incomplete.
 - An expression whose type is not known gives no diagnostic: a field reached through a
   `with` or a misread `for Rec.Field := ...` header, a member of a package object, a platform
-  function outside the list in `crates/al-emit/src/binding.rs`, and a value of a complex type such
-  as a JsonObject or a codeunit. Names inside a table extension are not checked, because the base
-  table's globals are in scope there. Overload resolution, implicit conversions of complex types,
+  function outside the list in `crates/al-emit/src/binding.rs`, or an argument whose object
+  type is unresolved. Names inside a table extension are not checked, because the base
+  table's globals are in scope there. Overload resolution, other complex conversions,
   path-sensitive control flow and analyzer rules are left to `alc`. A clean native build does not
   prove that `alc` accepts the project.
 - The corpus test `crates/al-emit/tests/corpus_native_checks.rs` runs the body checks over the
@@ -59,9 +62,11 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
 - Workspace diagnostics provide native syntax results for all indexed files and
   semantic bridge diagnostics for open documents. Semantic analysis of every
   unopened file is not enabled by default.
-- References and dead-code analysis scan workspace files only. They do not
-  inspect source embedded in dependency packages. Call graphs cannot inspect
-  call sites inside a dependency package that embeds no source.
+- References and dead-code analysis default to workspace files. The CLI accepts
+  `--include-package <name>` on `references` and `dead-code` to search original AL
+  source in one loaded dependency. Generated outlines cannot establish uses.
+  Rename, highlights and Field Journey stay within the workspace. Call graphs
+  cannot inspect call sites in dependencies that embed no source.
 - Package navigation distinguishes workspace source, extractable embedded source,
   generated public-API outlines, and identity-only metadata. Generated outlines
   are not original package source, and extraction failures are reported as the
@@ -70,7 +75,10 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
 ## Native test runtime
 
 - Local execution supports pure logic, a bounded workspace-record subset, table
-  triggers and procedures, and workspace event subscribers. Transactions,
+  triggers and procedures, and workspace event subscribers. In the local interpreter,
+  `Destination.Copy(Source, true)` shares rows between temporary records of the same
+  table while keeping filters and cursors independent. The server replay fixture
+  covers ordinary `Copy` only. Transactions,
   permissions, locking, `RecordRef`/`FieldRef`, package-only table schemas, manual
   event subscriptions, UI, HTTP, reports, sessions, and other platform behavior
   route to `liveBc`, where they are skipped unless live execution is enabled. A timed-out method can still finish on BC.

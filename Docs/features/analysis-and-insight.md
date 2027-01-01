@@ -155,10 +155,17 @@ makes results safe to diff in CI.
 
 ## How to use
 
+By default, `dead-code` reports workspace findings using workspace callers.
+Pass `--include-package "Dependency Source"` (daemon `deadCode` parameter
+`includePackage`) to count uses from one loaded dependency. Only a use bound to
+the specific workspace declaration can remove a finding. The dependency adds
+no findings of its own. A missing or ambiguous package name, or a package
+without usable original AL source, returns an error.
+
 CLI (all support `--json`, most have a matching *AL: …* Zed task):
 
 ```
-al-explorer impact <symbol> [--table]      al-explorer dead-code
+al-explorer impact <symbol> [--table]      al-explorer dead-code [--include-package <name>]
 al-explorer trace <event> [--depth N] [--tree]   al-explorer subscribers <event>
 al-explorer suggest-event --object|--procedure|--table|--field|--event <x>
 al-explorer entrypoints      al-explorer intercept      al-explorer graph --format json|dot
