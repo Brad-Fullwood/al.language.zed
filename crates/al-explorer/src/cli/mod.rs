@@ -367,7 +367,7 @@ pub fn run(cli: Cli) -> ExitCode {
                         return commands::report_error(
                             "Run Test requires AL_ZED_TEST_METHOD",
                             use_json,
-                        )
+                        );
                     }
                 }
             } else {
