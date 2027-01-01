@@ -2608,7 +2608,7 @@ codeunit 50202 Other
     }
 
     /// The declared Text length is known (maxstrlen.text). The later
-    /// Duration format is still a tagged gap (format.dur.2).
+    /// millisecond component has no measured unit code in Duration format 2.
     #[tokio::test]
     async fn a_gap_is_reported_as_not_run_locally() {
         let source = r#"codeunit 50102 "Gap Tests"
@@ -2625,7 +2625,7 @@ codeunit 50202 Other
         I := MaxStrLen(T);
         if I <> 2147483647 then
             Error('Wrong capacity for unbounded Text');
-        D := 5400000;
+        D := 5400001;
         T := Format(D, 0, 2);
     end;
 }

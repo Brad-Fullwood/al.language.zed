@@ -118,12 +118,13 @@ pub(super) fn builtin_format(args: &[Value]) -> Eval {
 
 /// Format numbers 1 and 2 of the types whose text is not built from a number
 /// picture, from the server rows format.bool.*, format.date.*, format.time.*,
-/// format.datetime.* and format.dur.1 (builtins_server.txt, language 1033).
+/// format.datetime.* and format.dur.* (builtins_server.txt, language 1033).
 /// `None` hands the value to the number pictures.
 fn render_standard_by_type(value: &Value, number: i64) -> Option<String> {
     use crate::interpreter::value::{ymd_from_al_days, MS_PER_DAY};
     let text = match (value, number) {
         (Value::Boolean(_) | Value::Duration(_), 1) => render_value(value),
+        (Value::Duration(ms), 2) => return render_duration_codes(*ms),
         // Server row tb.appendline: formats 1 and 2 of a Char are the character.
         (Value::Char(_), 1 | 2) => render_value(value),
         (Value::Boolean(b), 2) => if *b { "1" } else { "0" }.to_string(),
@@ -296,27 +297,12 @@ pub(crate) fn render_value(v: &Value) -> String {
 /// Duration data type, Example 1). A Duration carries milliseconds, so a
 /// sub-second remainder shows as its own component.
 pub(crate) fn render_duration(milliseconds: i64) -> String {
-    const MS_PER_SECOND: u64 = 1_000;
-    const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
-    const MS_PER_HOUR: u64 = 60 * MS_PER_MINUTE;
-    const MS_PER_DAY: u64 = 24 * MS_PER_HOUR;
-
-    let mut rest = milliseconds.unsigned_abs();
-    let mut parts: Vec<String> = Vec::new();
-    for (unit, name) in [
-        (MS_PER_DAY, "day"),
-        (MS_PER_HOUR, "hour"),
-        (MS_PER_MINUTE, "minute"),
-        (MS_PER_SECOND, "second"),
-        (1, "millisecond"),
-    ] {
-        let count = rest / unit;
-        rest %= unit;
-        if count != 0 {
+    let parts: Vec<_> = duration_parts(milliseconds)
+        .map(|(count, name)| {
             let plural = if count == 1 { "" } else { "s" };
-            parts.push(format!("{count} {name}{plural}"));
-        }
-    }
+            format!("{count} {name}{plural}")
+        })
+        .collect();
     // Server row format.dur.zero: a zero Duration formats as an empty text.
     if parts.is_empty() {
         return String::new();
@@ -327,6 +313,48 @@ pub(crate) fn render_duration(milliseconds: i64) -> String {
     } else {
         rendered
     }
+}
+
+/// Non-zero components of the magnitude, in BC display order.
+fn duration_parts(milliseconds: i64) -> impl Iterator<Item = (u64, &'static str)> {
+    const MS_PER_SECOND: u64 = 1_000;
+    const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
+    const MS_PER_HOUR: u64 = 60 * MS_PER_MINUTE;
+    const MS_PER_DAY: u64 = 24 * MS_PER_HOUR;
+
+    let mut rest = milliseconds.unsigned_abs();
+    [
+        (MS_PER_DAY, "day"),
+        (MS_PER_HOUR, "hour"),
+        (MS_PER_MINUTE, "minute"),
+        (MS_PER_SECOND, "second"),
+        (1, "millisecond"),
+    ]
+    .into_iter()
+    .filter_map(move |(unit, name)| {
+        let count = rest / unit;
+        rest %= unit;
+        (count != 0).then_some((count, name))
+    })
+}
+
+/// BC format.dur.2 pairs each count with a numeric unit label. The capture
+/// establishes only singular hours and plural minutes. Keep other labels,
+/// zero and the negative sign convention unsupported until measured.
+fn render_duration_codes(milliseconds: i64) -> Option<String> {
+    if milliseconds <= 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (count, name) in duration_parts(milliseconds) {
+        let code = match (count, name) {
+            (1, "hour") => 2,
+            (2.., "minute") => 5,
+            _ => return None,
+        };
+        parts.push(format!("{count} {code}"));
+    }
+    Some(parts.join(" "))
 }
 
 /// Render a Duration with Format's XML format (format number 9), as
@@ -511,6 +539,67 @@ mod tests {
             )),
             Value::Text("on 01/31/24".into())
         );
+    }
+
+    #[test]
+    fn duration_format_two_uses_numeric_units_and_respects_length() {
+        let format = |ms, length, number| {
+            ok(builtin_format(&[
+                Value::Duration(ms),
+                Value::Integer(length),
+                Value::Integer(number),
+            ]))
+        };
+        // Same input as the four adjacent format.dur captures.
+        for (number, expected) in [
+            (0, "1 hour 30 minutes"),
+            (1, "1 hour 30 minutes"),
+            (2, "1 2 30 5"),
+            (9, "P0DT1H30M0.0S"),
+        ] {
+            assert_eq!(format(5_400_000, 0, number), Value::Text(expected.into()));
+        }
+        // Derived component boundaries, independent of the captured count.
+        for (minutes, expected) in [(2, "2 5"), (59, "59 5"), (60, "1 2"), (119, "1 2 59 5")] {
+            assert_eq!(format(minutes * 60_000, 0, 2), Value::Text(expected.into()));
+        }
+        assert_eq!(format(5_400_000, -3, 2), Value::Text("1 2".into()));
+    }
+
+    #[test]
+    fn duration_format_two_never_drops_an_unknown_component() {
+        use crate::interpreter::dispatch::test_support::error_of;
+        use crate::interpreter::value::ERROR_TYPE_UNSUPPORTED;
+
+        for ms in [
+            i64::MIN,
+            -5_400_000,
+            0,
+            60_000,
+            3_660_000,
+            5_400_001,
+            5_401_000,
+            7_200_000,
+            86_400_000,
+            i64::MAX,
+        ] {
+            let error = error_of(builtin_format(&[
+                Value::Duration(ms),
+                Value::Integer(0),
+                Value::Integer(2),
+            ]));
+            assert_eq!(
+                error.error_type.as_deref(),
+                Some(ERROR_TYPE_UNSUPPORTED),
+                "{ms}"
+            );
+        }
+        assert!(builtin_format(&[
+            Value::Duration(5_400_000),
+            Value::Boolean(true),
+            Value::Integer(2)
+        ])
+        .is_error());
     }
 
     #[test]
