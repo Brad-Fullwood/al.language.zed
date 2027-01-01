@@ -205,6 +205,65 @@ fn al0122_assigning_a_record_to_an_integer() {
 }
 
 #[test]
+fn al0122_distinct_complex_types_in_assignments_and_exit() {
+    // alc 18.1.43.24897 accepts the matching call and assignment on lines 20–21.
+    let source = r#"codeunit 50100 Probe
+{
+    procedure CheckTypes(): JsonToken
+    var
+        Obj: JsonObject;
+        Token: JsonToken;
+        Input: InStream;
+        Output: OutStream;
+        Entry: Record Ledger;
+        Ref: RecordRef;
+        Items: List of [Integer];
+        Map: Dictionary of [Text, Integer];
+    begin
+        Token := Obj;
+        Obj := Token;
+        Input := Output;
+        Items := Map;
+        Entry := Ref;
+        Ref := Entry;
+        TakeRef(Ref);
+        Token := Token;
+        exit(Obj);
+    end;
+
+    local procedure TakeRef(Value: RecordRef)
+    begin
+    end;
+}
+table 50101 Ledger { fields { field(1; Id; Integer) {} } }"#;
+    let dir = tempfile::tempdir().unwrap();
+    write_project(dir.path(), APP_JSON_ALONE, &[("Test.al", source)]);
+    let built =
+        build_verified_app_from_project(dir.path(), "13.0.0.0", "2026-01-01T00:00:00Z").unwrap();
+    let mut errors: Vec<_> = built
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == al_emit::VerificationSeverity::Error)
+        .map(|d| (d.line, d.column, d.code))
+        .collect();
+    errors.sort_unstable();
+    assert_eq!(
+        errors,
+        [
+            (14, 18, "AL0122"),
+            (15, 16, "AL0122"),
+            (16, 18, "AL0122"),
+            (17, 18, "AL0122"),
+            (18, 18, "AL0122"),
+            (19, 16, "AL0122"),
+            (22, 14, "AL0122"),
+        ],
+        "{:?}",
+        built.diagnostics,
+    );
+}
+
+#[test]
 fn temporal_assignments_and_calls_distinguish_a_variable_from_time() {
     // alc 18.1.43.24897 reports exactly the last four statements. The
     // parentheses call the system function even with a local named Time.
