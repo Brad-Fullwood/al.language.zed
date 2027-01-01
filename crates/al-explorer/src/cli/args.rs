@@ -368,6 +368,9 @@ Examples:
     },
     /// Find all references to symbol at a position
     References {
+        /// Also search original AL source in this loaded dependency (package name).
+        #[arg(long)]
+        include_package: Option<String>,
         file: String,
         /// Line number (1-based)
         line: u32,
@@ -1122,6 +1125,42 @@ mod clap_wiring_tests {
                 "18",
                 "--source-dir",
                 "App"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn references_include_package_is_opt_in() {
+        let cli = parse(&["references", "Caller.al", "3", "7"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::References {
+                include_package: None,
+                ..
+            }
+        ));
+        let cli = parse(&[
+            "references",
+            "Caller.al",
+            "3",
+            "7",
+            "--include-package",
+            "Base Application",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Commands::References { include_package: Some(name), .. } if name == "Base Application")
+        );
+        assert!(
+            parse(&[
+                "rename",
+                "Caller.al",
+                "3",
+                "7",
+                "NewName",
+                "--include-package",
+                "Base Application"
             ])
             .is_err()
         );

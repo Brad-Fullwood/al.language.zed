@@ -1,5 +1,7 @@
 //! Find references query.
 pub mod journey;
+mod package;
+pub use package::{references_including_package, PackageReferenceError};
 
 use al_syntax::IdentifierText;
 use url::Url;
@@ -41,6 +43,7 @@ fn references_with(
         position,
         SearchScope::Workspace { scope_locals },
         cancelled,
+        workspace_only,
         |site| {
             if include_declaration || !site.declaration {
                 locations.push(Location {
@@ -77,6 +80,7 @@ pub fn document_highlights(
         position,
         SearchScope::Document,
         al_project::cancel::cancelled,
+        workspace_only,
         |site| {
             let kind = if site.declaration || site.literal {
                 HighlightKind::Text
@@ -110,14 +114,22 @@ struct BoundOccurrence<'a> {
     literal: bool,
 }
 
-fn visit_occurrences(
+type FileVisitor<'a> =
+    dyn FnMut(&Url, &str, &tree_sitter::Tree) -> Result<(), WorkspaceStateError> + 'a;
+
+fn workspace_only(_: &str, _: &mut FileVisitor<'_>) -> Result<(), WorkspaceStateError> {
+    Ok(())
+}
+
+fn visit_occurrences<E: From<WorkspaceStateError>>(
     workspace: &Workspace,
     uri: &Url,
     position: Position,
     scope: SearchScope,
     cancelled: impl Fn() -> bool,
+    additional_files: impl FnOnce(&str, &mut FileVisitor<'_>) -> Result<(), E>,
     mut emit: impl FnMut(BoundOccurrence<'_>),
-) -> Result<(), WorkspaceStateError> {
+) -> Result<(), E> {
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
         return Ok(());
     };
@@ -345,6 +357,9 @@ fn visit_occurrences(
         collect_from(&file_uri, file_text, file_tree)?;
     }
 
+    if !cancelled() {
+        additional_files(clean_name, &mut collect_from)?;
+    }
     Ok(())
 }
 

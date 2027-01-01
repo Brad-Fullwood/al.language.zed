@@ -207,9 +207,19 @@ pub fn run(cli: Cli) -> ExitCode {
             sources,
             source_dirs,
         } => commands::journey::run(&file, line, col, sources, &source_dirs, cli.json, export),
-        Commands::References { file, line, col } => {
-            lsp::cmd_position_query("references", &file, line, col, cli.json)
-        }
+        Commands::References {
+            file,
+            line,
+            col,
+            include_package,
+        } => lsp::cmd_position_query_with_package(
+            "references",
+            &file,
+            line,
+            col,
+            cli.json,
+            include_package.as_deref(),
+        ),
         Commands::Signature { file, line, col } => {
             lsp::cmd_position_query("signatureHelp", &file, line, col, cli.json)
         }

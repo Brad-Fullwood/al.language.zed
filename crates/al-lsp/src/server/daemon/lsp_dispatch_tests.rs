@@ -963,6 +963,22 @@ fn dispatch_search_rejects_invalid_optional_parameters() {
 }
 
 #[tokio::test]
+async fn dispatch_references_rejects_invalid_package_selectors() {
+    let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+    for package in [serde_json::json!("  "), serde_json::json!(true)] {
+        let resp = dispatch_references(
+            &ws,
+            14,
+            &serde_json::json!({
+                "uri": "file:///tmp/x.al", "line": 0, "character": 0, "includePackage": package
+            }),
+        )
+        .await;
+        assert_invalid_params(&resp, 14);
+    }
+}
+
+#[tokio::test]
 async fn dispatch_references_rejects_non_boolean_include_declaration() {
     let ws = std::sync::Arc::new(al_workspace::Workspace::new());
     let resp = dispatch_references(

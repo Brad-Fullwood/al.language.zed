@@ -88,6 +88,10 @@ pub(super) async fn dispatch_references(
         Ok(value) => value,
         Err(error) => return rpc_error(id, error_codes::INVALID_PARAMS, &error),
     };
+    let package = match super::optional_non_empty_string(params, "includePackage") {
+        Ok(value) => value.map(str::to_owned),
+        Err(error) => return rpc_error(id, error_codes::INVALID_PARAMS, &error),
+    };
     let (uri, _supplied) = match read_document_from_params(workspace, params, id) {
         Ok(document) => document,
         Err(response) => return response,
@@ -98,12 +102,14 @@ pub(super) async fn dispatch_references(
     // The reference walk reads the whole workspace, so it runs on the blocking
     // pool and does not stall the async worker.
     offload(id, "references", move || {
-        let locations = match al_analysis::queries::references::references(
-            &ws,
-            &uri,
-            position,
-            include_declaration,
-        ) {
+        use al_analysis::queries::references::{references, references_including_package};
+        let result = match package {
+            Some(name) => {
+                references_including_package(&ws, &uri, position, include_declaration, &name)
+            }
+            None => references(&ws, &uri, position, include_declaration).map_err(Into::into),
+        };
+        let locations = match result {
             Ok(locations) => locations,
             Err(error) => {
                 return rpc_error(
