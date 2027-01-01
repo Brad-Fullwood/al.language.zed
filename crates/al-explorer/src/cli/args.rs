@@ -62,6 +62,10 @@ pub struct LiveArgs {
 #[derive(clap::Args)]
 #[group(skip)]
 pub struct JourneyExport {
+    /// Search one named dependency with complete embedded AL source from the
+    /// selected file's project. Text and JSON only. Ambiguous versions fail.
+    #[arg(long, value_name = "NAME", conflicts_with = "journey_format")]
+    pub include_package: Option<String>,
     /// Include one hop of resolved calls to procedures that write the field
     #[arg(long)]
     pub callers: bool,
@@ -385,7 +389,7 @@ Examples:
     /// Reports static assignment, two-argument Record.Validate, read and
     /// unknown sites. Dynamic targets and runtime flow are outside the scan.
     #[command(
-        after_help = "Example: al-explorer field-journey Dispatch.al 8 18 Card.al --source-dir src --json"
+        after_help = "Example: al-explorer field-journey Dispatch.al 8 18 Card.al --source-dir src --json\n  al-explorer field-journey Client.al 4 13 --include-package \"Journey Tools\" --callers --json"
     )]
     FieldJourney {
         #[command(flatten)]

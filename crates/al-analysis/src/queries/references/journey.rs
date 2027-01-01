@@ -23,6 +23,11 @@ use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 use url::Url;
 
+mod dependency;
+pub use dependency::Dependency;
+
+type Files = BTreeMap<Url, (PathBuf, PathBuf)>;
+
 #[derive(Serialize)]
 pub struct Journey {
     /// As supplied, so relative export links respect symlinked directories.
@@ -30,6 +35,8 @@ pub struct Journey {
     pub declaration_path: PathBuf,
     pub table: String,
     pub field: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<Dependency>,
     pub sites: Vec<Site>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callers: Option<Vec<Caller>>,
@@ -100,6 +107,17 @@ pub fn field_journey_with_callers(
     others: &[PathBuf],
     include_callers: bool,
 ) -> Result<Journey, String> {
+    field_journey_in_scope(file, line, column, others, include_callers, None)
+}
+
+pub fn field_journey_in_scope(
+    file: &Path,
+    line: u32,
+    column: u32,
+    others: &[PathBuf],
+    include_callers: bool,
+    include_package: Option<&str>,
+) -> Result<Journey, String> {
     let position = Position {
         line: line.checked_sub(1).ok_or(SELECT)?,
         character: column.checked_sub(1).ok_or(SELECT)?,
@@ -131,33 +149,41 @@ pub fn field_journey_with_callers(
         // Match on_document_change's index key. A canonical Windows path can
         // have a verbatim prefix that the file URL does not retain.
         let indexed_path = uri.to_file_path().map_err(|_| "Invalid file path")?;
-        if include_callers {
-            if let Some(entry) = ws.file_index.cached_parse_entry(&indexed_path) {
-                indexed.insert(entry.1.root_node().id(), uri.clone());
-            }
-        }
-        files.insert(uri, (indexed_path, entered));
+        files.insert(uri, (indexed_path, entered.to_owned()));
     }
     let uri = selected.as_ref().ok_or(SELECT)?;
     let (text, tree) = al_source::parsing::get_or_parse(&ws.documents, uri).ok_or(SELECT)?;
     let node = al_syntax::find_node_at_position(&tree, &text, position.into()).ok_or(SELECT)?;
-    let (table, field, (uri, start)) =
-        if let Some((object, field, start)) = selected_field(&text, node, position) {
-            if !base_table(object) {
-                return Err(SELECT.into());
-            }
-            let table = unique_table(&ws, uri, &text, object, &field)?;
-            (table, field, (uri.clone(), start))
-        } else {
-            let name = field_use_name(node, &text).ok_or(SELECT)?;
-            let (spelling, target) =
-                resolve_field_use(&ws, uri, &text, &tree, name, position).ok_or(SELECT)?;
-            let declaration = unique_target(&ws, &target, &spelling).ok_or(SELECT)?;
-            if !declaration.base {
-                return Err(SELECT.into());
-            }
-            (declaration.table, declaration.field, target)
-        };
+    let mut scope = if let Some(package) = include_package {
+        let spelling = selected_field(&text, node, position)
+            .map(|(_, field, _)| field)
+            .or_else(|| al_syntax::node_text_clean(field_use_name(node, &text)?, text.as_bytes()))
+            .ok_or(SELECT)?;
+        let mut scope = dependency::Scope::load(&files[uri].0, package)?;
+        scope.candidates(&ws, &mut files, &[&spelling])?;
+        scope.bases(&ws, &mut files)?;
+        Some(scope)
+    } else {
+        None
+    };
+    let (table, field, (uri, start)) = if let Some((object, field, start)) =
+        selected_field(&text, node, position)
+    {
+        if scope.is_none() && !base_table(object) {
+            return Err(SELECT.into());
+        }
+        let table = unique_table(&ws, uri, &text, object, &field, scope.is_some())?;
+        (table, field, (uri.clone(), start))
+    } else {
+        let name = field_use_name(node, &text).ok_or(SELECT)?;
+        let (spelling, target) =
+            resolve_field_use(&ws, uri, &text, &tree, name, position).ok_or(SELECT)?;
+        let declaration = unique_target(&ws, &target, &spelling, scope.is_some()).ok_or(SELECT)?;
+        if scope.is_none() && !declaration.base {
+            return Err(SELECT.into());
+        }
+        (declaration.table, declaration.field, target)
+    };
     let declaration_path = files.get(&uri).ok_or(SELECT)?.1.to_owned();
     let mut sites = Vec::new();
     let mut writers = Writers::new();
@@ -171,8 +197,24 @@ pub fn field_journey_with_callers(
         }
     })?;
     sites.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+    if !writers.is_empty() {
+        if let Some(scope) = &mut scope {
+            let names: Vec<_> = writers.keys().map(String::as_str).collect();
+            scope.candidates(&ws, &mut files, &names)?;
+        }
+        for uri in files.keys() {
+            let path = uri.to_file_path().map_err(|_| "Invalid file path")?;
+            if let Some(entry) = ws.file_index.cached_parse_entry(&path) {
+                indexed.insert(entry.1.root_node().id(), uri.clone());
+            }
+        }
+    }
     let mut dynamic_lookups = Vec::new();
     for (uri, (path, _)) in files {
+        // File-wide dynamic leads are only meaningful in explicitly supplied files.
+        if path.is_relative() && writers.is_empty() {
+            continue;
+        }
         let (text, tree) =
             al_source::parsing::get_or_parse(&ws.documents, &uri).ok_or("Missing source")?;
         let mut ctx = CallContext::new(&ws, &uri, &text, &tree, Position::default());
@@ -182,6 +224,9 @@ pub fn field_journey_with_callers(
                 if let Some(edge) = caller(&mut ctx, node, &path, &writers, &indexed) {
                     edges.push(edge);
                 }
+            }
+            if path.is_relative() {
+                return;
             }
             if let Some(pos) = record_ref_lookup(node, text.as_bytes(), &ctx.resolver) {
                 dynamic_lookups.push(Lookup {
@@ -199,7 +244,12 @@ pub fn field_journey_with_callers(
         sites,
         callers,
         dynamic_lookups,
-        limits: "Static sites in supplied files only. RecordRef.Field lookups are file-wide leads with unknown targets. Unresolved references are omitted. Subscriber attributes do not prove execution or order.",
+        limits: if scope.is_some() {
+            "Static sites in supplied files and one dependency. package/ paths are embedded archive members. RecordRef.Field leads cover supplied files only. Unresolved references are omitted. Subscriber attributes do not prove execution or order."
+        } else {
+            "Static sites in supplied files only. RecordRef.Field lookups are file-wide leads with unknown targets. Unresolved references are omitted. Subscriber attributes do not prove execution or order."
+        },
+        package: scope.map(|s| s.info),
     })
 }
 
@@ -450,7 +500,7 @@ pub(crate) fn field_writers(
 ) -> Option<Vec<Location>> {
     let (field, target) = if let Some((object, field, start)) = selected_field(text, node, position)
     {
-        if unique_table(ws, uri, text, object, &field).is_err() {
+        if unique_table(ws, uri, text, object, &field, false).is_err() {
             return Some(Vec::new());
         }
         (field, (uri.clone(), start))
@@ -459,7 +509,7 @@ pub(crate) fn field_writers(
         let Some((field, target)) = resolve_field_use(ws, uri, text, tree, name, position) else {
             return Some(Vec::new());
         };
-        if unique_target(ws, &target, &field).is_none() {
+        if unique_target(ws, &target, &field, false).is_none() {
             return Some(Vec::new());
         }
         (field, target)
@@ -634,6 +684,7 @@ fn unique_target(
     ws: &Workspace,
     (uri, start): &(Url, Position),
     spelling: &str,
+    scoped: bool,
 ) -> Option<Declaration> {
     let (text, tree) = crate::queries::binding::binding_source(ws, uri)?;
     let node = al_syntax::find_node_at_position(&tree, &text, (*start).into())?;
@@ -642,7 +693,7 @@ fn unique_target(
         return None;
     }
     Some(Declaration {
-        table: unique_table(ws, uri, &text, object, spelling).ok()?,
+        table: unique_table(ws, uri, &text, object, spelling, scoped).ok()?,
         field,
         base: base_table(object),
     })
@@ -816,12 +867,33 @@ fn unique_table(
     text: &str,
     object: Node<'_>,
     field: &str,
+    scoped: bool,
 ) -> Result<String, String> {
     let table = table_name(object, text.as_bytes()).ok_or(SELECT)?;
     // A table and a page of the same name can share a file and index key.
     let mut paths = ws.file_index.object_paths(&table);
     paths.sort_unstable();
     paths.dedup();
+    let qualifier = al_syntax::extension_target(object, text.as_bytes())
+        .map(|target| target.namespace)
+        .filter(|ns| !ns.is_empty() && scoped);
+    if scoped && paths.len() > 1 {
+        use crate::resolution::{workspace_objects::declared_namespace, ObjectTarget};
+        let Some(ObjectTarget::Source { namespace, .. }) =
+            declared_object(ws, uri, &table, "Record", qualifier.as_deref())
+        else {
+            return Err(format!("Ambiguous or missing table {table}"));
+        };
+        paths.retain(|path| {
+            ws.file_index
+                .cached_symbol_entry(path)
+                .is_some_and(|symbols| {
+                    declared_namespace(&symbols)
+                        .unwrap_or_default()
+                        .is_identifier(&namespace)
+                })
+        });
+    }
     let tables = paths
         .iter()
         .flat_map(|path| ws.file_index.object_infos_in(path))
@@ -835,7 +907,7 @@ fn unique_table(
         .child_by_field_name("kind")
         .is_some_and(|k| k.kind() == "kw_tableextension")
     {
-        unique_extension_field(ws, uri, &table, object, field).is_some()
+        unique_extension_field(ws, uri, &table, object, field, qualifier.as_deref()).is_some()
     } else {
         unique_table_field(ws, uri, &table, object, text, field)
     };
@@ -854,13 +926,14 @@ fn unique_extension_field(
     table: &str,
     object: Node<'_>,
     field: &str,
+    qualifier: Option<&str>,
 ) -> Option<()> {
     use crate::resolution::{find_field_under, ObjectTarget};
     let ObjectTarget::Source {
         path,
         info,
         namespace,
-    } = declared_object(ws, uri, table, "Record", None)?
+    } = declared_object(ws, uri, table, "Record", qualifier)?
     else {
         return None;
     };

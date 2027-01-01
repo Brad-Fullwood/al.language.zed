@@ -1,7 +1,7 @@
 use super::{collect_al_files, json_text, report_error, terminal_lines, terminal_text};
 use crate::cli::JourneyExport;
 use crate::journey_export::{self, Format};
-use al_analysis::queries::references::journey::field_journey_with_callers;
+use al_analysis::queries::references::journey::field_journey_in_scope;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -37,7 +37,14 @@ pub fn run(
             Err(error) => return report_error(&error, json),
         }
     }
-    let result = match field_journey_with_callers(file, line, col, &sources, export.callers) {
+    let result = match field_journey_in_scope(
+        file,
+        line,
+        col,
+        &sources,
+        export.callers,
+        export.include_package.as_deref(),
+    ) {
         Ok(result) => result,
         Err(error) => return report_error(&error, json),
     };
@@ -69,6 +76,15 @@ pub fn run(
             terminal_text(&result.table),
             terminal_text(&result.field)
         );
+        if let Some(package) = &result.package {
+            println!(
+                "{}",
+                terminal_text(&format!(
+                    "Embedded source: {} / {} {}",
+                    package.publisher, package.name, package.version
+                ))
+            );
+        }
         for site in result.sites {
             let procedure = site.procedure.map(|p| format!(".{p}")).unwrap_or_default();
             let subscriber = if site.subscriber { " [subscriber]" } else { "" };

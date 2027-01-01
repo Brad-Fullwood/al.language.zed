@@ -1970,3 +1970,219 @@ end; procedure Go(G: Record Goods) begin Save(G, 2); end; }}"
         );
     }
 }
+
+mod dependency {
+    use super::*;
+
+    const LOCAL: &str = r#"codeunit 50100 Client {
+    procedure Inspect(L: Record Books.Ledger)
+    begin
+        L."Net Amount" := 7;
+    end;
+}"#;
+    const SOURCES: &[(&str, &str)] = &[
+        (
+            "Ledger.al",
+            r#"namespace Books;
+table 70000 Ledger {
+    fields {
+        field(1; "Net Amount"; Integer) {}
+    }
+}"#,
+        ),
+        (
+            "Other.al",
+            r#"namespace Books;
+table 70001 Other { fields { field(1; "Net Amount"; Integer) {} } }"#,
+        ),
+        (
+            "Writer.al",
+            r#"namespace Books;
+codeunit 70002 Writer {
+    procedure Save(L: Record Ledger)
+    var
+        O: Record Other;
+        N: Integer;
+    begin
+        L."Net Amount" := 1;
+        O."Net Amount" := 2;
+        L.Validate("Net Amount", 3);
+        N := L."Net Amount";
+        L.ModifyAll("Net Amount", 4);
+    end;
+    procedure Save() begin end;
+}"#,
+        ),
+        (
+            "Caller.al",
+            r#"namespace Books;
+codeunit 70003 Driver {
+    procedure Go(W: Codeunit Writer; L: Record Ledger)
+    begin
+        W.Save();
+        W.Save(L);
+    end;
+}"#,
+        ),
+    ];
+
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".alpackages")).unwrap();
+        std::fs::write(root.join("app.json"), r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Client","publisher":"Test","version":"1.0.0.0","dependencies":[{"id":"00000000-0000-0000-0000-000000000002","name":"Journey Tools","publisher":"Test","version":"1.0.0.0"}]}"#).unwrap();
+        std::fs::write(root.join("Client.al"), LOCAL).unwrap();
+        dir
+    }
+
+    fn install(root: &Path, version: &str, count: usize) {
+        let manifest = format!(
+            r#"<Package><App Id="00000000-0000-0000-0000-000000000002" Name="Journey Tools" Publisher="Test" Version="{version}" /></Package>"#
+        );
+        let symbols = r#"{"Tables":[{"Id":70000,"Name":"Ledger"},{"Id":70001,"Name":"Other"}],"Codeunits":[{"Id":70002,"Name":"Writer"},{"Id":70003,"Name":"Driver"}]}"#;
+        let mut entries = vec![
+            ("NavxManifest.xml".to_owned(), manifest.into_bytes()),
+            (
+                "SymbolReference.json".to_owned(),
+                symbols.as_bytes().to_vec(),
+            ),
+        ];
+        for (name, text) in SOURCES.iter().take(count) {
+            entries.push((format!("src/{name}"), text.as_bytes().to_vec()));
+        }
+        let bytes = al_emit::write_app_package(&entries, [1; 16]).unwrap();
+        std::fs::write(root.join(format!(".alpackages/tools-{version}.app")), bytes).unwrap();
+    }
+
+    // Reproduce with al-explorer field-journey Client.al 4 13 --include-package "Journey Tools" --callers --json
+    #[test]
+    fn package_field_from_workspace_use_filters_receivers_and_overloads() {
+        let dir = fixture();
+        let root = dir.path();
+        install(root, "2.3.4.5", SOURCES.len());
+        let args = ["Client.al", "4", "13"];
+        assert!(!journey_in(root, &args, &["--json"]).status.success());
+        let out = journey_in(
+            root,
+            &args,
+            &["--include-package", "Journey Tools", "--callers", "--json"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["package"]["version"], "2.3.4.5");
+        assert_eq!(report["package"]["origin"], "embeddedSource");
+        assert_eq!(report["field"], "Net Amount");
+        let sites = report["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 6, "{report}");
+        let writer: Vec<_> = sites
+            .iter()
+            .filter(|s| s["object"] == "codeunit Writer")
+            .map(|s| (s["line"].as_u64().unwrap(), s["kind"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            writer,
+            [
+                (8, "assignment"),
+                (10, "validate"),
+                (11, "read"),
+                (12, "modifyAll")
+            ]
+        );
+        assert_eq!(report["callers"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(report["callers"][0]["line"], 6);
+        assert!(!report.to_string().contains(".alpackages"));
+        assert!(!report.to_string().contains("N := L"));
+    }
+
+    #[test]
+    fn qualified_use_excludes_a_same_named_workspace_table() {
+        let dir = fixture();
+        let root = dir.path();
+        install(root, "1.0.0.0", SOURCES.len());
+        std::fs::write(
+            root.join("Mirror.al"),
+            SOURCES[0]
+                .1
+                .replace("Books", "Mirror")
+                .replace("70000", "50102"),
+        )
+        .unwrap();
+        let args = ["Client.al", "4", "13", "Mirror.al"];
+        let out = journey_in(
+            root,
+            &args,
+            &["--include-package", "Journey Tools", "--json"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["sites"].as_array().unwrap().len(), 6, "{report}");
+        assert!(!report.to_string().contains("Mirror.al"));
+        assert!(report.get("callers").is_none());
+    }
+
+    #[test]
+    fn package_base_can_supply_an_extension_target_without_the_field() {
+        let dir = fixture();
+        let root = dir.path();
+        install(root, "1.0.0.0", SOURCES.len());
+        std::fs::write(
+            root.join("Ext.al"),
+            r#"tableextension 50101 Extra extends Books.Ledger {
+    fields { field(50101; "Local Qty"; Integer) {} }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Client.al"),
+            LOCAL.replace("Net Amount", "Local Qty"),
+        )
+        .unwrap();
+        let out = journey_in(
+            root,
+            &["Ext.al", "2", "29", "Client.al"],
+            &["--include-package", "Journey Tools", "--json"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["sites"].as_array().unwrap().len(), 2, "{report}");
+    }
+
+    #[test]
+    fn dependency_scope_fails_closed() {
+        let dir = fixture();
+        let root = dir.path();
+        let run = || {
+            journey_in(
+                root,
+                &["Client.al", "4", "13"],
+                &["--include-package", "Journey Tools", "--json"],
+            )
+        };
+        for (count, expected) in [
+            (0, "complete embedded"),
+            (1, "complete embedded"),
+            (SOURCES.len(), "Multiple dependency"),
+        ] {
+            install(root, "1.0.0.0", count);
+            if count == SOURCES.len() {
+                install(root, "2.0.0.0", count);
+            }
+            let out = run();
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(expected),
+                "{out:?}"
+            );
+        }
+        for flags in [
+            &["--include-package", "Journey Tools", "--html"][..],
+            &["--include-package", "A", "--include-package", "B"],
+        ] {
+            assert!(
+                !journey_in(root, &["Client.al", "4", "13"], flags)
+                    .status
+                    .success()
+            );
+        }
+    }
+}
