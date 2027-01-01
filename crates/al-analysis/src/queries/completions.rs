@@ -555,6 +555,11 @@ fn add_default_completions(
     items.extend(super::property_completions::booleans());
     let kw_data = al_syntax::language_data::keywords();
     for entry in kw_data.control.iter().chain(kw_data.operator.iter()) {
+        // The grammar also lists collection type constructors as control
+        // keywords. They need a declaration slot, unlike static receivers.
+        if matches!(entry.keyword.as_str(), "dictionary" | "list" | "array") {
+            continue;
+        }
         items.push(CompletionEntry {
             label: entry.keyword.clone(),
             kind: CompletionKind::Keyword,
@@ -862,16 +867,6 @@ mod tests {
 
     fn completions(workspace: &Workspace, uri: &Url, position: Position) -> Vec<CompletionEntry> {
         super::completions_native(workspace, uri, position).unwrap()
-    }
-
-    /// Keep declaration precedence between groups (locals before globals).
-    /// Within one group the best fitting overload supplies the menu detail and tag.
-    pub(super) fn append_overloads(
-        items: &mut Vec<CompletionEntry>,
-        ranked: &mut Vec<(Option<usize>, CompletionEntry)>,
-    ) {
-        ranked.sort_by_key(|(score, item)| (std::cmp::Reverse(*score), item.deprecated));
-        items.extend(ranked.drain(..).map(|(_, item)| item));
     }
 
     fn add_default_completions(
