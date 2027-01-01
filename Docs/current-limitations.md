@@ -17,10 +17,10 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   - AL0121, AL0123 and AL0155: a local, return value or global name declared twice, in any case.
   - AL0134 and AL0185: a type name that is not an AL type, and an object that no source or loaded
     package declares.
-  - AL0122: a value assigned, returned with `exit`, or used as an `if`, `while` or `until`
-    condition whose type `alc` does not convert. The conversion table is the one `alc` 18.1 gave
-    for each pair of simple types (Integer, Decimal, BigInteger, Boolean, Text, Code, Char, Date,
-    Time, DateTime, Duration, Guid, Option, Enum, Record).
+  - AL0122 covers assignments, return values and conditions when the verifier can
+    infer the types and rule out an implicit conversion. It checks simple types and
+    some complex pairs, such as assigning a JsonToken to a JsonObject or an
+    OutStream to an InStream. An unknown conversion gives no AL0122.
   - AL0126, AL0135, AL0133 and AL0130: a call to a procedure of the project with too few
     arguments, no overload for the argument count, an argument of the wrong type, or a `var`
     argument that is not a variable. For a single known signature, AL0133 also checks
@@ -130,8 +130,12 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
 - The builtin replay uses platform 29.1.57326.58624, language 1033 and UTC.
   [Open cases](../crates/al-runtime/tests/fixtures/builtins_open.txt) distinguish
   differing results, unsupported operations and methods without a direct server row.
-  These include Duration format 2 and changing the session language.
-  DateFormula uses the same supported terms as CalcDate. JsonValue.AsDate
+  Changing the session language remains unsupported. Duration format 2
+  recognises only positive values made up of one hour, two or more minutes,
+  or both. Other components and counts give an unsupported result.
+  `CalcDate` and `Evaluate` on a DateFormula support `WD1` through `WD7`.
+  A positive term selects the next matching weekday and a negative term the
+  previous one, even when the starting date falls on that weekday. JsonValue.AsDate
   accepts XML dates. Other JSON date forms are reported as unsupported.
 - Calls nest at most 512 deep, where Business Central reaches about 990. Statements and
   expressions nest at most 2560 levels each, counted over the whole call chain, which a procedure
@@ -176,7 +180,9 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   - Page extension layout moves copy controls in the requested order and resolve
     anchor spelling when the base page is in the project. For external pages
     without control definitions, the emitter keeps the source anchor spelling
-    and omits unresolved controls. This support does not cover action moves.
+    and omits unresolved controls. Like `alc` 18.1, the emitter omits action
+    moves from `ActionChanges`. Other action changes use the base page’s
+    declared anchor spelling when its action tree is available locally.
   - Enum extensions use the declared interface order of an unambiguous dependency
     enum, including zeroes for missing implementations. Missing or ambiguous
     base metadata leaves implementations in source order.
@@ -196,9 +202,9 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   - A native build writes `Translations/<app>.g.xlf` in the package only. `alc` also writes it to
     the project folder, as `xlf generate` does.
   - Captions of report layouts are left out, as `alc` does.
-  - Three rules of `alc` for `app.json` are not checked: a key written twice (AL0317), a comment
-    (AL1156) and a locale name that does not exist (AL1036). A placeholder that
-    `Directory.App.Props.json` fills in is not replaced.
+  - Native builds do not check whether a locale name exists (AL1036) or
+    replace placeholders from `Directory.App.Props.json`. The [manifest checks](reference/cli-commands.md#native-manifest-checks)
+    cover duplicate properties and comments.
 - The grammar reads one name per global label declaration. `T1, T2: Label 'text';` compiles with
   `alc` and is a syntax error here.
 - `publish` refuses a package the native emitter would build unless the caller passes
