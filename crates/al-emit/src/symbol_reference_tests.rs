@@ -832,7 +832,8 @@ fn enum_extension_reads_interface_order_from_packaged_base() {
     let built = build(extension.path());
     let bytes =
         al_symbols::app_inspect::read_app_entry(&built.bytes, "SymbolReference.json").unwrap();
-    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let doc: Value = serde_json::from_str(al_types::regular_file::strip_utf8_bom(text)).unwrap();
     let values = &doc["EnumExtensionTypes"][0]["Values"];
     assert_eq!(values[0]["Properties"][0]["Value"], "50101,50102");
     assert_eq!(values[1]["Properties"][0]["Value"], "0,50102");
