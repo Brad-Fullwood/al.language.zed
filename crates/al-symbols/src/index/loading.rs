@@ -218,6 +218,7 @@ impl SymbolIndex {
         self.by_address.clear();
         self.next_id.store(0, std::sync::atomic::Ordering::Relaxed);
         self.app_paths.clear();
+        self.virtual_owners.clear();
         self.source_path_cache.clear();
         self.clear_composed();
 
@@ -367,6 +368,7 @@ impl SymbolIndex {
                     identity.clone(),
                     AppPathRecord {
                         name_key: fold_name(&package.name),
+                        archive: super::reference_identity::Archive::new(&path, &package),
                         path,
                     },
                 );
@@ -487,6 +489,69 @@ mod tests {
     }
 
     const SYSTEM_ID: &str = "8874ed3a-0643-4247-9ced-7a7002f7135d";
+
+    #[test]
+    fn copied_archive_requires_known_identity_and_unambiguous_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = build_app_with_id(SYSTEM_ID, "Library", 50_000, "Ledger");
+        let a = dir.path().join("a.app");
+        let b = dir.path().join("b.app");
+        std::fs::write(&a, &bytes).unwrap();
+        std::fs::write(&b, &bytes).unwrap();
+        let left = SymbolIndex::new();
+        let right = SymbolIndex::new();
+        let register = |index: &SymbolIndex, path: &std::path::Path, uri: &str, pkg| {
+            index.index_loaded_package(pkg, Some(path), false);
+            index.remember_virtual_owner(uri, &index.get_by_name("Ledger")[0]);
+        };
+        let matches = |name| left.same_package_declaration("left", &right, "right", name);
+        for (id, version, expected) in [
+            ("", "1.0.0.0", false),
+            ("invalid", "1.0.0.0", false),
+            (SYSTEM_ID, "", false),
+            (SYSTEM_ID, "1.0.0.0", true),
+        ] {
+            let pkg = package(id, "Library", version, &["Ledger"]);
+            register(&left, &a, "left", pkg.clone());
+            register(&right, &b, "right", pkg);
+            assert_eq!(matches("Ledger"), expected);
+        }
+        // Even an identical backing file cannot override disagreeing
+        // indexed manifests or a colliding object ID.
+        for mut other in [
+            package(SYSTEM_ID, "Library", "2.0.0.0", &["Ledger"]),
+            package(
+                "00000000-0000-0000-0000-000000000001",
+                "Library",
+                "1.0.0.0",
+                &["Ledger"],
+            ),
+            package(SYSTEM_ID, "Library", "1.0.0.0", &["Ledger", "Other"]),
+        ] {
+            if other.objects.len() == 2 {
+                other.objects[1].id = 50_000;
+            }
+            register(&right, &b, "right", other);
+            assert!(!matches("Ledger"));
+        }
+        let mut pkg = package(SYSTEM_ID, "Library", "1.0.0.0", &["Ledger"]);
+        for expected in [true, false] {
+            pkg.objects[0].methods.push(crate::model::MethodSymbol {
+                name: "Check".into(),
+                parameters: vec![],
+                return_type: None,
+                attributes: vec![],
+                is_local: false,
+                is_internal: false,
+                is_protected: false,
+            });
+            register(&left, &a, "left", pkg.clone());
+            register(&right, &b, "right", pkg.clone());
+            assert_eq!(matches("Check"), expected);
+        }
+        right.remove_package_entries("Library");
+        assert!(!matches("Ledger"));
+    }
 
     #[test]
     fn the_newest_version_of_one_app_is_kept_whatever_the_path_order() {

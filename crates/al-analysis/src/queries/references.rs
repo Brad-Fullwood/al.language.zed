@@ -237,6 +237,8 @@ fn visit_occurrences<E: From<WorkspaceStateError>>(
     } else {
         super::binding::duplicate_member_keys(workspace, &cursor_decl)
     };
+    let origin = &workspace.symbols;
+    let mut copies = std::collections::HashMap::new();
     let document_only = matches!(scope, SearchScope::Document);
     let mut collect_from = |file_uri: &Url,
                             ftext: &str,
@@ -279,7 +281,23 @@ fn visit_occurrences<E: From<WorkspaceStateError>>(
                     return Ok(());
                 }
                 let decl = binder.bind_in(workspace, file_uri, &mut file, &r)?;
-                if targets.contains(&decl) {
+                // Navigation URIs distinguish physical package copies. Only
+                // relax that part of a binding, never its declaration span.
+                if targets.contains(&decl)
+                    || (view.is_some()
+                        && !Arc::ptr_eq(origin, &workspace.symbols)
+                        && (decl.1, decl.2) == (cursor_decl.1, cursor_decl.2)
+                        && *copies
+                            .entry((Arc::as_ptr(&workspace.symbols), decl.0.clone()))
+                            .or_insert_with(|| {
+                                origin.same_package_declaration(
+                                    &cursor_decl.0,
+                                    &workspace.symbols,
+                                    &decl.0,
+                                    clean_name,
+                                )
+                            }))
+                {
                     visit(r, false);
                 }
             }

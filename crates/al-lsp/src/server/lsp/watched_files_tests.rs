@@ -1071,6 +1071,89 @@ async fn multi_root_references_bind_each_use_to_its_own_dependency() {
 }
 
 #[tokio::test]
+async fn multi_root_references_require_identical_archives_and_keep_navigation_local() {
+    for case in ["copy", "hardlink", "different bytes"] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let a = base.join("A");
+        let b = base.join("B");
+        let first = ledger_fixture(&a, 50101, "OldFlag", "Boolean");
+        let second = ledger_fixture(&b, 50102, "OldFlag", "Boolean");
+        let original = a.join(".alpackages/Ledgers.app");
+        let duplicate = b.join(".alpackages/Ledgers.app");
+        std::fs::remove_file(&duplicate).unwrap();
+        if case == "hardlink" {
+            std::fs::hard_link(&original, &duplicate).unwrap();
+        } else {
+            let mut bytes = std::fs::read(&original).unwrap();
+            if case == "different bytes" {
+                // Same manifest, symbols, length and rendered outline. Only
+                // a byte in the fixture's NAVX padding differs.
+                bytes[12] ^= 1;
+            }
+            std::fs::write(&duplicate, bytes).unwrap();
+        }
+        for roots in [[a.as_path(), b.as_path()], [b.as_path(), a.as_path()]] {
+            let service = start_explicit_folders(roots, None).await;
+            let server = service.inner();
+            for uri in [&first, &second] {
+                let text = std::fs::read_to_string(uri.to_file_path().unwrap())
+                    .unwrap()
+                    .replace("    end;", "        Value := Entry.SharedValue;\n    end;");
+                server
+                    .workspace
+                    .documents
+                    .open_with_client_version(uri.clone(), text, 1)
+                    .unwrap();
+            }
+            let mut definitions = Vec::new();
+            for uri in [&first, &second] {
+                let position = Position::new(5, 24);
+                for (point, lines, shared) in [
+                    (position, &[5, 6][..], true),
+                    (Position::new(3, 26), &[3][..], true),
+                    (Position::new(5, 18), &[5, 6][..], false),
+                ] {
+                    let hits = server
+                        .reference_locations(uri.clone(), point, false)
+                        .await
+                        .unwrap();
+                    let mut actual: Vec<_> =
+                        hits.iter().map(|h| (&h.uri, h.range.start.line)).collect();
+                    let mut expected = Vec::new();
+                    for file in [&first, &second] {
+                        if file == uri || (shared && case != "different bytes") {
+                            expected.extend(lines.iter().map(|line| (file, *line)));
+                        }
+                    }
+                    actual.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(actual, expected, "{case} {uri} {point:?}");
+                }
+                let Some(GotoDefinitionResponse::Array(targets)) = server
+                    .goto_definition(GotoDefinitionParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier::new(uri.clone()),
+                            position,
+                        },
+                        work_done_progress_params: Default::default(),
+                        partial_result_params: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                else {
+                    panic!("missing definition for {uri}")
+                };
+                assert_eq!(targets.len(), 1);
+                definitions.push(targets[0].clone());
+            }
+            assert_ne!(definitions[0].uri, definitions[1].uri);
+            assert_eq!(definitions[0].range, definitions[1].range);
+        }
+    }
+}
+
+#[tokio::test]
 async fn multi_root_document_packages_follow_the_app_in_both_root_orders() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();

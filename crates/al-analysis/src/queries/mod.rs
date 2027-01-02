@@ -268,6 +268,9 @@ pub fn get_or_create_virtual_file(
                     return None;
                 }
             };
+            workspace
+                .symbols
+                .remember_virtual_owner(uri.as_str(), entry);
             // Prefer the requested member, then the object's declaration.
             let member_range = member_name.and_then(|name| {
                 al_symbols::virtual_file::find_member_range(
