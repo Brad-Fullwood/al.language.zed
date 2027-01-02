@@ -66,7 +66,7 @@ need `al-explorer` on `PATH`. For a release, [verify and extract the matching ar
 For a local build on Linux or macOS, `make install` copies the tools to `~/.local/bin`.
 Avoid a symlink into an `al-lsp-*` folder. The extension removes older downloads on upgrade.
 
-When a project opens, v0.6.0 checks the server's `PATH` without starting a shell or running
+When a project opens, v0.7.0 checks the server's `PATH` without starting a shell or running
 the CLI. On Linux and macOS, v0.5.4 also checks the login shell's `PATH` if needed.
 If the server can't find `al-explorer`, it shows each user a message once with installation
 instructions and a button to open the report. The **AL: Doctor** task needs `al-explorer`,
@@ -86,7 +86,7 @@ that a task finds, use the same Zed worktree and task shell as the AL tasks.
 Run `al-explorer version` in Zed's task picker and compare the version with the
 **Language server** line in the **AL: Doctor** code action.
 
-In v0.6.0, you can also use `--check-task-cli` to see the executable path.
+In v0.7.0, you can also use `--check-task-cli` to see the executable path.
 
 1. Open the **AL: Doctor** code action. Copy the absolute `al-lsp` path on the language server line.
 2. In Zed's task picker, run that path with `--check-task-cli` as a one-off command. For example,
@@ -123,7 +123,7 @@ via `json.schemas`, see [`examples/zed-settings.jsonc`](../../examples/zed-setti
 | Schema | Validates | Highlights |
 | --- | --- | --- |
 | `app.json` | the app manifest | required id/name/publisher/version. Runtime, target, dependencies, features, idRanges, resourceExposurePolicy, launch, marketplace metadata |
-| `settings.json` | `al.*` LSP settings | every setting. No in-editor autocomplete in v0.6.0: the extension builds against Zed extension API 0.7 |
+| `settings.json` | `al.*` LSP settings | every setting. No in-editor autocomplete in v0.7.0: the extension builds against Zed extension API 0.7 |
 | `ruleset.json` | `*.ruleset.json` | per-code severity overrides (Error/Warning/Hidden/Info/None) |
 | `alarch.json` | `.alarch.json` | native architecture lint rules, object-kind scopes, and literal/regex matching |
 | `appsourcecop.json` | `AppSourceCop.json` | AppSourceCop severity + per-rule config |

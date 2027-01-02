@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "al-explorer"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "al-analysis",
  "al-bc",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "al-lsp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "al-analysis",
  "al-bc",
@@ -5691,7 +5691,7 @@ dependencies = [
 
 [[package]]
 name = "zed-al"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
