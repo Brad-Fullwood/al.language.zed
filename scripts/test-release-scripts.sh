@@ -933,7 +933,68 @@ STUB
     pass "dependency policy: the release builds wait for it"
 }
 
+test_debugger_bundle() {
+    local fx="$t/debugger" pkg wasm zip version commit schema checker
+    make_hygiene_fixture "$fx"
+    pkg="$fx/extensions/al-debugger"
+    cp -R "$REPO/extensions/al-debugger/"{LICENSE,README.md,debug_adapter_schemas} "$pkg/"
+    cp "$REPO/scripts/"{check-debugger-package.py,check-zed-wasm-component.sh} "$fx/scripts/"
+    checker="$fx/scripts/check-debugger-package.py"
+    schema="$pkg/debug_adapter_schemas/al-debugger.json"
+    version="$(awk -F'"' '/^version = / { print $2; exit }' "$fx/extension.toml")"
+    commit="$(git_fx "$fx" rev-parse --short=12 HEAD)"
+    wasm="$fx/zed_al_debugger.wasm"
+    zip="$fx/al-debugger.zip"
+    # Synthetic component header and build.rs stamp. No Cargo or native build.
+    printf '\000asm\015\000\001\000%s+git.%s' "$version" "$commit" > "$wasm"
+    run_cmd python3 "$checker" --bundle "$wasm" "$zip" --tag "v$version"
+    expect_exit 0 "debugger: matching release and component"
+    touch -t 200101010101 "$schema"
+    python3 "$checker" --bundle "$wasm" "$fx/again.zip" >/dev/null
+    cmp "$zip" "$fx/again.zip" || fail "debugger: archive depends on source timestamps"
+    python3 - "$pkg" "$wasm" "$zip" <<'PY'
+from pathlib import Path
+from sys import argv
+from zipfile import ZipFile
+
+root, wasm, archive = map(Path, argv[1:])
+with ZipFile(archive) as package:
+    names = ["LICENSE", "debug_adapter_schemas/al-debugger.json", "extension.toml", "extension.wasm"]
+    assert sorted(package.namelist()) == names
+    for name in names:
+        source = wasm if name == "extension.wasm" else root / name
+        assert package.read(name) == source.read_bytes()
+PY
+    pass "debugger: reproducible runtime files and licence only"
+    run_cmd python3 "$checker" --bundle "$wasm" "$zip" --tag "v$version+local"
+    expect_nonzero "debugger: tag with build metadata would break native downloads"
+    cp "$wasm" "$fx/zed_al.wasm"
+    run_cmd python3 "$checker" --bundle "$fx/zed_al.wasm" "$zip"
+    expect_nonzero "debugger: full extension artifact refused"
+    sed 's/^version = .*/version = "0.0.1"/' "$REPO/extensions/al-debugger/extension.toml" > "$pkg/extension.toml"
+    run_cmd python3 "$checker" --bundle "$wasm" "$zip"
+    expect_in stderr "Companion and full extension versions differ" "debugger: stale manifest"
+    cp "$REPO/extensions/al-debugger/extension.toml" "$pkg/"
+    mv "$schema" "$schema.save"
+    run_cmd python3 "$checker" --bundle "$wasm" "$zip"
+    expect_nonzero "debugger: missing schema"
+    mv "$schema.save" "$schema"
+    printf '.dirty' >> "$wasm"
+    run_cmd python3 "$checker" --bundle "$wasm" "$zip"
+    expect_nonzero "debugger: dirty build stamp"
+    printf '\000asm\015\000\001\0000.0.1+git.%s' "$commit" > "$wasm"
+    run_cmd python3 "$checker" --bundle "$wasm" "$zip"
+    expect_nonzero "debugger: stale WASM version"
+    printf '\000asm\001\000\000\000%s+git.%s' "$version" "$commit" > "$wasm"
+    run_cmd python3 "$checker" --bundle "$wasm" "$zip"
+    expect_nonzero "debugger: core module"
+    printf '\n[language_servers.other]\n' >> "$pkg/extension.toml"
+    run_cmd python3 "$checker" --bundle "$wasm" "$zip"
+    expect_in stderr "Only register the debugger" "debugger: conflicting registration"
+}
+
 main() {
+    test_debugger_bundle
     test_plugin_manual_install
     test_live_contract_summary
     test_dependency_policy

@@ -316,6 +316,9 @@ jobs:
           cargo build -p zed-al --target wasm32-wasip2 --release --locked
           scripts/check-zed-wasm-component.sh target/wasm32-wasip2/release/zed_al.wasm
 
+      - name: Build and check the debugger-only package
+        run: bash scripts/build-debugger-package.sh --tag "$GITHUB_REF_NAME"
+
       - name: Collect WASM artifact
         run: |
           mkdir -p extension-wasm
@@ -392,6 +395,7 @@ jobs:
       - name: Generate SHA256 checksums
         run: |
           cd artifacts
+          test -s extension-wasm/al-debugger.zip
           : > checksums.txt
           find . \( -name '*.tar.gz' -o -name '*.zip' -o -name 'extension.wasm' -o -name 'extension.toml' \) -type f -print0 \
             | sort -z \
@@ -420,7 +424,9 @@ jobs:
             | sort -z \
             | xargs -0 cat > binary-checksums.txt
           cat binary-checksums.txt
-          expected=$(find . \( -name '*.tar.gz' -o -name '*.zip' \) -type f | wc -l)
+          # The companion ZIP is covered by checksums.txt and provenance.
+          # Only platform archives contain native binaries.
+          expected=$(find . ! -path './extension-wasm/al-debugger.zip' \( -name '*.tar.gz' -o -name '*.zip' \) -type f | wc -l)
           covered=$(cut -d'/' -f1 binary-checksums.txt | sed 's/^[0-9a-f]*  *//' | sort -u | wc -l)
           if [ "$expected" -ne "$covered" ]; then
             echo "::error::binary-checksums.txt covers $covered of $expected platform archives — the extension would refuse to start from an uncovered one"
