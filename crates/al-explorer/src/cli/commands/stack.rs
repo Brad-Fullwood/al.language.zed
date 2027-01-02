@@ -284,13 +284,13 @@ pub fn run(file: Option<PathBuf>, project: Option<PathBuf>, json: bool) -> ExitC
                 Resolution::Ambiguous => "ambiguous".into(),
                 Resolution::OtherApp => "other app".into(),
             };
+            let id: i64 = frame.id;
+            let offset: u32 = frame.offset;
             println!(
-                "{location}  {} ({} {}).{}  [BC offset {}]",
+                "{location}  {} ({} {id}).{}  [BC offset {offset}]",
                 terminal_text(&frame.object),
-                frame.kind,
-                frame.id,
+                terminal_text(&frame.kind),
                 terminal_text(&frame.member),
-                frame.offset
             );
         }
     }
