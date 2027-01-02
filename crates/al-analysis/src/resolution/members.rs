@@ -665,6 +665,12 @@ pub(crate) fn access_target(
     position: Position,
 ) -> Result<Option<AccessTarget>, WorkspaceStateError> {
     use al_syntax::binding::{dataitem_binding, DataItemBinding};
+    if let Some(owner) = super::property_fields::owner(node, text.as_bytes()) {
+        return Ok(Some(
+            super::property_fields::access(workspace, uri, node, text.as_bytes(), owner)
+                .unwrap_or(AccessTarget::UnresolvedReceiver),
+        ));
+    }
     match dataitem_binding(node, text.as_bytes()) {
         Some(DataItemBinding::Name) => return Ok(Some(AccessTarget::SectionName)),
         Some(DataItemBinding::Source { table }) => {

@@ -13,6 +13,7 @@ pub(crate) mod completion;
 pub(crate) mod fields;
 pub(crate) mod globals;
 pub(crate) mod members;
+pub(crate) mod property_fields;
 pub(crate) mod type_text;
 pub(crate) mod visibility;
 pub(crate) mod workspace_objects;
