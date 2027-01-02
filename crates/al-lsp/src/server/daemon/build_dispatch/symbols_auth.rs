@@ -1020,39 +1020,6 @@ pub(in crate::server::daemon) async fn publish_downloaded_packages(
     workspace: &Workspace,
     result: &[serde_json::Value],
 ) -> Result<usize, String> {
-    let success = result
-        .iter()
-        .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some("ok"))
-        .count();
-    // Refresh the workspace symbol indexes so the freshly-downloaded packages
-    // become visible to hover/completion/definition without requiring a daemon
-    // restart. Mirrors the LSP-side `download_symbols_command` reload sequence
-    // in `crate::server::workspace::download_symbols_command`.
-    let loaded = refresh_workspace_after_download(workspace, result)
-        .map_err(|error| format!("Downloaded symbol package batch was not indexed: {error}"))?;
-    if success == 0 {
-        return Ok(loaded);
-    }
-    let config = workspace.config.read().await.clone();
-    if let Some(project) = workspace.project.write().await.as_mut() {
-        if let Err(error) = project.apply_symbol_settings(&config) {
-            return Err(format!(
-                "Downloaded packages were indexed, but configured package folders could not be refreshed: {error}"
-            ));
-        }
-    }
-    workspace.mark_package_generation_changed();
-    workspace.mark_generation_changed();
-    // A package copied in during the index step above is covered by this
-    // stamp but not indexed. It loads when the folders next change.
-    al_workspace::record_package_folders_stamp(workspace).await;
-    Ok(loaded)
-}
-
-fn refresh_workspace_after_download(
-    workspace: &Workspace,
-    result: &[serde_json::Value],
-) -> Result<usize, String> {
     let downloaded_paths: Vec<std::path::PathBuf> = result
         .iter()
         .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some("ok"))
@@ -1062,40 +1029,9 @@ fn refresh_workspace_after_download(
                 .map(std::path::PathBuf::from)
         })
         .collect();
-    if downloaded_paths.is_empty() {
-        return Ok(0);
-    }
-    // Refuse to mutate the live symbol index when its paired package
-    // inventory is inaccessible. Holding this guard through the atomic package
-    // load also prevents a successful symbol update from being published
-    // without the matching inventory update.
-    let mut package_info = workspace
-        .package_info
-        .write()
-        .map_err(|_| "package inventory lock is poisoned".to_string())?;
-    let cache = al_symbols::cache::SymbolCache::default_location();
-    let load = || {
-        workspace
-            .symbols
-            .load_packages_cached(&downloaded_paths, &cache)
-    };
-    let loaded = crate::server::daemon::blocking(load).map_err(|error| error.to_string())?;
-    workspace.symbols.load_runtime_enums();
-    for package in &loaded {
-        package_info.retain(|existing| {
-            !(existing.name.eq_ignore_ascii_case(&package.name)
-                && existing.publisher.eq_ignore_ascii_case(&package.publisher))
-        });
-        package_info.push(al_workspace::PackageInfo::from(package));
-    }
-    drop(package_info);
-    workspace
-        .package_load_failures
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .retain(|failure| !downloaded_paths.contains(&failure.path));
-    workspace.invalidate_insight_graph();
-    Ok(loaded.len())
+    al_workspace::refresh_downloaded_packages(workspace, &downloaded_paths)
+        .await
+        .map_err(|error| format!("Downloaded symbol package batch was not indexed: {error}"))
 }
 
 #[cfg(test)]
@@ -1187,11 +1123,11 @@ mod tests {
         assert!(error.contains("Sandbox"), "{error}");
     }
 
-    #[test]
-    fn refresh_after_download_returns_zero_for_empty_result() {
+    #[tokio::test]
+    async fn refresh_after_download_returns_zero_for_empty_result() {
         let ws = empty_ws();
         let before = ws.symbols.len();
-        let loaded = refresh_workspace_after_download(&ws, &[]).unwrap();
+        let loaded = publish_downloaded_packages(&ws, &[]).await.unwrap();
         assert_eq!(loaded, 0);
         assert_eq!(
             ws.symbols.len(),
@@ -1200,15 +1136,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn refresh_after_download_skips_failed_downloads() {
+    #[tokio::test]
+    async fn refresh_after_download_skips_failed_downloads() {
         let ws = empty_ws();
         let before = ws.symbols.len();
         let result = vec![
             serde_json::json!({"name":"pkg1","status":"error","error":"network"}),
             serde_json::json!({"name":"pkg2","status":"error","error":"403"}),
         ];
-        let loaded = refresh_workspace_after_download(&ws, &result).unwrap();
+        let loaded = publish_downloaded_packages(&ws, &result).await.unwrap();
         assert_eq!(loaded, 0);
         assert_eq!(
             ws.symbols.len(),
@@ -1217,23 +1153,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn refresh_after_download_attempts_load_for_ok_paths() {
-        let ws = empty_ws();
+    #[tokio::test]
+    async fn refresh_after_download_attempts_load_for_ok_paths() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let bogus = tmp.path().join("nonexistent.app");
+        let ws = workspace_with_tenants(tmp.path(), &[]).await;
+        let bogus = tmp.path().join(".alpackages/nonexistent.app");
         let result = vec![serde_json::json!({
             "name": "pkg",
             "status": "ok",
             "path": bogus.display().to_string()
         })];
-        let error = refresh_workspace_after_download(&ws, &result)
+        let error = publish_downloaded_packages(&ws, &result)
+            .await
             .expect_err("unreadable successful-download path must fail");
         assert!(error.contains(&bogus.display().to_string()), "{error}");
     }
 
-    #[test]
-    fn refresh_after_download_rejects_poisoned_inventory_before_symbol_mutation() {
+    #[tokio::test]
+    async fn refresh_after_download_rejects_poisoned_inventory_before_symbol_mutation() {
         let ws = std::sync::Arc::new(empty_ws());
         let poison_target = std::sync::Arc::clone(&ws);
         let _ = std::thread::spawn(move || {
@@ -1248,7 +1185,8 @@ mod tests {
             "path": "/definitely/not/readable.app"
         })];
 
-        let error = refresh_workspace_after_download(&ws, &result)
+        let error = publish_downloaded_packages(&ws, &result)
+            .await
             .expect_err("poisoned inventory must reject the refresh");
         assert!(
             error.contains("package inventory lock is poisoned"),

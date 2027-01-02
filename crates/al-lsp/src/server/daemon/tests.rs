@@ -2388,9 +2388,20 @@ mod dispatch_tests {
 
     /// A symbol package declaring one table, as a `.app` file holds it.
     fn write_table_package(path: &Path, app_id: &str, name: &str, table_id: i32, table: &str) {
+        write_versioned_table_package(path, app_id, name, table_id, table, "1.0.0.0");
+    }
+
+    fn write_versioned_table_package(
+        path: &Path,
+        app_id: &str,
+        name: &str,
+        table_id: i32,
+        table: &str,
+        version: &str,
+    ) {
         use std::io::Write;
         let manifest = format!(
-            r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Tests" Version="1.0.0.0" /></Package>"#
+            r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Tests" Version="{version}" /></Package>"#
         );
         let symbols = serde_json::json!({
             "Tables": [{ "Id": table_id, "Name": table, "Fields": [], "Methods": [] }]
@@ -2666,6 +2677,93 @@ end;
             2,
             "the project lists the copied package"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn downloaded_packages_refresh_dependency_evidence() {
+        use crate::server::daemon::build_dispatch::publish_downloaded_packages;
+        async fn open(root: &Path) -> std::sync::Arc<al_workspace::Workspace> {
+            let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+            *ws.config.write().await = al_project::trust::evaluate(root).unwrap().config;
+            super::initialize_daemon_workspace(&ws, root).await.unwrap();
+            ws
+        }
+        fn evidence(ws: &al_workspace::Workspace) -> (usize, bool, bool, bool) {
+            let older = ws.older_publisher_symbols();
+            let rejected = |name| {
+                older
+                    .as_ref()
+                    .is_some_and(|s| s.find_by_name(name).is_some())
+            };
+            (
+                al_workspace::doctor(ws)
+                    .project
+                    .unwrap()
+                    .dependency_issues
+                    .len(),
+                rejected("Old Table"),
+                rejected("Other Table"),
+                ws.symbols.find_by_name("New Table").is_some(),
+            )
+        }
+
+        let dir = ranged_project();
+        let manifest = dir.path().join("app.json");
+        let mut app: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let target = "00000000-0000-0000-0000-0000000001a1";
+        let other = "00000000-0000-0000-0000-0000000001a2";
+        app["dependencies"] = serde_json::json!([target, other].map(|id| serde_json::json!({
+            "id": id, "name": "Library", "publisher": "Tests", "version": "2.0.0.0"
+        })));
+        std::fs::write(manifest, app.to_string()).unwrap();
+        let packages = dir.path().join(".alpackages");
+        std::fs::create_dir(&packages).unwrap();
+        write_table_package(
+            &packages.join("old.app"),
+            target,
+            "Library",
+            50140,
+            "Old Table",
+        );
+        write_table_package(
+            &packages.join("other.app"),
+            other,
+            "Library",
+            50141,
+            "Other Table",
+        );
+        let ws = open(dir.path()).await;
+        assert_eq!(evidence(&ws), (2, true, true, false));
+
+        let path = packages.join("new.app");
+        let result = [serde_json::json!({"status": "ok", "path": path})];
+        let revision = ws.package_revision();
+        std::fs::write(&path, b"broken archive").unwrap();
+        let error = publish_downloaded_packages(&ws, &result).await.unwrap_err();
+        assert!(error.contains("new.app"), "{error}");
+        assert_eq!(ws.package_revision(), revision);
+        assert_eq!(evidence(&ws), (2, true, true, false));
+
+        write_versioned_table_package(&path, target, "Library", 50142, "New Table", "1.5.0.0");
+        assert_eq!(publish_downloaded_packages(&ws, &result).await.unwrap(), 0);
+        assert_eq!(evidence(&ws), (2, false, true, false));
+        assert!(ws
+            .older_publisher_symbols()
+            .unwrap()
+            .find_by_name("New Table")
+            .is_some());
+
+        write_versioned_table_package(&path, target, "Library", 50142, "New Table", "2.0.0.0");
+        assert_eq!(publish_downloaded_packages(&ws, &result).await.unwrap(), 1);
+        let revision = ws.package_revision();
+        al_workspace::refresh_project_files(&ws).await;
+        assert_eq!(ws.package_revision(), revision);
+        let clean = open(dir.path()).await;
+        assert_eq!(evidence(&clean), (1, false, true, true));
+        assert_eq!(evidence(&ws), evidence(&clean));
+        assert_eq!(ws.package_info.read().unwrap().len(), 2);
+        assert!(ws.symbols.find_by_name("Other Table").is_none());
     }
 
     /// A downloaded package is indexed once. The request after the download

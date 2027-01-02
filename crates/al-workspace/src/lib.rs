@@ -2330,29 +2330,52 @@ async fn refresh_package_folders(
     root: &Path,
     stamps: &mut ProjectFileStamps,
 ) {
-    let last = &mut stamps.packages;
+    if let Err(error) = reload_package_folders(workspace, root, stamps, &[]).await {
+        tracing::warn!(%error, "workspace: package refresh failed, keeping the previous index");
+    }
+}
+
+/// Publish downloads through the same inventory as a cold start. A download
+/// can replace a rejected version even when the folder stamp hasn't changed.
+pub async fn refresh_downloaded_packages(
+    workspace: &Workspace,
+    downloaded: &[PathBuf],
+) -> Result<usize, String> {
+    let Some(first) = downloaded.first() else {
+        return Ok(0);
+    };
+    let mut stamps = workspace.project_file_stamps.lock().await;
+    if workspace.package_info.is_poisoned() {
+        return Err("package inventory lock is poisoned".into());
+    }
+    let root = loaded_project_root(workspace)
+        .await
+        .ok_or_else(|| format!("no project loaded for {}", first.display()))?;
+    reload_package_folders(workspace, &root, &mut stamps, downloaded).await
+}
+
+async fn reload_package_folders(
+    workspace: &Workspace,
+    root: &Path,
+    stamps: &mut ProjectFileStamps,
+    downloaded: &[PathBuf],
+) -> Result<usize, String> {
     let config = workspace.config.read().await.clone();
     // Taken before the folders are listed, so a package that lands while
     // they load moves the stamp again and is loaded on the next call.
     let fingerprint = al_project::project::package_folders_fingerprint(root, &config);
-    // No stamp yet, so the packages loaded with the project stay in use.
-    if !stamps.dependencies_changed && last.is_none() {
-        *last = Some(fingerprint);
-        return;
+    if downloaded.is_empty() && !stamps.dependencies_changed {
+        // No stamp yet, so the packages loaded with the project stay in use.
+        if *stamps.packages.get_or_insert(fingerprint) == fingerprint {
+            return Ok(0);
+        }
     }
-    if !stamps.dependencies_changed && *last == Some(fingerprint) {
-        return;
-    }
-    let Some(mut project) = workspace.project.read().await.clone() else {
-        return;
-    };
-    let staged = tokio::task::spawn_blocking(move || {
-        let symbols = SymbolIndex::new();
-        let packages = load_workspace_packages(&mut project, &config, &symbols)?;
-        symbols.load_runtime_enums();
-        Ok::<_, al_project::errors::DiscoveryError>((project, symbols, packages))
-    })
-    .await;
+    let mut project = workspace
+        .project
+        .read()
+        .await
+        .clone()
+        .ok_or("project unloaded")?;
     let (
         staged_project,
         symbols,
@@ -2361,20 +2384,34 @@ async fn refresh_package_folders(
             failures,
             diagnostics,
         },
-    ) = match staged {
-        Ok(Ok(staged)) => staged,
-        Ok(Err(error)) => {
-            tracing::warn!(
-                %error,
-                "workspace: the symbol package folders changed and cannot be listed, the packages loaded before stay in use"
-            );
-            return;
+    ) = tokio::task::spawn_blocking(move || {
+        let symbols = SymbolIndex::new();
+        let packages = load_workspace_packages(&mut project, &config, &symbols)?;
+        symbols.load_runtime_enums();
+        Ok::<_, al_project::errors::DiscoveryError>((project, symbols, packages))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+
+    // Ordinary folder refreshes tolerate unreadable neighbours. A failed
+    // download batch must leave the live generation and stamp untouched.
+    let mut loaded = 0;
+    if !downloaded.is_empty() {
+        let mut indexed: std::collections::HashSet<_> =
+            symbols.loaded_package_paths().into_iter().collect();
+        for path in downloaded {
+            if let Some(failure) = failures.iter().find(|failure| failure.path == *path) {
+                return Err(format!("{}: {}", path.display(), failure.message));
+            }
+            let actual = path
+                .canonicalize()
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            if indexed.remove(&actual) {
+                loaded += 1;
+            }
         }
-        Err(error) => {
-            tracing::warn!(%error, "workspace: package load worker failed");
-            return;
-        }
-    };
+    }
     for failure in &failures {
         tracing::warn!(
             path = %failure.path.display(),
@@ -2384,7 +2421,7 @@ async fn refresh_package_folders(
     }
     let mut guard = workspace.project.write().await;
     let Some(project) = guard.as_mut().filter(|project| project.root == root) else {
-        return;
+        return Err("project changed during package refresh".into());
     };
     // The manifest and the debug configuration stay as the other part of
     // the refresh read them.
@@ -2399,7 +2436,7 @@ async fn refresh_package_folders(
     workspace.mark_generation_changed();
     // Stored after the publish. A listing or worker failure returns above
     // before this line, so the stamp stays and the next call tries again.
-    *last = Some(fingerprint);
+    stamps.packages = Some(fingerprint);
     stamps.dependencies_changed = false;
     tracing::info!(
         root = %root.display(),
@@ -2408,6 +2445,7 @@ async fn refresh_package_folders(
         symbols = workspace.symbols.len(),
         "workspace: the symbol package folders changed on disk and their packages were loaded again"
     );
+    Ok(loaded)
 }
 
 /// What [`al_source::file_index::read_source`] answered for one file.
