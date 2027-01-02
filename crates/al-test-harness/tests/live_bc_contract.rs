@@ -47,6 +47,36 @@ fn timeout_duration() -> AnyResult<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+// A future fixture GET has no session ID yet. Native attach forwards both
+// selectors from launch.json, whereas the capture commands use the caller.
+// Only the adapter's defaults can describe the same next-request contract.
+fn fixture_attach_scope(user: Option<&str>, session: Option<i64>) -> io::Result<()> {
+    if user != Some("") || session != Some(-1) {
+        return Err(failure(
+            "UNAVAILABLE: remove userId and sessionId overrides from the fixture configuration",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn fixture_attach_refuses_other_users_and_existing_sessions() {
+    fixture_attach_scope(Some(""), Some(-1)).unwrap();
+    for (user, session) in [
+        (Some("other-principal"), Some(-1)),
+        (Some(" "), Some(-1)),
+        (Some(""), Some(0)),
+        (Some(""), Some(12345)),
+        (Some(""), Some(-2)),
+        (None, Some(-1)),
+        (Some(""), None),
+    ] {
+        let error = fixture_attach_scope(user, session).unwrap_err().to_string();
+        assert!(error.starts_with("UNAVAILABLE:"));
+        assert!(!error.contains("other-principal") && !error.contains("12345"));
+    }
+}
+
 fn selected_server_config(project: &Path, name: &str) -> AnyResult<BcServerConfig> {
     let launch = find_launch_config(project)
         .map_err(|_| failure("invalid launch configuration"))?
@@ -71,6 +101,13 @@ fn selected_server_config(project: &Path, name: &str) -> AnyResult<BcServerConfi
         )
         .into());
     }
+    // Missing fields take the native defaults. An explicit null or wrong
+    // type must fail before the first request, just like an override.
+    let args = &selected.debug_args;
+    fixture_attach_scope(
+        args.get("userId").map_or(Some(""), Value::as_str),
+        args.get("sessionId").map_or(Some(-1), Value::as_i64),
+    )?;
     Ok(selected.clone())
 }
 
@@ -1601,47 +1638,6 @@ async fn capture_snapshot(
     }
 }
 
-/// Copy the zip and profile of a failed check out of the project, which the
-/// script deletes when it ends, and say where they are.
-fn keep_capture(stopped: &Value) -> String {
-    let files: Vec<&Path> = ["zipPath", "profilePath"]
-        .iter()
-        .filter_map(|field| stopped[field].as_str().map(Path::new))
-        .collect();
-    if files.is_empty() {
-        return "The server sent no file".to_string();
-    }
-    let copied = tempfile::Builder::new()
-        .prefix("al-live-bc-profile-")
-        .tempdir()
-        .map(|directory| directory.keep())
-        .and_then(|directory| {
-            for file in files {
-                std::fs::copy(file, directory.join(file.file_name().unwrap_or_default()))?;
-            }
-            Ok(directory)
-        });
-    match copied {
-        Ok(directory) => format!("The capture is kept in {}", directory.display()),
-        Err(error) => format!("The capture could not be copied: {error}"),
-    }
-}
-
-#[test]
-fn a_failed_profile_check_keeps_the_capture_outside_the_project() {
-    let project = tempfile::tempdir().unwrap();
-    let profile = project.path().join("c.alcpuprofile");
-    std::fs::write(&profile, "{}").unwrap();
-    let said = keep_capture(&json!({"zipPath": null, "profilePath": profile}));
-    drop(project);
-    let directory = PathBuf::from(said.strip_prefix("The capture is kept in ").unwrap());
-    assert_eq!(
-        std::fs::read_to_string(directory.join("c.alcpuprofile")).unwrap(),
-        "{}"
-    );
-    std::fs::remove_dir_all(directory).unwrap();
-}
-
 /// The trigger of the fixture's work page that runs a loop for every row.
 const SAMPLED_METHOD: &str = "OnAfterGetRecord";
 /// The id of that page. A hotspot names its object by a URL such as
@@ -1791,23 +1787,16 @@ async fn step_profile(contract: &LiveContract) -> AnyResult<String> {
     }
     let stopped = cli_json(contract, &["profile", "stop", "--context", &context])?;
     let load = format!("{requests} request(s) for {PROFILED_ROWS} rows each");
-    match stopped["profilePath"].as_str() {
-        Some(path) if Path::new(path).is_file() => {
-            let evidence = cli_json(contract, &["profile", "analyze", path, "--top", "1000"])
-                .map_err(|error| error.to_string())
-                .and_then(|analysis| profile_evidence(&analysis))
-                .map_err(|reason| {
-                    failure(format!("{reason} after {load}. {}", keep_capture(&stopped)))
-                })?;
-            pass(format!("{evidence}, after {load}"))
-        }
-        _ => Err(failure(format!(
-            "no profile came back after {load}: {}. {}",
-            first_line(&stopped.to_string()),
-            keep_capture(&stopped)
-        ))
-        .into()),
-    }
+    // A failed check may describe another request. Leave files under the
+    // normal project cleanup policy, never copy them to a persistent tempdir.
+    let path = stopped["profilePath"]
+        .as_str()
+        .filter(|path| Path::new(path).is_file())
+        .ok_or_else(|| failure(format!("no profile came back after {load}")))?;
+    let analysis = cli_json(contract, &["profile", "analyze", path, "--top", "1000"])?;
+    let evidence =
+        profile_evidence(&analysis).map_err(|reason| failure(format!("{reason} after {load}")))?;
+    pass(format!("{evidence}, after {load}"))
 }
 
 /// symbol download (server route, dev/packages)
