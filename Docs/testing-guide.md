@@ -240,6 +240,7 @@ metadata. Run:
 ```bash
 AL_LIVE_BC_TENANT='00000000-0000-0000-0000-000000000000' \
 AL_LIVE_BC_ENVIRONMENT='Sandbox' \
+AL_LIVE_BC_COMPANY='CRONUS UK Ltd.' \
 AL_LIVE_BC_VERSION='26.5.0.0' \
 BC_ACCESS_TOKEN='<headless AAD bearer token>' \
   make live-bc-contracts
@@ -267,9 +268,25 @@ BC_ACCESS_TOKEN='<headless AAD bearer token>' \
   make live-bc-contracts
 ```
 
-The test runs eight named steps. Every step runs, each reports PASS, FAIL or
-SKIP(reason) with the BC API it hits, and the test fails if any step FAILs. A
-summary table is printed at the end. Every `al-explorer` call the test makes
+Use the registered CDX demo Sandbox only. Supply its full tenant GUID.
+The selected configuration must be unique and target the same tenant and
+Sandbox as the first configuration used for symbols. If supplied,
+`AL_LIVE_BC_ENVIRONMENT` must match the selected environment exactly.
+
+Set `AL_LIVE_BC_COMPANY` to the company **name**. If omitted, the harness uses
+the launch configuration's non-blank `startupCompany`, otherwise `CRONUS UK Ltd.`.
+`bash scripts/live-bc-contracts.sh --preflight-only` checks local inputs only.
+The live run requests company IDs and names before downloading symbols or
+publishing. It requires one matching name (ignoring ASCII case and surrounding
+input spaces). Blank overrides, missing or duplicate matches, invalid IDs and
+paginated results stop the run. It never substitutes the first company.
+Fixture requests use that ID. Live test runs and test snapshot capture and
+replay use the returned name. Publication affects the whole environment.
+A successful upload and a responding API cannot prove who owns an existing
+app. Verify the fixture app ID and publisher in the Sandbox before running.
+
+The summary reports eight named steps. The first failure fails the run and
+all subsequent steps are marked SKIP. Every `al-explorer` call the test makes
 carries `--tenant`. A custom project needs the same pieces as the fixture: a
 test codeunit with the supplied breakpoint, codeunit 98103 from the fixture
 (`src/LiveOutcomeTests.Codeunit.al`), and an API page
@@ -278,8 +295,9 @@ line of the fixture) so debugging and snapshot debugging have AL code to stop in
 and capture. Profiling samples page 98102 (`src/LiveWorkApi.Page.al`), which runs
 a loop for each of up to 10000 rows.
 
-The DAP, snapshot and profiling steps first GET both API pages until they answer,
-for up to 120 seconds. After a publish the API can answer 404 for a while, and the
+The DAP, snapshot and profiling steps first require a row from each fixture API.
+The customer request selects only one ID, so the company needs at least one
+customer. The harness retries a 404 for up to 120 seconds after publication. The
 first request to it detaches the debugger without a stop.
 
 The attach binds to the next web service request of the same user, whatever it is.

@@ -234,6 +234,9 @@ jobs:
           cargo build -p zed-al --target wasm32-wasip2 --release
           scripts/check-zed-wasm-component.sh target/wasm32-wasip2/release/zed_al.wasm
 
+      - name: Build and check the debugger-only package
+        run: bash scripts/build-debugger-package.sh
+
       # zed-al is excluded from the native workspace job, so run its host tests here.
       - name: Test zed-al (host)
         run: cargo test -p zed-al

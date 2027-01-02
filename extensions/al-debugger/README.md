@@ -5,6 +5,21 @@ Use this companion if you already have AL editing support, for example
 It registers only the `al-debugger` adapter. If you use the [full local extension](../../README.md#installation),
 keep using its `al` adapter. It already includes the debugger.
 
+## Install the prebuilt companion
+
+1. From the same [GitHub release](https://github.com/Brad-Fullwood/al.language.zed/releases),
+   download `al-debugger.zip` and `checksums.txt`. Check the ZIP's SHA-256
+   against the `al-debugger.zip` line. The loose `extension.wasm` and
+   `extension.toml` belong to the full extension.
+2. Quit Zed. Extract the ZIP into a new `al-debugger` directory under Zed's
+   `extensions/installed` folder. On Linux this is normally
+   `~/.local/share/zed/extensions/installed/al-debugger/`, on macOS
+   `~/Library/Application Support/Zed/extensions/installed/al-debugger/`.
+   Keep `extension.toml`, `extension.wasm` and `debug_adapter_schemas/` directly
+   inside `al-debugger/`. Leave any existing dev-extension link untouched.
+3. Restart Zed and follow [Replay a snapshot](#replay-a-snapshot). The ZIP
+   contains the Zed component. First use still downloads the native tools.
+
 ## Install from source
 
 1. Install [Rust with rustup](https://rustup.rs/) and keep a checkout of this
@@ -12,9 +27,12 @@ keep using its `al` adapter. It already includes the debugger.
    with the parent repository. It needs no grammar submodule.
 2. In Zed, run **zed: install dev extension** and select **extensions/al-debugger**
    inside the checkout. Selecting the repository root installs the full extension.
-3. Add the following entry to your project's `.zed/debug.json` array. Replace
+
+## Replay a snapshot
+
+1. Add the following entry to your project's `.zed/debug.json` array. Replace
    the example path with the absolute path to an existing AL snapshot archive.
-4. Run **debugger: start** and select **Replay AL snapshot**. Replay needs no
+2. Run **debugger: start** and select **Replay AL snapshot**. Replay needs no
    Business Central connection. A launch without `snapshotFileName` can publish
    an app, so keep that field for replay.
 
@@ -43,7 +61,7 @@ Optional compiler settings and the `al.useOfficialDap` override still come from
 
 ## Package checks
 
-The companion is unpublished. Zed's [publishing prerequisites](https://zed.dev/docs/extensions/publishing/prerequisites)
+The companion is not listed in the Zed gallery. Zed's [publishing prerequisites](https://zed.dev/docs/extensions/publishing/prerequisites)
 require a distinct debugger and manual testing in Zed at the proposed commit.
 The [registry packager](https://github.com/zed-industries/extensions/blob/main/src/package-extensions.js)
 can select `extensions/al-debugger` within this repository. Keep its Cargo and

@@ -1,10 +1,13 @@
 codeunit 50101 "Overload Probe"
 {
-    procedure Probe(Value: Variant; Amount: Integer; Price: Decimal)
+    procedure Probe(Value: Variant; Amount: Integer; Other: Integer; Price: Decimal)
     begin
         Pick(true);
         Pair(true, 1);
         Cross(Amount, Amount);
+        Cross(Amount, Other);
+        Cross(1, 300);
+        Cross(Amount + 1, Other);
         Mixed(true);
 
         Pick('valid');
@@ -18,6 +21,9 @@ codeunit 50101 "Overload Probe"
         Message('%1 %2 %3', Amount, Price, Value);
         Promote(Amount);
         Narrow(1, 300);
+        Cross(Amount / 2, Other);
+        Best(Amount, Other);
+        ByRef(Amount, Other);
     end;
 
     local procedure Pick(A: Integer) begin end;
@@ -34,4 +40,9 @@ codeunit 50101 "Overload Probe"
     local procedure Promote(A: BigInteger) begin end;
     local procedure Narrow(A: Integer; B: Byte) begin end;
     local procedure Narrow(A: Byte; B: Integer) begin end;
+    local procedure Best(A: Integer; B: Decimal) begin end;
+    local procedure Best(A: Decimal; B: Integer) begin end;
+    local procedure Best(A: Integer; B: Integer) begin end;
+    local procedure ByRef(var A: Decimal; B: Integer) begin end;
+    local procedure ByRef(A: Integer; B: Decimal) begin end;
 }

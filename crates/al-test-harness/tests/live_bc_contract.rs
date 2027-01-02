@@ -48,18 +48,30 @@ fn timeout_duration() -> AnyResult<Duration> {
 }
 
 fn selected_server_config(project: &Path, name: &str) -> AnyResult<BcServerConfig> {
-    let launch = find_launch_config(project)?
+    let launch = find_launch_config(project)
+        .map_err(|_| failure("invalid launch configuration"))?
         .ok_or_else(|| failure("UNAVAILABLE: project has no AL debug configuration"))?;
-    launch
-        .configs
-        .into_iter()
-        .find(|config| config.name == name)
-        .ok_or_else(|| {
-            failure(format!(
-                "UNAVAILABLE: debug configuration {name:?} was not found"
-            ))
-            .into()
-        })
+    // pick_config returns the first matching name, including duplicates.
+    let mut matches = launch.configs.iter().filter(|config| config.name == name);
+    let selected = matches
+        .next()
+        .ok_or_else(|| failure("UNAVAILABLE: missing launch configuration"))?;
+    if matches.next().is_some() {
+        return Err(failure("UNAVAILABLE: ambiguous launch configuration").into());
+    }
+    // download-symbols has no --config and uses the default launch target.
+    let default = &launch.configs[0];
+    if selected.environment_type != al_bc::launch::EnvironmentType::Sandbox
+        || default.environment_type != selected.environment_type
+        || default.environment_name != selected.environment_name
+        || default.tenant != selected.tenant
+    {
+        return Err(failure(
+            "UNAVAILABLE: require the same Sandbox target for symbols and publish",
+        )
+        .into());
+    }
+    Ok(selected.clone())
 }
 
 fn check_breakpoint_file(project: &Path, configured: &str) -> AnyResult<()> {
@@ -85,6 +97,21 @@ fn check_breakpoint_file(project: &Path, configured: &str) -> AnyResult<()> {
     Ok(())
 }
 
+fn runs_company_test(args: &[&str]) -> bool {
+    (args.first() == Some(&"test-run") && args.contains(&"--live"))
+        || matches!(args, ["test-snapshot", "capture" | "replay", ..])
+}
+
+#[test]
+fn only_live_test_commands_take_the_company() {
+    assert!(runs_company_test(&["test-run", "1", "--live"]));
+    assert!(runs_company_test(&["test-snapshot", "capture"]));
+    assert!(runs_company_test(&["test-snapshot", "replay"]));
+    assert!(!runs_company_test(&["test-snapshot", "validate"]));
+    assert!(!runs_company_test(&["test-run", "1"]));
+    assert!(!runs_company_test(&["download-symbols"]));
+}
+
 /// `al-explorer --json <args> --tenant <tenant>` in the project. Every call
 /// types the tenant GUID, as the CLI requires for any command that may connect.
 fn cli_command(contract: &LiveContract, args: &[&str]) -> AnyResult<Command> {
@@ -99,6 +126,9 @@ fn cli_command(contract: &LiveContract, args: &[&str]) -> AnyResult<Command> {
             contract.timeout_ms.to_string().as_str(),
         ])
         .current_dir(&contract.project);
+    if runs_company_test(args) {
+        command.arg(format!("--company={}", contract.api.name));
+    }
     Ok(command)
 }
 
@@ -152,6 +182,7 @@ struct LiveContract {
     operation_timeout: Duration,
     timeout_ms: u64,
     server: BcServerConfig,
+    api: ApiClient,
 }
 
 impl LiveContract {
@@ -164,7 +195,7 @@ impl LiveContract {
             .ok_or_else(|| failure("UNAVAILABLE: the launch configuration has no tenant").into())
     }
 
-    fn from_env() -> AnyResult<Self> {
+    async fn from_env() -> AnyResult<Self> {
         let project = PathBuf::from(required_env("AL_LIVE_BC_PROJECT")?).canonicalize()?;
         if !project.join("app.json").is_file() {
             return Err(failure("UNAVAILABLE: AL_LIVE_BC_PROJECT has no app.json").into());
@@ -187,10 +218,11 @@ impl LiveContract {
         let timeout_ms = u64::try_from(operation_timeout.as_millis())
             .map_err(|_| failure("live BC timeout does not fit milliseconds"))?;
         check_breakpoint_file(&project, &breakpoint_file)?;
-        let server = selected_server_config(&project, &config_name)?;
+        let mut server = selected_server_config(&project, &config_name)?;
         let tenant = required_env("AL_LIVE_BC_TENANT")?;
         let registry = al_bc::tenant_guard::load_registry(&al_bc::tenant_guard::registry_path())?;
-        al_bc::tenant_guard::require(Some(&tenant), None, server.tenant.as_deref(), &registry)?;
+        al_bc::tenant_guard::require(Some(&tenant), None, server.tenant.as_deref(), &registry)
+            .map_err(|_| failure("UNAVAILABLE: tenant guard refused the live target"))?;
         if server.authentication != AuthMethod::AAD {
             return Err(failure(format!(
                 "UNAVAILABLE: native live profile requires AAD/MicrosoftEntraID; config uses {:?}",
@@ -198,8 +230,8 @@ impl LiveContract {
             ))
             .into());
         }
-        al_bc::http_auth::access_token_from_env()?
-            .ok_or_else(|| failure("UNAVAILABLE: BC_ACCESS_TOKEN or BC_TOKEN is required"))?;
+        let api = ApiClient::resolve(&server, operation_timeout).await?;
+        server.debug_args["startupCompany"] = json!(api.name);
 
         Ok(Self {
             project,
@@ -213,6 +245,7 @@ impl LiveContract {
             operation_timeout,
             timeout_ms,
             server,
+            api,
         })
     }
 }
@@ -310,8 +343,7 @@ const NO_STOP_NOTE: &str = "the session ended before Business Central stopped at
 
 async fn attach_once(contract: &LiveContract) -> AnyResult<()> {
     let end = Instant::now() + contract.operation_timeout;
-    // The company lookup is a web service request too, so it is done before
-    // the debugger waits for the next one.
+    // Warm up before the debugger waits for the next web service request.
     let api = ApiClient::connect(contract).await?;
     let page = api.fixture_url();
 
@@ -812,6 +844,7 @@ fn generated_fixture_preflight_with_bash_env(
         "AL_LIVE_BC_BREAKPOINT_LINE",
         "AL_LIVE_BC_TENANT",
         "AL_LIVE_BC_ENVIRONMENT",
+        "AL_LIVE_BC_COMPANY",
         "AL_LIVE_BC_VERSION",
         "BC_ACCESS_TOKEN",
         "BC_TOKEN",
@@ -933,6 +966,21 @@ fn repository_live_fixture_builds_and_routes_the_exact_test_to_live_bc() -> AnyR
 }
 
 #[test]
+fn company_override_preflight_rejects_blank_and_keeps_names_private() -> AnyResult<()> {
+    let temp = tempfile::tempdir()?;
+    let env = temp.path().join("company.sh");
+    for (value, expected) in [("Private fixture", 0), ("   ", 2), ("Private\nfixture", 2)] {
+        std::fs::write(&env, format!("export AL_LIVE_BC_COMPANY='{value}'\n"))?;
+        let output = generated_fixture_preflight_with_bash_env("demo.onmicrosoft.com", Some(&env))?;
+        assert_eq!(output.status.code(), Some(expected));
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("Private"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn repository_live_fixture_preflight_needs_no_external_project() -> AnyResult<()> {
     let output = generated_fixture_preflight("demo.onmicrosoft.com")?;
     if !output.status.success() {
@@ -1003,21 +1051,23 @@ fn repository_live_fixture_rejects_an_unsafe_tenant_before_network() -> AnyResul
 struct StepReport {
     name: &'static str,
     api: &'static str,
-    result: Result<String, String>,
+    result: Option<Result<String, ()>>,
 }
 
 impl StepReport {
     fn status(&self) -> &'static str {
-        match &self.result {
-            Ok(_) => "PASS",
-            Err(_) => "FAIL",
+        match self.result {
+            Some(Ok(_)) => "PASS",
+            Some(Err(())) => "FAIL",
+            None => "SKIP",
         }
     }
 
-    fn detail(&self) -> String {
+    fn detail(&self) -> &str {
         match &self.result {
-            Ok(detail) => detail.clone(),
-            Err(message) => message.clone(),
+            Some(Ok(detail)) => detail,
+            Some(Err(())) => "operation failed",
+            None => "earlier step failed",
         }
     }
 }
@@ -1040,65 +1090,159 @@ const OUTCOME_TESTS_ID: i32 = 98103;
 const OUTCOME_TESTS_NAME: &str = "Live Outcome Tests";
 const OUTCOME_TESTS_FILE: &str = "src/LiveOutcomeTests.Codeunit.al";
 
-/// Business Central API root for the selected Sandbox, used only to create
-/// server activity for the snapshot and profiling steps.
-fn api_base(contract: &LiveContract) -> AnyResult<String> {
-    let environment =
-        contract.server.environment_name.clone().ok_or_else(|| {
-            failure("UNAVAILABLE: the launch configuration has no environmentName")
-        })?;
+fn api_base(server: &BcServerConfig) -> AnyResult<String> {
+    let environment = server
+        .environment_name
+        .as_deref()
+        .ok_or_else(|| failure("missing environmentName"))?;
+    if let Some(expected) = std::env::var_os("AL_LIVE_BC_ENVIRONMENT") {
+        if expected.to_str() != Some(environment) {
+            return Err(failure("live environment mismatch").into());
+        }
+    }
+    let (tenant, environment) = al_bc::launch::cloud_segments(
+        server
+            .tenant
+            .as_deref()
+            .ok_or_else(|| failure("missing tenant"))?,
+        environment,
+    )
+    .map_err(|_| failure("invalid Sandbox target"))?;
     Ok(format!(
         "https://api.businesscentral.dynamics.com/v2.0/{}/{}/api",
-        contract.tenant()?,
-        environment
+        tenant, environment
     ))
 }
 
-/// GETs on the Sandbox's API in one company.
+// The Automation helpers take the first company. This contract needs a unique
+// name and its canonical ID from the same complete response.
+fn select_company<'a>(
+    requested: Option<&str>,
+    rows: impl IntoIterator<Item = Option<(&'a str, &'a str)>>,
+) -> io::Result<(&'a str, &'a str)> {
+    let target = requested.unwrap_or("CRONUS UK Ltd.").trim();
+    if target.is_empty() || target.chars().any(char::is_control) {
+        return Err(failure("invalid test company setting"));
+    }
+    let mut selected = None;
+    let mut ids = std::collections::HashSet::new();
+    for row in rows {
+        let (name, id) = row.ok_or_else(|| failure("invalid company entry"))?;
+        if name.trim().is_empty()
+            || name.chars().any(char::is_control)
+            || !ids.insert(id.to_ascii_lowercase())
+            || !al_bc::tenant_guard::is_guid(id)
+            || id == "00000000-0000-0000-0000-000000000000"
+        {
+            return Err(failure("invalid company entry"));
+        }
+        if name.eq_ignore_ascii_case(target) && selected.replace((name, id)).is_some() {
+            return Err(failure("ambiguous test company"));
+        }
+    }
+    selected.ok_or_else(|| failure("test company not found"))
+}
+
+#[test]
+fn company_selection_requires_one_canonical_match() {
+    let id = "11111111-1111-1111-1111-111111111111";
+    let other = "22222222-2222-2222-2222-222222222222";
+    let rows = [Some(("Example", id)), Some(("CRONUS UK Ltd.", other))];
+    assert_eq!(
+        select_company(Some(" example "), rows).unwrap(),
+        ("Example", id)
+    );
+    assert_eq!(
+        select_company(None, rows).unwrap(),
+        ("CRONUS UK Ltd.", other)
+    );
+    assert!(select_company(None, [rows[0]]).is_err());
+    assert!(select_company(None, []).is_err());
+    for target in ["missing", " ", "EXAM"] {
+        let error = select_company(Some(target), rows).unwrap_err();
+        assert!(!error.to_string().contains("Example"));
+        assert!(!error.to_string().contains(id));
+    }
+    for bad in [
+        Some(("EXAMPLE", other)),
+        Some(("Unrelated", id)),
+        Some(("Example", "../")),
+        None,
+    ] {
+        assert!(select_company(Some("Example"), [rows[0], bad]).is_err());
+    }
+}
+
 #[derive(Clone)]
 struct ApiClient {
     http: reqwest::Client,
     token: String,
     base: String,
     company: String,
+    name: String,
 }
 
 impl ApiClient {
-    /// Resolve the company and warm up the fixture's pages. These requests are
-    /// web service sessions themselves, so call this before arming a debugger,
-    /// snapshot or profile for the next one.
-    async fn connect(contract: &LiveContract) -> AnyResult<Self> {
-        let mut client = Self {
-            http: reqwest::Client::new(),
-            token: al_bc::http_auth::access_token_from_env()?
-                .ok_or_else(|| failure("UNAVAILABLE: BC_ACCESS_TOKEN or BC_TOKEN is required"))?,
-            base: api_base(contract)?,
-            company: String::new(),
+    async fn resolve(server: &BcServerConfig, timeout: Duration) -> AnyResult<Self> {
+        let configured = match std::env::var("AL_LIVE_BC_COMPANY") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err(failure("invalid AL_LIVE_BC_COMPANY").into()),
         };
-        let companies = client
-            .get(&format!("{}/v2.0/companies", client.base))
-            .send()
-            .await?;
-        if !companies.status().is_success() {
-            return Err(failure(format!(
-                "GET /api/v2.0/companies answered {}",
-                companies.status()
-            ))
-            .into());
+        let startup = server
+            .debug_args
+            .get("startupCompany")
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_str().ok_or_else(|| failure("invalid startupCompany")))
+            .transpose()?
+            .filter(|name| !name.trim().is_empty());
+        let requested = configured.as_deref().or(startup);
+        if requested.is_some_and(|s| s.trim().is_empty() || s.chars().any(char::is_control)) {
+            return Err(failure("invalid test company setting").into());
         }
-        let body: Value = companies.json().await?;
-        client.company = body["value"]
+        let base = api_base(server)?;
+        let token = al_bc::http_auth::access_token_from_env()?
+            .ok_or_else(|| failure("UNAVAILABLE: BC_ACCESS_TOKEN or BC_TOKEN is required"))?;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()?;
+        let response = http
+            .get(format!("{base}/v2.0/companies?$select=id,name"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|_| failure("company lookup failed"))?;
+        if !response.status().is_success() {
+            return Err(failure("company lookup refused").into());
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| failure("invalid company response"))?;
+        if body.get("@odata.nextLink").is_some() {
+            return Err(failure("incomplete company list").into());
+        }
+        let rows = body["value"]
             .as_array()
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|row| row["name"] == "CRONUS UK Ltd.")
-                    .or_else(|| rows.first())
-            })
-            .and_then(|row| row["id"].as_str())
-            .ok_or_else(|| failure("the Sandbox lists no company"))?
-            .to_string();
-        client.warm_up().await?;
-        Ok(client)
+            .ok_or_else(|| failure("missing company list"))?;
+        let (name, id) = select_company(
+            requested,
+            rows.iter()
+                .map(|row| Some((row["name"].as_str()?, row["id"].as_str()?))),
+        )?;
+        Ok(Self {
+            http,
+            token,
+            base,
+            company: id.into(),
+            name: name.into(),
+        })
+    }
+
+    async fn connect(contract: &LiveContract) -> AnyResult<Self> {
+        contract.api.warm_up().await?;
+        Ok(contract.api.clone())
     }
 
     fn get(&self, url: &str) -> reqwest::RequestBuilder {
@@ -1112,7 +1256,7 @@ impl ApiClient {
     /// sampling profile can see.
     fn fixture_url(&self) -> String {
         format!(
-            "{}/alzed/contract/v1.0/companies({})/liveCustomers",
+            "{}/alzed/contract/v1.0/companies({})/liveCustomers?$top=1&$select=id",
             self.base, self.company
         )
     }
@@ -1136,24 +1280,25 @@ impl ApiClient {
             loop {
                 let response = self.get(&url).send().await?;
                 let status = response.status();
-                let body = response.text().await?;
                 if status.is_success() {
+                    let body: Value = response.json().await?;
+                    if !body["value"]
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty())
+                    {
+                        return Err(failure("fixture API baseline requires a row").into());
+                    }
                     break;
                 }
                 let waited = start.elapsed();
                 if status != reqwest::StatusCode::NOT_FOUND || waited > API_READY {
                     return Err(failure(format!(
-                        "GET {url} answered {status} {} s after the step began: {}",
-                        waited.as_secs(),
-                        first_line(&body)
+                        "fixture API answered {status} after {} s",
+                        waited.as_secs()
                     ))
                     .into());
                 }
-                println!(
-                    "the fixture API answered 404 after {} s: {}",
-                    waited.as_secs(),
-                    first_line(&body)
-                );
+                println!("fixture API answered 404 after {} s", waited.as_secs());
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
@@ -1279,7 +1424,7 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
     for attempt in 1..=SNAPSHOT_ATTEMPTS {
         match capture_snapshot(contract, &api, interfere && attempt == 1).await {
             Err(error) if attempt < SNAPSHOT_ATTEMPTS && bound_without_a_stop(&error.to_string()) => {
-                eprintln!("snapshot capture {attempt} ended without a stop, arming again: {error}");
+                eprintln!("snapshot capture {attempt} ended without a stop, arming again");
                 dropped.push(attempt);
             }
             Err(error) => return Err(error),
@@ -1695,7 +1840,7 @@ fn print_summary(reports: &[StepReport]) {
             report.name,
             report.status(),
             report.api,
-            first_line(&report.detail())
+            first_line(report.detail())
         );
     }
 }
@@ -1703,14 +1848,19 @@ fn print_summary(reports: &[StepReport]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit live Business Central inputs; run via make live-bc-contracts"]
 async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
-    let contract = LiveContract::from_env()?;
-    // Every step runs. One failing step does not hide the others, and the test
-    // fails at the end if any step failed.
+    let contract = LiveContract::from_env().await?;
+    // Keep all eight evidence rows, but never run through a failed prerequisite.
+    let mut blocked = false;
     let mut reports = Vec::new();
     macro_rules! step {
         ($name:expr, $api:expr, $run:expr) => {{
-            println!("--- step {} ---", $name);
-            let result = $run.await.map_err(|error| error.to_string());
+            let result = if blocked {
+                None
+            } else {
+                println!("--- step {} ---", $name);
+                Some($run.await.map_err(|_| ()))
+            };
+            blocked = !matches!(result, Some(Ok(_)));
             reports.push(StepReport {
                 name: $name,
                 api: $api,
@@ -1762,7 +1912,7 @@ async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
         .filter(|report| report.status() == "FAIL")
         .map(|report| report.name)
         .collect();
-    if !failed.is_empty() {
+    if blocked {
         return Err(failure(format!("live contract steps failed: {}", failed.join(", "))).into());
     }
     Ok(())
@@ -1773,7 +1923,7 @@ async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit live Business Central inputs"]
 async fn live_bc_dap_attach_repeats() -> AnyResult<()> {
-    let contract = LiveContract::from_env()?;
+    let contract = LiveContract::from_env().await?;
     let runs: usize = std::env::var("AL_LIVE_BC_DAP_RUNS")
         .ok()
         .map(|runs| runs.parse())
@@ -1782,19 +1932,22 @@ async fn live_bc_dap_attach_repeats() -> AnyResult<()> {
     // `symbols`, `publish` or both, comma separated: steps of the contract to
     // run before each attach, as the full contract does.
     let before = std::env::var("AL_LIVE_BC_DAP_BEFORE").unwrap_or_default();
+    if before
+        .split(',')
+        .any(|step| !matches!(step, "" | "symbols" | "publish"))
+    {
+        return Err(failure("unknown attach prerequisite").into());
+    }
     let mut failed = 0;
     for run in 1..=runs {
         for step in before.split(',').filter(|step| !step.is_empty()) {
-            trace_time(&format!("step {step}"));
             let result = match step {
                 "symbols" => step_symbols(&contract),
                 "publish" => step_publish(&contract).await,
-                other => Err(failure(format!("unknown step {other}")).into()),
+                _ => unreachable!("validated before beginning the run"),
             };
-            println!(
-                "run {run} {step}: {:?}",
-                result.map_err(|error| error.to_string())
-            );
+            result.map_err(|_| failure("attach prerequisite failed"))?;
+            println!("run {run} {step}: PASS");
         }
         trace_time("attach step");
         let start = Instant::now();
@@ -1802,9 +1955,9 @@ async fn live_bc_dap_attach_repeats() -> AnyResult<()> {
         let seconds = start.elapsed().as_secs_f64();
         match result {
             Ok(()) => println!("dap attach run {run}: PASS in {seconds:.1} s"),
-            Err(error) => {
+            Err(_) => {
                 failed += 1;
-                println!("dap attach run {run}: FAIL in {seconds:.1} s: {error}");
+                println!("dap attach run {run}: FAIL in {seconds:.1} s");
             }
         }
     }

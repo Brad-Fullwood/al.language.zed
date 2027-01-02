@@ -60,3 +60,30 @@ test("architecture rule values agree with arch-lint", () => {
     const wrong = cases.filter(({ valid, rule }) => validate({ rules: [rule] }) !== valid)
     assert.deepEqual(wrong.map(({ rule }) => rule.description), [])
 })
+
+for (const [adapter, schema] of [
+    ["al", require("../../../debug_adapter_schemas/al.json")],
+    ["al-debugger", require("../../../extensions/al-debugger/debug_adapter_schemas/al-debugger.json")],
+]) {
+    const validate = new Ajv({ strict: false }).compile(schema)
+    const attach = { adapter, label: "Debug", request: "attach" }
+    const capture = { ...attach, snapshot: "capture" }
+
+    test(`${adapter} capture requires a recordable client`, () => {
+        for (const breakOnNext of ["WebClient", "WebServiceClient", "Background", "ClientService"]) {
+            assert.equal(validate({ ...capture, breakOnNext }), true, breakOnNext)
+        }
+        const invalid = [capture, ...["Agent", "Unknown", "", null, 1].map(
+            breakOnNext => ({ ...capture, breakOnNext }),
+        )]
+        assert.deepEqual(invalid.filter(config => validate(config)), [])
+    })
+
+    test(`${adapter} keeps ordinary attach and replay separate from capture`, () => {
+        assert.equal(validate(attach), true)
+        assert.equal(validate({ ...attach, breakOnNext: "Agent" }), true)
+        assert.equal(validate({ ...attach, request: "launch", snapshotFileName: "a.zip" }), true)
+        assert.equal(validate({ ...attach, snapshotFileName: "a.zip" }), false)
+        assert.equal(validate({ ...capture, request: "launch", breakOnNext: "WebClient" }), false)
+    })
+}
