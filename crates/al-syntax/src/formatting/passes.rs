@@ -369,37 +369,36 @@ pub(super) fn apply_brace_style(text: &str, options: &FormatOptions) -> String {
     join_lines(out)
 }
 
-/// Byte offset of a `{` that is the last code on `line`, with only whitespace
-/// and comments after it and other code or a quoted name before it. Braces in
-/// strings, quoted identifiers and comments are not code spans, so they never
-/// match. Also returns whether a block comment is still open at line end.
-fn trailing_brace_pos(line: &str, in_block_comment: bool) -> (Option<usize>, bool) {
+/// Collect split points for the entire trailing run of opening braces. Moving
+/// only the last one exposes another on the next format. Comments stay with
+/// the preceding token, and a brace already first on the line needs no split.
+fn trailing_brace_splits(line: &str, in_block_comment: bool, splits: &mut Vec<usize>) -> bool {
     let mut scanner = crate::lexical::LineScanner::new(line, in_block_comment);
-    // Position of the last token and how many tokens came before it.
-    let mut last: Option<(usize, bool)> = None;
-    let mut before = 0usize;
+    splits.clear();
+    let mut seen_code = false;
     for span in scanner.by_ref() {
         match span.kind {
             crate::lexical::SpanKind::Code => {
                 for (i, c) in span.text.char_indices() {
-                    if !c.is_whitespace() {
-                        before += usize::from(last.is_some());
-                        last = Some((span.start + i, c == '{'));
+                    if c.is_whitespace() {
+                        continue;
                     }
+                    if c == '{' && seen_code {
+                        splits.push(span.start + i);
+                    } else {
+                        splits.clear();
+                    }
+                    seen_code = true;
                 }
             }
             crate::lexical::SpanKind::String => {
-                before += usize::from(last.is_some());
-                last = Some((span.start, false));
+                splits.clear();
+                seen_code = true;
             }
             _ => {}
         }
     }
-    let pos = match last {
-        Some((p, true)) if before > 0 => Some(p),
-        _ => None,
-    };
-    (pos, scanner.ends_in_block_comment())
+    scanner.ends_in_block_comment()
 }
 
 /// `NextLine`: `table 1 T {` becomes `table 1 T` and `{` on the next line. A
@@ -410,19 +409,19 @@ fn split_trailing_braces(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut in_block = false;
     let mut changed = false;
+    let mut splits = Vec::new();
     for line in text.lines() {
         let started_in_block = in_block;
-        let (pos, still_open) = trailing_brace_pos(line, in_block);
-        in_block = still_open;
-        let is_directive = line.trim_start().starts_with('#');
-        match pos {
-            Some(p) if !is_directive && !started_in_block => {
-                out.push(line[..p].trim_end().to_string());
-                out.push(line[p..].to_string());
+        in_block = trailing_brace_splits(line, in_block, &mut splits);
+        let mut start = 0;
+        if !started_in_block && !line.trim_start().starts_with('#') {
+            for &pos in &splits {
+                out.push(line[start..pos].trim_end().to_string());
+                start = pos;
                 changed = true;
             }
-            _ => out.push(line.to_string()),
         }
+        out.push(line[start..].to_string());
     }
     if changed {
         join_lines(out)
@@ -853,6 +852,30 @@ table 50100 Test
             ..Default::default()
         };
         assert_eq!(format_al(NEXT_LINE_INPUT, &opts), NEXT_LINE_MSFMT);
+    }
+
+    #[test]
+    fn brace_style_splits_all_trailing_openers_in_one_pass() {
+        let opts = FormatOptions::default();
+        for (input, expected) in [
+            (
+                "codeunit 50100 \"Alc Contract\" { {\n}\n",
+                "codeunit 50100 \"Alc Contract\"\n{\n    {\n    }\n",
+            ),
+            ("{{{\n", "{\n    {\n        {\n"),
+            (
+                "table 50100 T { /* { */ { // tail\n}\n",
+                "table 50100 T\n{ /* { */\n    { // tail\n    }\n",
+            ),
+            (
+                "table 50100 \"T {{\" {\nfields {\n}\nCaption = '{{';\n}\n",
+                "table 50100 \"T {{\"\n{\n    fields\n    {\n    }\n    Caption = '{{';\n}\n",
+            ),
+        ] {
+            let once = format_al(input, &opts);
+            assert_eq!(once, expected, "input: {input}");
+            assert_eq!(format_al(&once, &opts), once, "input: {input}");
+        }
     }
 
     #[test]
