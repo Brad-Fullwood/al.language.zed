@@ -212,11 +212,21 @@ mod tests {
                 assert!(!valid(command, config.clone()), "{command} {config}");
             }
         }
+        // Capture checks the client after the adapter has resolved the request mode.
+        for config in [
+            json!({ "snapshot": "capture" }),
+            json!({ "snapshot": "capture", "breakOnNext": "Agent" }),
+        ] {
+            assert!(!valid("attach", config.clone()), "attach {config}");
+        }
         for (command, config) in [
             ("launch", json!({})),
             ("attach", json!({})),
             ("launch", json!({ "snapshotFileName": "a.zip" })),
-            ("attach", json!({ "snapshot": "capture" })),
+            (
+                "attach",
+                json!({ "snapshot": "capture", "breakOnNext": "WebClient" }),
+            ),
         ] {
             assert!(valid(command, config.clone()), "{command} {config}");
         }

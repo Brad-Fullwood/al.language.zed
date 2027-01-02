@@ -293,18 +293,24 @@
     },
     {
       "if": {
-        "properties": {
-          "request": {
-            "const": "launch"
-          }
-        }
+        "required": [
+          "snapshot"
+        ]
       },
       "then": {
-        "not": {
-          "required": [
-            "snapshot"
-          ]
-        }
+        "properties": {
+          "request": {
+            "const": "attach"
+          },
+          "breakOnNext": {
+            "not": {
+              "const": "Agent"
+            }
+          }
+        },
+        "required": [
+          "breakOnNext"
+        ]
       }
     }
   ]
