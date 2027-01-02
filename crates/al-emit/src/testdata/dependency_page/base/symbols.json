@@ -1,0 +1,112 @@
+{
+  "RuntimeVersion": "17.0",
+  "Codeunits": [],
+  "Pages": [
+    {
+      "Variables": [
+        {
+          "TypeDefinition": {
+            "Name": "Decimal"
+          },
+          "Name": "Amount"
+        }
+      ],
+      "Controls": [
+        {
+          "Controls": [
+            {
+              "Kind": 1,
+              "Controls": [
+                {
+                  "Kind": 8,
+                  "TypeDefinition": {
+                    "Name": "Decimal"
+                  },
+                  "Properties": [
+                    {
+                      "Name": "Caption",
+                      "Value": "Amount"
+                    },
+                    {
+                      "Name": "SourceExpression",
+                      "Value": "Amount"
+                    }
+                  ],
+                  "Id": 1614869154,
+                  "Name": "MyValue"
+                }
+              ],
+              "TypeDefinition": {
+                "Name": "None"
+              },
+              "Id": 2008957843,
+              "Name": "Details"
+            },
+            {
+              "Kind": 1,
+              "TypeDefinition": {
+                "Name": "None"
+              },
+              "Id": 1776789398,
+              "Name": "OtherGroup"
+            }
+          ],
+          "TypeDefinition": {
+            "Name": "None"
+          },
+          "Id": 657164616,
+          "Name": "Content"
+        }
+      ],
+      "Actions": [
+        {
+          "Actions": [
+            {
+              "Kind": 1,
+              "Actions": [
+                {
+                  "Kind": 2,
+                  "Id": 1229888714,
+                  "Name": "RunNow"
+                },
+                {
+                  "Kind": 2,
+                  "Id": 358002698,
+                  "Name": "RunLater"
+                }
+              ],
+              "Id": 1325353503,
+              "Name": "Operations"
+            }
+          ],
+          "Id": 1732064478,
+          "Name": "Processing"
+        }
+      ],
+      "ReferenceSourceFileName": "Base.al",
+      "Properties": [
+        {
+          "Name": "PageType",
+          "Value": "Card"
+        }
+      ],
+      "Id": 50100,
+      "Name": "RemoteCard"
+    }
+  ],
+  "Reports": [],
+  "XmlPorts": [],
+  "Queries": [],
+  "ControlAddIns": [],
+  "EnumTypes": [],
+  "DotNetPackages": [],
+  "Interfaces": [],
+  "PermissionSets": [],
+  "PermissionSetExtensions": [],
+  "ReportExtensions": [],
+  "InternalsVisibleToModules": [],
+  "AppId": "11111111-1111-4111-8111-111111111111",
+  "Name": "AnchorBase",
+  "Publisher": "Example",
+  "Version": "1.0.0.0"
+}

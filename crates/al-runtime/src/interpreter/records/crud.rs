@@ -282,33 +282,53 @@ pub(crate) fn dispatch_record_method(
             None
         };
 
-        let store = ctx.records.get_mut(&key).expect("store just ensured");
         if lower == "transferfields" {
-            // Sharing temporary tables and mapping unlike table schemas need
-            // different semantics from copying a view of this physical table.
-            let [Value::Record(source)] = values.as_slice() else {
-                return crate::interpreter::unsupported_error(format!(
-                    "{method} with these arguments"
-                ));
+            let (from, init_key) = match values.as_slice() {
+                [Value::Record(from)] => (from, true),
+                [Value::Record(from), Value::Boolean(init)] => (from, *init),
+                _ => {
+                    return crate::interpreter::unsupported_error(format!(
+                        "{method} with these arguments"
+                    ))
+                }
             };
-            if source.temporary
-                || table.temp_owner.is_some()
-                || !source.table_name.eq_ignore_ascii_case(&table.name)
-            {
-                return crate::interpreter::unsupported_error(format!(
-                    "{method} across tables or with temporary records"
-                ));
+            if !from.table_name.eq_ignore_ascii_case(&table.name) {
+                return crate::interpreter::unsupported_error(format!("{method} across tables"));
             }
-            let from = source
+            if from.handle == Some(handle) {
+                return Eval::Normal(Value::Empty);
+            }
+            // Resolve the source buffer like Copy, without sharing its rows or view.
+            let origin = TableRef {
+                name: table.name.clone(),
+                temp_owner: from
+                    .handle
+                    .filter(|_| from.temporary)
+                    .map(|h| super::store::temporary_owner(ctx, h)),
+            };
+            let mut view = ctx
+                .records
+                .get_mut(&key)
+                .expect("store just ensured")
+                .take_view(handle);
+            let empty = RecordView::default();
+            let source_view = from
                 .handle
-                .and_then(|h| store.views.get(&h))
-                .cloned()
-                .unwrap_or_else(|| store.record.new_view());
-            let mut view = store.take_view(handle);
-            view.transfer_fields_from(&from);
-            store.put_view(handle, view);
+                .and_then(|h| ctx.records.get(&origin.key())?.views.get(&h))
+                .unwrap_or(&empty);
+            let preserve: &[FieldNo] = if init_key {
+                &[]
+            } else {
+                ctx.records[&key].record.primary_key_fields()
+            };
+            view.transfer_fields_from(source_view, preserve);
+            ctx.records
+                .get_mut(&key)
+                .expect("store just ensured")
+                .put_view(handle, view);
             return Eval::Normal(Value::Empty);
         }
+        let store = ctx.records.get_mut(&key).expect("store just ensured");
         let mut view = store.take_view(handle);
         let result = run_record_method(
             store,

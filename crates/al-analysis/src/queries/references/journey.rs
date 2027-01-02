@@ -155,10 +155,7 @@ pub fn field_journey_in_scope(
     let (text, tree) = al_source::parsing::get_or_parse(&ws.documents, uri).ok_or(SELECT)?;
     let node = al_syntax::find_node_at_position(&tree, &text, position.into()).ok_or(SELECT)?;
     let mut scope = if let Some(package) = include_package {
-        let spelling = selected_field(&text, node, position)
-            .map(|(_, field, _)| field)
-            .or_else(|| al_syntax::node_text_clean(field_use_name(node, &text)?, text.as_bytes()))
-            .ok_or(SELECT)?;
+        let spelling = selection_name(&text, node, position).ok_or(SELECT)?;
         let mut scope = dependency::Scope::load(&files[uri].0, package)?;
         scope.candidates(&ws, &mut files, &[&spelling])?;
         scope.bases(&ws, &mut files)?;
@@ -516,6 +513,13 @@ pub(crate) fn field_writers(
     };
 
     Some(collect_writers(ws, uri, text, tree, &field, target))
+}
+
+/// Cheap syntax gate for editor actions. Binding still happens in the selected scope.
+pub fn selection_name(text: &str, node: Node<'_>, position: Position) -> Option<String> {
+    selected_field(text, node, position)
+        .map(|(_, field, _)| field)
+        .or_else(|| al_syntax::node_text_clean(field_use_name(node, text)?, text.as_bytes()))
 }
 
 fn field_use_name<'a>(node: Node<'a>, text: &str) -> Option<Node<'a>> {

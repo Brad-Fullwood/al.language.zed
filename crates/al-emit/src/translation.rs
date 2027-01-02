@@ -99,6 +99,8 @@ pub struct TextNode {
     /// The text of a label variable or a report label.
     pub label: Option<LabelText>,
     pub children: Vec<TextNode>,
+    caption_candidate: bool,
+    option_members: Option<String>,
     removed: bool,
     moved: bool,
 }
@@ -112,6 +114,8 @@ impl TextNode {
             properties: Vec::new(),
             label: None,
             children: Vec::new(),
+            caption_candidate: false,
+            option_members: None,
             removed: false,
             moved: false,
         }
@@ -121,8 +125,8 @@ impl TextNode {
         self.properties.is_empty() && self.label.is_none() && self.children.is_empty()
     }
 
-    fn has_caption(&self) -> bool {
-        self.properties.iter().any(|(name, _)| *name == "Caption")
+    fn has_property(&self, property: &str) -> bool {
+        self.properties.iter().any(|(name, _)| *name == property)
     }
 }
 
@@ -186,6 +190,14 @@ enum Section {
 /// Read the texts of the object whose `object_body` is `body`.
 pub(crate) fn extract(body: Node, src: &[u8], kind: ObjectKind, name: &str) -> ObjectTexts {
     let mut root = TextNode::new(MemberKind::Object, name.to_string());
+    root.caption_candidate = matches!(
+        kind,
+        ObjectKind::Table
+            | ObjectKind::Page
+            | ObjectKind::Report
+            | ObjectKind::Query
+            | ObjectKind::XmlPort
+    );
     let mut procedures = Vec::new();
     read_body(body, src, Section::Object(kind), kind, &mut root, 0);
     for (method, declaration) in super::symbol_extract::procedures(body)
@@ -377,13 +389,15 @@ fn read_section(
     if let Some(body) = body {
         read_body(body, src, inner, object, &mut member, depth + 1);
     }
+    // Action areas and separators share MemberKind::Action but have no implicit caption.
+    member.caption_candidate =
+        section == Section::Actions && matches!(keyword.as_str(), "action" | "group");
     push(owner, member);
 }
 
-/// Add `member` when it has texts. A field is kept without any, because alc
-/// writes its name as the caption to translate.
+/// Add `member` when it has texts. Keep implicit caption candidates even without explicit texts.
 fn push(owner: &mut TextNode, member: TextNode) {
-    if member.kind == MemberKind::Field || !member.is_empty() {
+    if member.kind == MemberKind::Field || member.caption_candidate || !member.is_empty() {
         owner.children.push(member);
     }
 }
@@ -395,6 +409,22 @@ fn read_property(assignment: Node, src: &[u8], owner: &mut TextNode) {
     else {
         return;
     };
+    if owner.kind == MemberKind::Field && name.eq_ignore_ascii_case("OptionMembers") {
+        // A list spans multiple value nodes. Reuse the AL type parser for quoted and empty members.
+        let mut cursor = assignment.walk();
+        let mut values = assignment.children_by_field_name("value", &mut cursor);
+        if let Some(first) = values.next() {
+            let last = values.last().unwrap_or(first);
+            let raw =
+                std::str::from_utf8(&src[first.start_byte()..last.end_byte()]).unwrap_or_default();
+            owner.option_members = Some(
+                super::type_text::TypeShape::parse(&format!("Option {raw}"))
+                    .option_members
+                    .join(","),
+            );
+        }
+        return;
+    }
     if name.eq_ignore_ascii_case("ObsoleteState") {
         let state = assignment
             .child_by_field_name("value")
@@ -815,13 +845,23 @@ pub fn generated_translation_xlf(
     app_name: &str,
     locked: bool,
 ) -> Vec<u8> {
+    generated_translation_with_captions(objects, external, app_name, locked, false)
+}
+
+pub(crate) fn generated_translation_with_captions(
+    objects: &[EmitObject],
+    external: &symbol_reference::ExternalSymbols,
+    app_name: &str,
+    locked: bool,
+    generate_captions: bool,
+) -> Vec<u8> {
     let resolver = symbol_reference::merged_resolver(objects, &external.resolver);
     let mut ids = object_ids(objects, &resolver);
     ids.sort_by_cached_key(|ids| walk_order(ids.object));
     let mut units = Vec::new();
     for ids in &ids {
         let root = &ids.object.texts.root;
-        generated_units(ids, None, root, root, &resolver, &mut units);
+        generated_units(ids, None, root, generate_captions, &resolver, &mut units);
     }
     units.retain(|unit| locked || !unit.locked);
     xliff_document(app_name, "en-US", &units)
@@ -831,7 +871,7 @@ fn generated_units(
     ids: &ObjectIds<'_>,
     parent: Option<&TextNode>,
     node: &TextNode,
-    root: &TextNode,
+    generate_captions: bool,
     resolver: &Resolver,
     out: &mut Vec<TransUnit>,
 ) {
@@ -843,7 +883,8 @@ fn generated_units(
         out.push(ids.unit(&path, label, false));
         return;
     }
-    let forced_lock = node.removed || (node.kind == MemberKind::Field && root.removed);
+    let forced_lock =
+        node.removed || (node.kind == MemberKind::Field && ids.object.texts.root.removed);
     let mut units: Vec<TransUnit> = node
         .properties
         .iter()
@@ -856,14 +897,24 @@ fn generated_units(
             PropertyText::Languages(_) => None,
         })
         .collect();
-    if node.kind == MemberKind::Field && !node.has_caption() {
+    let mut implicit = |property: &'static str, text: &str| {
         let mut path = path.clone();
-        path.push(("Property", "Caption"));
+        path.push(("Property", property));
         let label = LabelText {
-            text: node.name.clone(),
+            text: text.to_string(),
             ..Default::default()
         };
         units.push(ids.unit(&path, &label, forced_lock));
+    };
+    if (node.kind == MemberKind::Field || (generate_captions && node.caption_candidate))
+        && !node.has_property("Caption")
+    {
+        implicit("Caption", &node.name);
+    }
+    if generate_captions && !node.has_property("OptionCaption") {
+        if let Some(members) = &node.option_members {
+            implicit("OptionCaption", members);
+        }
     }
     units.sort_by_cached_key(|unit| trans_unit_order_key(&unit.id));
     out.append(&mut units);
@@ -883,7 +934,7 @@ fn generated_units(
         return;
     }
     for child in ordered(&node.children) {
-        generated_units(ids, Some(node), child, root, resolver, out);
+        generated_units(ids, Some(node), child, generate_captions, resolver, out);
     }
 }
 

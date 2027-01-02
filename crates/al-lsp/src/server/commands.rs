@@ -751,10 +751,7 @@ pub(super) async fn show_report(
     let file = uri
         .to_file_path()
         .map_err(|()| format!("al.showReport needs a local file, got {uri}"))?;
-    let args = report_arguments(report, object, &file)
-        .ok_or_else(|| format!("unknown report '{report}'"))?;
 
-    let explorer = super::lsp::resolve_explorer_binary()?;
     let cwd = match server.workspace.project.read().await.as_ref() {
         Some(project) => project.root.clone(),
         None => file
@@ -762,6 +759,16 @@ pub(super) async fn show_report(
             .map(std::path::Path::to_path_buf)
             .unwrap_or_default(),
     };
+    let (args, name) = if report == "field-journey" {
+        let args = super::field_journey::arguments(&server.workspace, arguments).await?;
+        let name = report_file_name(report, &short_hash(&arg.to_string()));
+        (args, name)
+    } else {
+        let args = report_arguments(report, object, &file)
+            .ok_or_else(|| format!("unknown report '{report}'"))?;
+        (args, report_file_name(report, object))
+    };
+    let explorer = super::lsp::resolve_explorer_binary()?;
     let child = report_command(&explorer, &args, &cwd)
         .spawn()
         .map_err(|error| format!("cannot run {}: {error}", explorer.display()))?;
@@ -772,7 +779,7 @@ pub(super) async fn show_report(
     text.push_str(&String::from_utf8_lossy(&output.stdout));
     text.push_str(&String::from_utf8_lossy(&output.stderr));
 
-    open_report(&server.client, &report_file_name(report, object), &text).await
+    open_report(&server.client, &name, &text).await
 }
 
 /// `al.doctor`: the setup checks, run in this process so they also work before

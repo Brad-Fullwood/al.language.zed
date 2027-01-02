@@ -183,11 +183,12 @@ fn translation_files(
     if has("TRANSLATIONFILE") && !has("EXCLUDEGENERATEDTRANSLATIONS") {
         files.push((
             format!("Translations/{}", encode_entry_path(&generated_name)),
-            translation::generated_translation_xlf(
+            translation::generated_translation_with_captions(
                 objects,
                 external,
                 &manifest.app.name,
                 has("GENERATELOCKEDTRANSLATIONS"),
+                has("GENERATECAPTIONS"),
             ),
         ));
     }
