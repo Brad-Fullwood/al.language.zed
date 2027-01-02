@@ -174,7 +174,8 @@ fn visit_occurrences<E: From<WorkspaceStateError>>(
         };
         (key, event)
     } else {
-        let Some(key) = super::binding::cursor_decl_loc(workspace, uri, cursor.position, node)?
+        let Some(key) =
+            super::binding::cursor_decl_loc(workspace, uri, cursor.position, node, &text)?
         else {
             return Ok(());
         };

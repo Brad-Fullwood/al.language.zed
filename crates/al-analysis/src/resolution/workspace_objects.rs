@@ -123,6 +123,17 @@ pub(crate) fn ambiguous_receiver_source(
         return false;
     };
     let targets = receiver_targets(workspace, Some(uri), subtype, &ty.type_name);
+    ambiguous_sources(workspace, &targets)
+}
+
+/// Property filters require a single destination, including when one
+/// source file declares the same object twice or packages overlap.
+pub(super) fn unique_receiver(workspace: &Workspace, uri: &Url, name: &str, kind: &str) -> bool {
+    let targets = receiver_targets(workspace, Some(uri), name, kind);
+    targets.len() == 1 && !ambiguous_sources(workspace, &targets)
+}
+
+fn ambiguous_sources(workspace: &Workspace, targets: &[ObjectTarget]) -> bool {
     let mut sources = targets.iter().filter_map(ObjectTarget::source);
     let Some((path, info)) = sources.next() else {
         return false;

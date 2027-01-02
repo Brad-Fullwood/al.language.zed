@@ -151,7 +151,7 @@ fn check_file(
         let site: Position = al_syntax::ts_range_to_syntax(&range, text.as_bytes())
             .start
             .into();
-        if super::binding::cursor_decl_loc(workspace, uri, site, node)?.is_some() {
+        if super::binding::cursor_decl_loc(workspace, uri, site, node, text)?.is_some() {
             continue;
         }
         // Recovery can detach the whole var section from its procedure.

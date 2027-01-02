@@ -51,7 +51,7 @@ pub fn prepare_rename_checked(
         return Ok(None);
     }
     let range: Range = al_syntax::ts_range_to_syntax(&node.range(), text.as_bytes()).into();
-    let Some(decl) = binding::cursor_decl_loc(workspace, uri, range.start, node)? else {
+    let Some(decl) = binding::cursor_decl_loc(workspace, uri, range.start, node, &text)? else {
         return Ok(None);
     };
     if !declared_in_workspace_source(workspace, &decl) {
@@ -204,7 +204,8 @@ fn rename_edits(
     let mut changes: Vec<(Url, Vec<TextEdit>)> = Vec::new();
     let source_bytes = text.as_bytes();
     let at = al_syntax::ts_range_to_syntax(&node.range(), source_bytes).start;
-    let Some(cursor_decl) = binding::cursor_decl_loc(workspace, uri, at.into(), node)? else {
+    let Some(cursor_decl) = binding::cursor_decl_loc(workspace, uri, at.into(), node, &text)?
+    else {
         return Ok(None);
     };
 

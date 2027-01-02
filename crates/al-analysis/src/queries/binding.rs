@@ -126,11 +126,13 @@ pub(super) fn cursor_decl_loc(
     uri: &Url,
     pos: Position,
     node: tree_sitter::Node<'_>,
+    text: &str,
 ) -> Result<Option<BindKey>, WorkspaceStateError> {
     use al_syntax::binding::{is_call, is_member_access, is_name_node, outermost_name};
     let name = outermost_name(node);
     if is_name_node(name)
-        && (is_member_access(name)
+        && (crate::resolution::property_fields::owner(name, text.as_bytes()).is_some()
+            || is_member_access(name)
             || is_call(name)
             || crate::resolution::calls::is_recovered_call(name)
             || name.parent().is_some_and(|parent| {
@@ -213,7 +215,14 @@ impl DeclLocCache {
         let name = node.map(al_syntax::binding::outermost_name);
         let key = (
             uri.to_string(),
-            enclosing_declaration_start(node),
+            if node
+                .and_then(|n| crate::resolution::property_fields::owner(n, text.as_bytes()))
+                .is_some()
+            {
+                reference.start_byte
+            } else {
+                enclosing_declaration_start(node)
+            },
             node.map(occurrence_role).unwrap_or_default(),
             name.and_then(|name| crate::resolution::access_path::member_receiver(name, text))
                 .map(IdentifierText::identifier_key)
