@@ -133,7 +133,7 @@ pub(super) fn unique_receiver(workspace: &Workspace, uri: &Url, name: &str, kind
     targets.len() == 1 && !ambiguous_sources(workspace, &targets)
 }
 
-fn ambiguous_sources(workspace: &Workspace, targets: &[ObjectTarget]) -> bool {
+pub(super) fn ambiguous_sources(workspace: &Workspace, targets: &[ObjectTarget]) -> bool {
     let mut sources = targets.iter().filter_map(ObjectTarget::source);
     let Some((path, info)) = sources.next() else {
         return false;

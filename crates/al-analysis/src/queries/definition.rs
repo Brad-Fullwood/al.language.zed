@@ -232,6 +232,11 @@ pub(super) fn definition_at<'tree>(
         return Ok(None);
     };
     let clean_name = clean_name.as_str();
+    if let Some(site) = resolution::page_actions::site(node, source) {
+        return Ok(site
+            .resolve(workspace, uri, text, clean_name)
+            .map(|location| vec![location]));
+    }
     if resolution::calls::is_recovered_call(node) {
         return Ok(None);
     }
