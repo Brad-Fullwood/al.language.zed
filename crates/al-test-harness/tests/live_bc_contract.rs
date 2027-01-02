@@ -1,11 +1,13 @@
 //! Strict, environment-gated Business Central integration contract.
 //!
-//! This test is ignored in the self-contained suite and is run only by
-//! `make live-bc-contracts`. Missing inputs are not a pass: the Make target
+//! Live tests are ignored by default. Use scripts/live-bc-contracts.sh
+//! for the full or read-only profile. Missing inputs are not a pass: the Make target
 //! exits 2 before Cargo starts, and a direct ignored run reports UNAVAILABLE.
 
 #[path = "support/dap_client.rs"]
 mod dap_client;
+#[path = "support/read_only_contract.rs"]
+mod read_only_contract;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1292,19 +1294,13 @@ impl ApiClient {
     /// The fixture's API page, whose AL code a debugger, a snappoint and a
     /// sampling profile can see.
     fn fixture_url(&self) -> String {
-        format!(
-            "{}/alzed/contract/v1.0/companies({})/liveCustomers?$top=1&$select=id",
-            self.base, self.company
-        )
+        read_only_contract::customer_url(&self.base, &self.company)
     }
 
     /// `rows` rows of the fixture's work page. Each row runs a loop of about
     /// 2 ms, so this sets how long one request takes.
     fn work_url(&self, rows: u32) -> String {
-        format!(
-            "{}/alzed/contract/v1.0/companies({})/liveWork?$top={rows}",
-            self.base, self.company
-        )
+        read_only_contract::work_url(&self.base, &self.company, rows)
     }
 
     /// GET each fixture page until it answers. After a publish, the API can
@@ -1319,10 +1315,7 @@ impl ApiClient {
                 let status = response.status();
                 if status.is_success() {
                     let body: Value = response.json().await?;
-                    if !body["value"]
-                        .as_array()
-                        .is_some_and(|rows| !rows.is_empty())
-                    {
+                    if read_only_contract::fixture_rows(&body).is_none() {
                         return Err(failure("fixture API baseline requires a row").into());
                     }
                     break;
@@ -1832,6 +1825,27 @@ fn print_summary(reports: &[StepReport]) {
             first_line(report.detail())
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires explicit live inputs and an installed fixture; use --read-only"]
+async fn live_bc_read_only_contract() -> AnyResult<()> {
+    let api = LiveContract::from_env()
+        .await
+        .map_err(|_| failure("UNAVAILABLE: live target or company resolution failed"))?
+        .api;
+    read_only_contract::check(&api.base, &api.company, &api.name, |url| {
+        let request = api.get(&url);
+        async move {
+            let response = request.send().await.ok()?;
+            if response.status() != reqwest::StatusCode::OK {
+                return None;
+            }
+            response.json().await.ok()
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

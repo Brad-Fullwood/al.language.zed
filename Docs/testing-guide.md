@@ -285,7 +285,21 @@ replay use the returned name. Publication affects the whole environment.
 A successful upload and a responding API cannot prove who owns an existing
 app. Verify the fixture app ID and publisher in the Sandbox before running.
 
-The summary reports eight named steps. The first failure fails the run and
+When you cannot reserve an exclusive debug account, use the same inputs with
+`bash scripts/live-bc-contracts.sh --read-only`. This runs the ignored
+`live_bc_read_only_contract` test against the guarded Sandbox. Unlike local
+preflight, it resolves the company live, checks the returned ID and name again
+by ID, then requests one row each from `liveCustomers` and `liveWork` for that
+company. The fixture must already be installed and the company needs a customer.
+A missing page fails immediately. There is no publish fallback.
+
+This subset excludes symbol download and publish to avoid package writes and
+installation. It excludes DAP attach, live tests, debugging and snapshots of
+live tests, snapshot debugging and profiling to avoid running jobs or opening
+debug sessions. Its result covers only the reads and cannot count as full
+release evidence.
+
+The full summary reports eight named steps. The first failure fails the run and
 all subsequent steps are marked SKIP. Every `al-explorer` call the test makes
 carries `--tenant`. A custom project needs the same pieces as the fixture: a
 test codeunit with the supplied breakpoint, codeunit 98103 from the fixture
@@ -339,9 +353,9 @@ two can be read side by side.
    `profile start`, one GET for 4000 rows of the work page (repeated up to 5 times
    while the status stays `Initialized`), `profile stop`, `profile analyze`. The profile must hold
    measured time for `OnAfterGetRecord` of the fixture page 98102, and its
-   totals must fit in the recording. When the check fails, the zip
-   and the profile are copied to a directory under the system temporary
-   directory, which the failure names.
+   totals must fit in the recording. Failed checks leave files under
+   normal project cleanup. The harness keeps no separate temporary copies
+   of the zip or profile.
 8. **symbol download** (`GET dev/packages`): `download-symbols --source server`
    downloads packages and leaves `.app` files in `.alpackages`.
 

@@ -62,7 +62,7 @@ summarise_steps() {
 
 # Reads a contract test output on stdin and prints it with the count. Used by
 # scripts/test-release-scripts.sh.
-if [[ "${1:-}" == "--summarise-steps" ]]; then
+if [[ $# -eq 1 && "$1" == "--summarise-steps" ]]; then
     summarise_steps
     exit
 fi
@@ -200,8 +200,27 @@ fi
 
 export AL_LIVE_BC_PROJECT="$live_project"
 
-if [[ "${1:-}" == "--preflight-only" ]]; then
+if [[ $# -eq 1 && "$1" == "--preflight-only" ]]; then
     echo "Live BC contract preflight passed; company lookup and live operations were not run."
+    exit 0
+fi
+if [[ $# -eq 1 && "$1" == "--read-only" ]]; then
+    echo "Live BC read-only subset. Requires the installed fixture."
+    echo "Excluded publish and symbol download (no installation or package writes)."
+    echo "Excluded DAP attach, live test run, DAP from live test, live test snapshots, snapshot debugging and profiling (no test jobs or debug sessions)."
+    # A stale selector runs zero tests successfully. Require the exact test
+    # and its success, independently of the eight-step release summary.
+    if ! cargo test -p al-test-harness --test live_bc_contract \
+        live_bc_read_only_contract -- --exact --ignored --format pretty --test-threads=1 |
+        awk '
+            /^running [0-9]+ tests?$/ { runs++; count += $2 }
+            /^test live_bc_read_only_contract \.\.\. ok$/ { passed++ }
+            END { exit !(runs == 1 && count == 1 && passed == 1) }
+        '; then
+        echo "Read-only contract failed or incomplete. Check target, company and installed fixture. No publish attempted." >&2
+        exit 1
+    fi
+    echo "PASS read-only: company metadata, liveCustomers, liveWork"
     exit 0
 fi
 [[ $# -eq 0 ]] || unavailable "unknown argument"
