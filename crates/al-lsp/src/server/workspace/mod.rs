@@ -20,9 +20,11 @@ use super::{diagnostics, AlServer, WorkspaceInitState};
 /// Initialization state that belongs to one server, not to the process.
 #[derive(Debug, Default)]
 pub(crate) struct InitControls {
-    /// Fixed at initialize. Only source navigation spans explicit workspace
+    /// Fixed at initialize. Source navigation spans explicit workspace
     /// folders; project discovery, settings and commands still use root_uri.
     pub(crate) source_folders: std::sync::OnceLock<Arc<[PathBuf]>>,
+    /// File identities observed before staging the published primary index.
+    pub(crate) primary_packages: std::sync::Mutex<Option<(u64, PackageFiles)>>,
     /// True while a settings prompt is open. One prompt at a time per server.
     pub(crate) settings_prompt_open: Arc<AtomicBool>,
     /// A reindex can replace the caller while the editor still shows its
@@ -53,6 +55,18 @@ pub(crate) struct InitControls {
 }
 
 impl InitControls {
+    pub(crate) fn record_primary_packages(
+        &self,
+        workspace: &Workspace,
+        files: Option<PackageFiles>,
+    ) {
+        *self
+            .primary_packages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            files.map(|files| (workspace.package_revision(), files));
+    }
+
     /// Wait outside the generation lock. A project-file notification can
     /// publish twice, first the command manifest, then the source settings.
     /// Never spend the retry between those two publications.
@@ -164,7 +178,23 @@ fn session_cancelled(session: &Option<LspSessionState>) -> bool {
     session.as_ref().is_some_and(LspSessionState::is_cancelled)
 }
 
+// Manifest identity alone cannot distinguish separate builds of the same app.
+pub(crate) type PackageFiles = Vec<(PathBuf, al_source::file_index::FileMetadata)>;
+
+pub(crate) fn package_files(paths: &[PathBuf]) -> Option<PackageFiles> {
+    paths
+        .iter()
+        .map(|path| {
+            Some((
+                path.canonicalize().ok()?,
+                al_source::file_index::FileMetadata::read(path)?,
+            ))
+        })
+        .collect()
+}
+
 struct StagedIndexes {
+    package_files: Option<PackageFiles>,
     staged_files: al_source::file_index::FileIndex,
     staged_symbols: al_symbols::SymbolIndex,
     loaded_packages: Vec<al_symbols::model::SymbolPackage>,
@@ -206,7 +236,7 @@ async fn stage_project_indexes(
         }
         let staged = al_source::file_index::FileIndex::new();
         let pool = al_symbols::index_pool::index_pool();
-        // Discovery picks one project for commands and packages. When the
+        // Discovery picks the command project and its initial packages. When the
         // editor opened its parent, source navigation spans the sibling apps.
         let scan = if let Some(folders) = folders {
             staged.scan_folders_in(&folders, pool.as_deref())
@@ -277,26 +307,28 @@ async fn stage_project_indexes(
     let build_lock = controls.index_build.clone().lock_owned().await;
     // One unreadable `.app` (an interrupted download) skips that
     // package only, as the daemon's start does in al-workspace.
-    let (staged_symbols, loaded_packages, failures) = match tokio::task::spawn_blocking(move || {
-        let _build_lock = build_lock;
-        let staged = al_symbols::SymbolIndex::new();
-        let cache = al_symbols::cache::SymbolCache::default_location();
-        let (loaded, failures) = staged.load_packages_cached_lenient(&package_paths, &cache);
-        staged.load_runtime_enums();
-        (staged, loaded, failures)
-    })
-    .await
-    {
-        Ok(staged) => staged,
-        Err(error) => {
-            let message = format!("AL workspace package-index worker failed: {error}");
-            tracing::error!(%error, "AL workspace package-index worker failed");
-            client
-                .show_message(MessageType::ERROR, message.clone())
-                .await;
-            return Err(WorkspaceInitError(message));
-        }
-    };
+    let (staged_symbols, loaded_packages, failures, package_files) =
+        match tokio::task::spawn_blocking(move || {
+            let _build_lock = build_lock;
+            let staged = al_symbols::SymbolIndex::new();
+            let cache = al_symbols::cache::SymbolCache::default_location();
+            let files = package_files(&package_paths);
+            let (loaded, failures) = staged.load_packages_cached_lenient(&package_paths, &cache);
+            staged.load_runtime_enums();
+            (staged, loaded, failures, files)
+        })
+        .await
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                let message = format!("AL workspace package-index worker failed: {error}");
+                tracing::error!(%error, "AL workspace package-index worker failed");
+                client
+                    .show_message(MessageType::ERROR, message.clone())
+                    .await;
+                return Err(WorkspaceInitError(message));
+            }
+        };
     show_package_load_failures(client, &failures).await;
     if session_cancelled(session) {
         return Ok(None);
@@ -309,6 +341,7 @@ async fn stage_project_indexes(
         );
     }
     Ok(Some(StagedIndexes {
+        package_files,
         staged_files,
         staged_symbols,
         loaded_packages,
@@ -675,6 +708,7 @@ async fn stage_workspace_indexes(
             Ok(Some((
                 None,
                 StagedIndexes {
+                    package_files: None,
                     staged_files,
                     staged_symbols,
                     loaded_packages: Vec::new(),
@@ -785,7 +819,7 @@ async fn download_missing_symbols(
     if session_cancelled(session) || batch.paths.is_empty() {
         return false;
     }
-    match refresh_current_symbol_generation(workspace).await {
+    match refresh_current_symbol_generation(workspace, controls).await {
         Ok((loaded, total_symbols, failures)) => {
             show_package_load_failures(client, &failures).await;
             info!(
@@ -892,6 +926,7 @@ async fn publish_complete_generation(
         return None;
     }
     let StagedIndexes {
+        package_files,
         staged_files,
         staged_symbols,
         loaded_packages,
@@ -926,6 +961,7 @@ async fn publish_complete_generation(
     *published_project = project;
     set_package_info(workspace, &loaded_packages, failures);
     finish_index_publication(workspace);
+    controls.record_primary_packages(workspace, package_files);
     controls.rediscovery_pending.store(false, Ordering::Release);
     Some(loaded_packages)
 }
@@ -969,6 +1005,7 @@ pub(crate) async fn show_package_load_failures(
 /// count, the symbol count and the packages that could not be read.
 pub(crate) async fn refresh_current_symbol_generation(
     workspace: &Workspace,
+    controls: &InitControls,
 ) -> Result<(usize, usize, Vec<al_symbols::PackageLoadFailure>), String> {
     loop {
         let generation = workspace.generation_lock.read().await;
@@ -991,16 +1028,17 @@ pub(crate) async fn refresh_current_symbol_generation(
             project
                 .apply_symbol_settings(&config)
                 .map_err(|error| error.to_string())?;
+            let files = package_files(&project.packages);
             let symbols = al_symbols::SymbolIndex::new();
             let cache = al_symbols::cache::SymbolCache::default_location();
             let (loaded, failures) =
                 symbols.load_packages_cached_lenient(&project.packages, &cache);
             symbols.load_runtime_enums();
-            Ok::<_, String>((project, symbols, loaded, failures))
+            Ok::<_, String>((project, symbols, loaded, failures, files))
         })
         .await;
 
-        let (mut project, symbols, loaded, failures) = match staged {
+        let (mut project, symbols, loaded, failures, files) = match staged {
             Ok(Ok(staged)) => staged,
             Ok(Err(error)) => return Err(error),
             Err(error) => return Err(format!("package-index worker failed: {error}")),
@@ -1019,6 +1057,7 @@ pub(crate) async fn refresh_current_symbol_generation(
         *published_project = Some(project);
         set_package_info(workspace, &loaded, failures.clone());
         finish_index_publication(workspace);
+        controls.record_primary_packages(workspace, files);
         let counts = (loaded.len(), workspace.symbols.len(), failures);
         drop(publication);
         return Ok(counts);
@@ -1867,8 +1906,11 @@ pub(crate) async fn download_symbols_command(
         return;
     }
 
-    let (loaded_count, symbol_count) = match refresh_current_symbol_generation(&server.workspace)
-        .await
+    let (loaded_count, symbol_count) = match refresh_current_symbol_generation(
+        &server.workspace,
+        &server.init_controls,
+    )
+    .await
     {
         Ok((loaded, symbols, failures)) => {
             show_package_load_failures(&server.client, &failures).await;

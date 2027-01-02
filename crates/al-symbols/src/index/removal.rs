@@ -189,6 +189,8 @@ impl SymbolIndex {
                 .remove_if(&(Arc::as_ptr(arc) as usize), |_, indexed| indexed == seq);
         }
 
+        self.virtual_owners
+            .retain(|_, seq| self.all.contains_key(seq));
         Self::retain_arcs_not_in(&self.by_name, &ptrs);
         Self::retain_arcs_not_in(&self.by_kind_id, &ptrs);
         Self::retain_arcs_not_in(&self.by_kind, &ptrs);
@@ -308,6 +310,7 @@ mod tests {
             AppPathRecord {
                 name_key: "drop".into(),
                 path: "/tmp/drop.app".into(),
+                archive: None,
             },
         );
         index.cache_source_path(

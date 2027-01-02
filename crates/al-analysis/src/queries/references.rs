@@ -4,6 +4,7 @@ pub(super) mod package;
 pub use package::{references_including_package, PackageReferenceError};
 
 use al_syntax::IdentifierText;
+use std::sync::Arc;
 use url::Url;
 
 use super::definition::SubscriberTarget;
@@ -21,7 +22,26 @@ pub fn references(
         uri,
         position,
         include_declaration,
-        true,
+        SearchScope::Workspace { scope_locals: true },
+        al_project::cancel::cancelled,
+    )
+}
+
+/// The caller supplies the cursor's view and resolves each candidate after
+/// the identifier prefilter. All views share the same source index.
+pub fn references_in_projects(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    include_declaration: bool,
+    mut candidate: impl FnMut(&Url) -> Arc<Workspace>,
+) -> Result<Vec<Location>, WorkspaceStateError> {
+    references_with(
+        workspace,
+        uri,
+        position,
+        include_declaration,
+        SearchScope::Projects(&mut candidate),
         al_project::cancel::cancelled,
     )
 }
@@ -33,7 +53,7 @@ fn references_with(
     uri: &Url,
     position: Position,
     include_declaration: bool,
-    scope_locals: bool,
+    scope: SearchScope<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Location>, WorkspaceStateError> {
     let mut locations = Vec::new();
@@ -41,7 +61,7 @@ fn references_with(
         workspace,
         uri,
         position,
-        SearchScope::Workspace { scope_locals },
+        scope,
         cancelled,
         workspace_only,
         |site| {
@@ -99,7 +119,8 @@ pub fn document_highlights(
     Ok(highlights)
 }
 
-enum SearchScope {
+enum SearchScope<'a> {
+    Projects(&'a mut dyn FnMut(&Url) -> Arc<Workspace>),
     Document,
     Workspace { scope_locals: bool },
 }
@@ -125,7 +146,7 @@ fn visit_occurrences<E: From<WorkspaceStateError>>(
     workspace: &Workspace,
     uri: &Url,
     position: Position,
-    scope: SearchScope,
+    mut scope: SearchScope<'_>,
     cancelled: impl Fn() -> bool,
     additional_files: impl FnOnce(&str, &mut FileVisitor<'_>) -> Result<(), E>,
     mut emit: impl FnMut(BoundOccurrence<'_>),
@@ -216,11 +237,19 @@ fn visit_occurrences<E: From<WorkspaceStateError>>(
     } else {
         super::binding::duplicate_member_keys(workspace, &cursor_decl)
     };
+    let origin = &workspace.symbols;
+    let mut copies = std::collections::HashMap::new();
+    let document_only = matches!(scope, SearchScope::Document);
     let mut collect_from = |file_uri: &Url,
                             ftext: &str,
                             ftree: &tree_sitter::Tree|
      -> Result<(), WorkspaceStateError> {
         super::pass_rows::note(workspace, super::pass_rows::Work::References, 1);
+        let view = match &mut scope {
+            SearchScope::Projects(resolve) if file_uri != uri => Some(resolve(file_uri)),
+            _ => None,
+        };
+        let workspace = view.as_deref().unwrap_or(workspace);
         let bytes = ftext.as_bytes();
         let mut visit = |span: tree_sitter::Range, literal: bool| {
             let range: Range = al_syntax::ts_range_to_syntax(&span, bytes).into();
@@ -252,7 +281,23 @@ fn visit_occurrences<E: From<WorkspaceStateError>>(
                     return Ok(());
                 }
                 let decl = binder.bind_in(workspace, file_uri, &mut file, &r)?;
-                if targets.contains(&decl) {
+                // Navigation URIs distinguish physical package copies. Only
+                // relax that part of a binding, never its declaration span.
+                if targets.contains(&decl)
+                    || (view.is_some()
+                        && !Arc::ptr_eq(origin, &workspace.symbols)
+                        && (decl.1, decl.2) == (cursor_decl.1, cursor_decl.2)
+                        && *copies
+                            .entry((Arc::as_ptr(&workspace.symbols), decl.0.clone()))
+                            .or_insert_with(|| {
+                                origin.same_package_declaration(
+                                    &cursor_decl.0,
+                                    &workspace.symbols,
+                                    &decl.0,
+                                    clean_name,
+                                )
+                            }))
+                {
                     visit(r, false);
                 }
             }
@@ -314,7 +359,7 @@ fn visit_occurrences<E: From<WorkspaceStateError>>(
     };
 
     collect_from(uri, &text, &tree)?;
-    if matches!(scope, SearchScope::Document) || local_scope.is_some() {
+    if document_only || local_scope.is_some() {
         return Ok(());
     }
 
@@ -854,7 +899,7 @@ codeunit 50101 Writer {
                     &uri,
                     at,
                     include_declaration,
-                    true,
+                    super::SearchScope::Workspace { scope_locals: true },
                     al_project::cancel::cancelled,
                 )
                 .unwrap();
@@ -864,7 +909,9 @@ codeunit 50101 Writer {
                     &uri,
                     at,
                     include_declaration,
-                    false,
+                    super::SearchScope::Workspace {
+                        scope_locals: false,
+                    },
                     al_project::cancel::cancelled,
                 )
                 .unwrap();
@@ -950,12 +997,19 @@ codeunit 50101 Writer {
         let flag = al_project::cancel::CancelFlag::default();
         let before = pass_work(&ws).references;
         al_project::cancel::run_with(&flag, || {
-            super::references_with(&ws, &uri, at, true, true, || {
-                if pass_work(&ws).references - before == 3 {
-                    flag.cancel();
-                }
-                al_project::cancel::cancelled()
-            })
+            super::references_with(
+                &ws,
+                &uri,
+                at,
+                true,
+                super::SearchScope::Workspace { scope_locals: true },
+                || {
+                    if pass_work(&ws).references - before == 3 {
+                        flag.cancel();
+                    }
+                    al_project::cancel::cancelled()
+                },
+            )
             .unwrap();
         });
         assert!(flag.is_set());

@@ -1142,15 +1142,18 @@ impl<'a> PublisherIndex<'a> {
         kind: ObjectKind,
         target: &SubscriberTarget,
     ) -> Option<std::sync::Arc<al_symbols::SymbolEntry>> {
-        let symbols = &self.workspace.symbols;
-        let entries = match target.id {
-            Some(id) => symbols.get_by_id(kind, id),
-            None => symbols.get_by_name(&target.object),
+        let find = |symbols: &al_symbols::SymbolIndex| {
+            let entries = match target.id {
+                Some(id) => symbols.get_by_id(kind, id),
+                None => symbols.get_by_name(&target.object),
+            };
+            entries.into_iter().find(|entry| {
+                entry.kind == kind
+                    && !al_symbols::source_availability::is_workspace_package(&entry.package)
+            })
         };
-        entries.into_iter().find(|entry| {
-            entry.kind == kind
-                && !al_symbols::source_availability::is_workspace_package(&entry.package)
-        })
+        find(&self.workspace.symbols)
+            .or_else(|| find(self.workspace.older_publisher_symbols()?.as_ref()))
     }
 
     fn dependencies(&self) -> Option<&[DependencyStatus]> {
@@ -1571,6 +1574,25 @@ mod tests {
             subscribers(&ws),
             [event, unknown("NoObject", "absent, 1.0.0.0 is loaded")]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn older_publisher_evidence_is_isolated_and_expires_on_refresh() {
+        let (dir, ws) = extension_project(Some(&publisher_package("1.0.0.0"))).await;
+        assert!(ws.symbols.get_by_name("Vendor Post").is_empty());
+        assert_eq!(subscribers(&ws).len(), 2);
+
+        std::fs::remove_file(dir.path().join(".alpackages").join(PUBLISHER_FILE)).unwrap();
+        al_workspace::refresh_project_files(&ws).await;
+        assert_eq!(
+            subscribers(&ws),
+            ["Live", "NoEvent", "NoObject"].map(|name| unknown(name, "absent"))
+        );
+
+        copy_package(dir.path(), &publisher_package("2.0.0.0"));
+        al_workspace::refresh_project_files(&ws).await;
+        assert_eq!(ws.symbols.get_by_name("Vendor Post").len(), 1);
+        assert_eq!(subscribers(&ws), removed());
     }
 
     #[test]

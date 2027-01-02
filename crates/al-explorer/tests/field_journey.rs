@@ -2035,9 +2035,15 @@ codeunit 70003 Driver {
         dir
     }
 
+    const TOOLS_ID: &str = "00000000-0000-0000-0000-000000000002";
+
     fn install(root: &Path, version: &str, count: usize) {
+        install_with_id(root, TOOLS_ID, version, count);
+    }
+
+    fn install_with_id(root: &Path, id: &str, version: &str, count: usize) {
         let manifest = format!(
-            r#"<Package><App Id="00000000-0000-0000-0000-000000000002" Name="Journey Tools" Publisher="Test" Version="{version}" /></Package>"#
+            r#"<Package><App Id="{id}" Name="Journey Tools" Publisher="Test" Version="{version}" /></Package>"#
         );
         let symbols = r#"{"Tables":[{"Id":70000,"Name":"Ledger"},{"Id":70001,"Name":"Other"}],"Codeunits":[{"Id":70002,"Name":"Writer"},{"Id":70003,"Name":"Driver"}]}"#;
         let mut entries = vec![
@@ -2145,6 +2151,35 @@ codeunit 70003 Driver {
         assert!(out.status.success(), "{out:?}");
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["sites"].as_array().unwrap().len(), 2, "{report}");
+    }
+
+    #[test]
+    fn dependency_scope_counts_only_eligible_versions() {
+        let dir = fixture();
+        let root = dir.path();
+        install_with_id(
+            root,
+            "00000000-0000-0000-0000-000000000003",
+            "99.0.0.0",
+            SOURCES.len(),
+        );
+        install(root, "0.9.0.0", SOURCES.len());
+        install(root, "1.2.0.0", SOURCES.len());
+
+        let project = al_project::project::find_project(root).unwrap();
+        assert_eq!(
+            project.packages,
+            [root.join(".alpackages/tools-1.2.0.0.app")]
+        );
+        let out = journey_in(
+            root,
+            &["Client.al", "4", "13"],
+            &["--include-package", "Journey Tools", "--json"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["package"]["app_id"], TOOLS_ID);
+        assert_eq!(report["package"]["version"], "1.2.0.0");
     }
 
     #[test]

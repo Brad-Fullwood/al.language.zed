@@ -1,6 +1,6 @@
 use tower_lsp::lsp_types::*;
 
-use super::AlServer;
+use al_workspace::Workspace;
 
 /// Whether an insert text uses LSP snippet syntax (`$0`, `$1`, `${1:name}`).
 ///
@@ -114,16 +114,15 @@ fn takes_no_arguments(label: &str, detail: &str) -> bool {
 }
 
 pub(crate) async fn handle_completion(
-    server: &AlServer,
+    workspace: &Workspace,
     uri: &Url,
     position: Position,
 ) -> Result<Option<CompletionResponse>, String> {
     let core_pos = position.into();
-    let text = server.workspace.documents.get_text_arc(uri);
-    let entries =
-        al_analysis::queries::completions::completions_full(&server.workspace, uri, core_pos)
-            .await
-            .map_err(|error| error.to_string())?;
+    let text = workspace.documents.get_text_arc(uri);
+    let entries = al_analysis::queries::completions::completions_full(workspace, uri, core_pos)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(response(
         text.as_deref().map(String::as_str),
         position,

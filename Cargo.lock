@@ -249,6 +249,7 @@ version = "0.1.0"
 dependencies = [
  "al-bc",
  "al-semantic",
+ "al-symbols",
  "al-syntax",
  "al-types",
  "libc",

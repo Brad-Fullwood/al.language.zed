@@ -440,20 +440,20 @@ pub(crate) type BridgeFactory =
 /// the tokio executor.
 pub struct Workspace {
     /// Open document management with rope-based text and parse tree caching.
-    pub documents: DocumentStore,
+    pub documents: Arc<DocumentStore>,
     /// Symbol index for .alpackages and workspace objects.
     pub symbols: Arc<SymbolIndex>,
-    pub toolchain: RwLock<Option<AlToolchain>>,
+    pub toolchain: Arc<RwLock<Option<AlToolchain>>>,
     /// Discovered AL project (app.json manifest, packages).
     pub project: RwLock<Option<AlProject>>,
     /// What [`refresh_project_files`] last read into `project` and the
     /// symbol index. The lock also makes refreshes run one at a time.
     project_file_stamps: tokio::sync::Mutex<ProjectFileStamps>,
     /// .NET semantic bridge for CodeAnalysis features.
-    pub semantic: RwLock<Option<al_semantic::SemanticBridge>>,
+    pub semantic: Arc<RwLock<Option<al_semantic::SemanticBridge>>>,
     /// Serializes lazy initialization and restart so concurrent requests cannot
     /// initialize multiple in-process CLR bridge generations.
-    semantic_lifecycle_lock: tokio::sync::Mutex<()>,
+    semantic_lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     pub file_index: Arc<FileIndex>,
     /// The directory the daemon was started for, which its per-request refresh
     /// scans when the workspace has no app.json project.
@@ -487,21 +487,22 @@ pub struct Workspace {
     /// Merged workspace configuration (settings from client + project defaults).
     pub config: RwLock<AlConfig>,
     /// Builtins loaded once at init, read-only afterward.
-    pub builtins: std::sync::RwLock<Arc<Vec<BuiltinType>>>,
+    pub builtins: Arc<std::sync::RwLock<Arc<Vec<BuiltinType>>>>,
     /// The compiler's error codes by code, for the `errorCodes` method.
     pub error_codes: DashMap<String, al_semantic::ErrorCodeInfo>,
     /// Number of times the semantic bridge has been restarted (capped at MAX_RESTARTS).
-    pub bridge_restart_count: std::sync::atomic::AtomicU32,
+    pub bridge_restart_count: Arc<std::sync::atomic::AtomicU32>,
     /// Builds the bridge value in tests instead of loading the runtime.
     #[cfg(test)]
     pub(crate) bridge_factory: std::sync::OnceLock<BridgeFactory>,
     /// One-shot guard for user-visible initialization failure notifications.
-    pub semantic_init_failure_reported: std::sync::atomic::AtomicBool,
+    pub semantic_init_failure_reported: Arc<std::sync::atomic::AtomicBool>,
     pub package_info: std::sync::RwLock<Vec<PackageInfo>>,
+    package_diagnostics: std::sync::RwLock<PackageDiagnostics>,
     /// The packages of the published generation that could not be read.
     pub package_load_failures: std::sync::RwLock<Vec<al_symbols::PackageLoadFailure>>,
     /// In-memory cache of builtin types indexed by name for O(1) lookups.
-    pub semantic_cache: std::sync::RwLock<SemanticCache>,
+    pub semantic_cache: Arc<std::sync::RwLock<SemanticCache>>,
     /// The daemon's native debug session. Its methods take `&mut self`, so each
     /// debug command holds this lock across its Business Central call. Each such
     /// call ends at the SignalR invoke timeout, and nothing it awaits takes this
@@ -634,6 +635,8 @@ struct ProjectFileStamps {
     /// set was loaded under a stamp, and the first refresh then records one
     /// and leaves the symbol index as it is.
     packages: Option<u64>,
+    /// A manifest edit can invalidate the index even when no .app moved.
+    dependencies_changed: bool,
 }
 
 /// Cached code-lens reference counts, keyed to the generation and document
@@ -653,30 +656,31 @@ pub struct CodeLensReferenceCounts {
 impl Workspace {
     pub fn new() -> Self {
         Self {
-            documents: DocumentStore::new(),
+            documents: Arc::new(DocumentStore::new()),
             symbols: Arc::new(SymbolIndex::new()),
-            toolchain: RwLock::new(None),
+            toolchain: Arc::new(RwLock::new(None)),
             project: RwLock::new(None),
             project_file_stamps: tokio::sync::Mutex::new(ProjectFileStamps::default()),
             scan_root: std::sync::OnceLock::new(),
             last_scan: std::sync::Mutex::default(),
-            semantic: RwLock::new(None),
-            semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
+            semantic: Arc::new(RwLock::new(None)),
+            semantic_lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             file_index: Arc::new(FileIndex::new()),
             generation_lock: tokio::sync::RwLock::new(()),
             diagnostic_publication: tokio::sync::Mutex::default(),
             generation_revision: std::sync::atomic::AtomicU64::new(0),
             package_revision: std::sync::atomic::AtomicU64::new(0),
             config: RwLock::new(AlConfig::default()),
-            builtins: std::sync::RwLock::new(Arc::new(Vec::new())),
+            builtins: Arc::new(std::sync::RwLock::new(Arc::new(Vec::new()))),
             error_codes: DashMap::new(),
-            bridge_restart_count: std::sync::atomic::AtomicU32::new(0),
+            bridge_restart_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             #[cfg(test)]
             bridge_factory: std::sync::OnceLock::new(),
-            semantic_init_failure_reported: std::sync::atomic::AtomicBool::new(false),
+            semantic_init_failure_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             package_info: std::sync::RwLock::new(Vec::new()),
+            package_diagnostics: Default::default(),
             package_load_failures: std::sync::RwLock::new(Vec::new()),
-            semantic_cache: std::sync::RwLock::new(SemanticCache::new()),
+            semantic_cache: Arc::new(std::sync::RwLock::new(SemanticCache::new())),
             debug_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             notify_sink: std::sync::OnceLock::new(),
             trust_advisory: std::sync::OnceLock::new(),
@@ -701,6 +705,36 @@ impl Workspace {
             last_compile_affected: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             code_lens_reference_counts: std::sync::RwLock::new(None),
             native_diagnostics_cache: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// A read-only analysis view for another app in the same editor session.
+    /// The compiler has a single lifecycle. Its project context, like native
+    /// lookups, must come from this view. Derived package caches stay local.
+    pub fn project_view(
+        &self,
+        project: AlProject,
+        symbols: Arc<SymbolIndex>,
+        mut config: AlConfig,
+    ) -> Self {
+        // The bridge takes a single path. Resolve relative settings at the
+        // owning app, just as apply_symbol_settings did for native queries.
+        config.package_cache_path = Some(project.packages_dir.clone());
+        Self {
+            project: RwLock::new(Some(project)),
+            symbols,
+            file_index: Arc::clone(&self.file_index),
+            notify_sink: self.notify_sink.clone(),
+            documents: Arc::clone(&self.documents),
+            toolchain: Arc::clone(&self.toolchain),
+            semantic: Arc::clone(&self.semantic),
+            semantic_lifecycle_lock: Arc::clone(&self.semantic_lifecycle_lock),
+            config: RwLock::new(config),
+            builtins: Arc::clone(&self.builtins),
+            bridge_restart_count: Arc::clone(&self.bridge_restart_count),
+            semantic_init_failure_reported: Arc::clone(&self.semantic_init_failure_reported),
+            semantic_cache: Arc::clone(&self.semantic_cache),
+            ..Self::new()
         }
     }
 
@@ -749,6 +783,24 @@ impl Workspace {
         packages: Vec<PackageInfo>,
         failures: Vec<al_symbols::PackageLoadFailure>,
     ) {
+        self.publish_package_inventory(packages, failures, PackageDiagnostics::default());
+    }
+
+    /// Only subscriber diagnostics can consult declarations from older packages.
+    pub fn older_publisher_symbols(&self) -> Option<Arc<SymbolIndex>> {
+        self.package_diagnostics.read().ok()?.older.clone()
+    }
+
+    fn publish_package_inventory(
+        &self,
+        packages: Vec<PackageInfo>,
+        failures: Vec<al_symbols::PackageLoadFailure>,
+        diagnostics: PackageDiagnostics,
+    ) {
+        *self
+            .package_diagnostics
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = diagnostics;
         *self
             .package_load_failures
             .write()
@@ -1662,6 +1714,50 @@ pub enum CoreInitError {
     State(#[from] WorkspaceStateError),
 }
 
+#[derive(Default)]
+struct PackageDiagnostics {
+    paths: Option<Vec<PathBuf>>,
+    older: Option<Arc<SymbolIndex>>,
+}
+
+struct WorkspacePackages {
+    info: Vec<PackageInfo>,
+    failures: Vec<al_symbols::PackageLoadFailure>,
+    diagnostics: PackageDiagnostics,
+}
+
+fn load_workspace_packages(
+    project: &mut AlProject,
+    config: &AlConfig,
+    symbols: &SymbolIndex,
+) -> Result<WorkspacePackages, al_project::errors::DiscoveryError> {
+    let inventory = project.apply_symbol_settings_with_inventory(config)?;
+    let cache = al_symbols::cache::SymbolCache::default_location();
+    let mut info = Vec::new();
+    let mut older = None;
+    let (_, failures) = symbols.load_package_inventory(
+        &inventory.paths,
+        &cache,
+        &inventory.incompatible,
+        |package, objects| {
+            info.push(PackageInfo::from(package));
+            if !objects.is_empty() {
+                older
+                    .get_or_insert_with(|| Arc::new(SymbolIndex::new()))
+                    .add_entries_owned(objects);
+            }
+        },
+    );
+    Ok(WorkspacePackages {
+        info,
+        failures,
+        diagnostics: PackageDiagnostics {
+            paths: (inventory.paths != project.packages).then_some(inventory.paths),
+            older,
+        },
+    })
+}
+
 /// Initialize the common parts of a workspace.
 ///
 /// Shared by the LSP and daemon initialization paths. Discovers the project and
@@ -1694,7 +1790,11 @@ pub async fn initialize_core_workspace(
             // while they load moves the stamp and the first refresh loads it.
             let packages_stamp =
                 al_project::project::package_folders_fingerprint(&project.root, &config);
-            project.apply_symbol_settings(&config)?;
+            let WorkspacePackages {
+                info: loaded,
+                failures,
+                diagnostics,
+            } = load_workspace_packages(&mut project, &config, &workspace.symbols)?;
             // The manifest name and the root are repository text, and this line
             // reaches a terminal and the editor's log panel.
             tracing::info!(
@@ -1704,13 +1804,6 @@ pub async fn initialize_core_workspace(
                 "workspace: project discovered"
             );
 
-            let cache = al_symbols::cache::SymbolCache::default_location();
-            // Load per package instead of atomically: one truncated/corrupt
-            // `.app` in `.alpackages` (a common state after an interrupted
-            // download) must not abort the entire workspace initialization.
-            let (loaded, failures) = workspace
-                .symbols
-                .load_packages_cached_lenient(&project.packages, &cache);
             for failure in &failures {
                 tracing::warn!(
                     path = %failure.path.display(),
@@ -1732,8 +1825,7 @@ pub async fn initialize_core_workspace(
 
             workspace.invalidate_insight_graph();
 
-            let pkg_info: Vec<PackageInfo> = loaded.iter().map(PackageInfo::from).collect();
-            workspace.replace_package_info(pkg_info, failures);
+            workspace.publish_package_inventory(loaded, failures, diagnostics);
 
             // Scan workspace .al files. The helper runs the synchronous walk
             // in block_in_place because this still holds the &Workspace borrow.
@@ -2127,10 +2219,10 @@ pub async fn refresh_project_files(workspace: &Arc<Workspace>) {
         };
         let mut stamps = workspace.project_file_stamps.lock().await;
         let checking = std::time::Instant::now();
-        refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+        refresh_manifest_and_launch_files(workspace, &root, &mut stamps).await;
         let manifest_us = checking.elapsed().as_micros() as u64;
         let packages = std::time::Instant::now();
-        refresh_package_folders(workspace, &root, &mut stamps.packages).await;
+        refresh_package_folders(workspace, &root, &mut stamps).await;
         tracing::debug!(
             manifest_us,
             packages_us = packages.elapsed().as_micros() as u64,
@@ -2148,14 +2240,17 @@ pub async fn refresh_project_files(workspace: &Arc<Workspace>) {
 ///
 /// For the language server. Its editor overlays are `.al` documents only: the
 /// editor sends it no `app.json` or debug configuration file, so the disk
-/// holds the newest copy of them. It loads the symbol package folders through
-/// its own generation publication, so they are left out here.
+/// holds the newest copy of them. Only a change to direct dependencies
+/// requires rebuilding the editor's package index under its publication lock.
 pub async fn refresh_manifest_files(workspace: &Workspace) {
     let Some(root) = loaded_project_root(workspace).await else {
         return;
     };
     let mut stamps = workspace.project_file_stamps.lock().await;
-    refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+    refresh_manifest_and_launch_files(workspace, &root, &mut stamps).await;
+    if stamps.dependencies_changed {
+        refresh_package_folders(workspace, &root, &mut stamps).await;
+    }
 }
 
 /// For a caller that has itself loaded every package now in the folders, so
@@ -2182,8 +2277,9 @@ async fn loaded_project_root(workspace: &Workspace) -> Option<PathBuf> {
 async fn refresh_manifest_and_launch_files(
     workspace: &Workspace,
     root: &Path,
-    last: &mut Option<u64>,
+    stamps: &mut ProjectFileStamps,
 ) {
+    let last = &mut stamps.files;
     // Taken before the files are read, so an edit that lands during the read
     // moves the fingerprint again and is read on the next call.
     let fingerprint = al_project::project::project_files_fingerprint(root);
@@ -2199,7 +2295,10 @@ async fn refresh_manifest_and_launch_files(
         return;
     };
     match manifest {
-        Ok(manifest) => project.app_json = manifest,
+        Ok(manifest) => {
+            stamps.dependencies_changed |= project.app_json.dependencies != manifest.dependencies;
+            project.app_json = manifest;
+        }
         Err(error) => tracing::warn!(
             %error,
             "workspace: app.json does not load, the manifest read before stays in use"
@@ -2226,45 +2325,93 @@ async fn refresh_manifest_and_launch_files(
 /// load is skipped with a warning, as at startup. A folder that cannot be
 /// listed leaves the packages loaded before in use, and the next call lists
 /// the folders again.
-async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut Option<u64>) {
+async fn refresh_package_folders(
+    workspace: &Workspace,
+    root: &Path,
+    stamps: &mut ProjectFileStamps,
+) {
+    if let Err(error) = reload_package_folders(workspace, root, stamps, &[]).await {
+        tracing::warn!(%error, "workspace: package refresh failed, keeping the previous index");
+    }
+}
+
+/// Publish downloads through the same inventory as a cold start. A download
+/// can replace a rejected version even when the folder stamp hasn't changed.
+pub async fn refresh_downloaded_packages(
+    workspace: &Workspace,
+    downloaded: &[PathBuf],
+) -> Result<usize, String> {
+    let Some(first) = downloaded.first() else {
+        return Ok(0);
+    };
+    let mut stamps = workspace.project_file_stamps.lock().await;
+    if workspace.package_info.is_poisoned() {
+        return Err("package inventory lock is poisoned".into());
+    }
+    let root = loaded_project_root(workspace)
+        .await
+        .ok_or_else(|| format!("no project loaded for {}", first.display()))?;
+    reload_package_folders(workspace, &root, &mut stamps, downloaded).await
+}
+
+async fn reload_package_folders(
+    workspace: &Workspace,
+    root: &Path,
+    stamps: &mut ProjectFileStamps,
+    downloaded: &[PathBuf],
+) -> Result<usize, String> {
     let config = workspace.config.read().await.clone();
     // Taken before the folders are listed, so a package that lands while
     // they load moves the stamp again and is loaded on the next call.
     let fingerprint = al_project::project::package_folders_fingerprint(root, &config);
-    // No stamp yet, so the packages loaded with the project stay in use.
-    if last.is_none() {
-        *last = Some(fingerprint);
-        return;
+    if downloaded.is_empty() && !stamps.dependencies_changed {
+        // No stamp yet, so the packages loaded with the project stay in use.
+        if *stamps.packages.get_or_insert(fingerprint) == fingerprint {
+            return Ok(0);
+        }
     }
-    if *last == Some(fingerprint) {
-        return;
-    }
-    let Some(mut project) = workspace.project.read().await.clone() else {
-        return;
-    };
-    let staged = tokio::task::spawn_blocking(move || {
-        project.apply_symbol_settings(&config)?;
+    let mut project = workspace
+        .project
+        .read()
+        .await
+        .clone()
+        .ok_or("project unloaded")?;
+    let (
+        staged_project,
+        symbols,
+        WorkspacePackages {
+            info,
+            failures,
+            diagnostics,
+        },
+    ) = tokio::task::spawn_blocking(move || {
         let symbols = SymbolIndex::new();
-        let cache = al_symbols::cache::SymbolCache::default_location();
-        let (loaded, failures) = symbols.load_packages_cached_lenient(&project.packages, &cache);
+        let packages = load_workspace_packages(&mut project, &config, &symbols)?;
         symbols.load_runtime_enums();
-        Ok::<_, al_project::errors::DiscoveryError>((project, symbols, loaded, failures))
+        Ok::<_, al_project::errors::DiscoveryError>((project, symbols, packages))
     })
-    .await;
-    let (staged_project, symbols, loaded, failures) = match staged {
-        Ok(Ok(staged)) => staged,
-        Ok(Err(error)) => {
-            tracing::warn!(
-                %error,
-                "workspace: the symbol package folders changed and cannot be listed, the packages loaded before stay in use"
-            );
-            return;
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+
+    // Ordinary folder refreshes tolerate unreadable neighbours. A failed
+    // download batch must leave the live generation and stamp untouched.
+    let mut loaded = 0;
+    if !downloaded.is_empty() {
+        let mut indexed: std::collections::HashSet<_> =
+            symbols.loaded_package_paths().into_iter().collect();
+        for path in downloaded {
+            if let Some(failure) = failures.iter().find(|failure| failure.path == *path) {
+                return Err(format!("{}: {}", path.display(), failure.message));
+            }
+            let actual = path
+                .canonicalize()
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            if indexed.remove(&actual) {
+                loaded += 1;
+            }
         }
-        Err(error) => {
-            tracing::warn!(%error, "workspace: package load worker failed");
-            return;
-        }
-    };
+    }
     for failure in &failures {
         tracing::warn!(
             path = %failure.path.display(),
@@ -2274,7 +2421,7 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     }
     let mut guard = workspace.project.write().await;
     let Some(project) = guard.as_mut().filter(|project| project.root == root) else {
-        return;
+        return Err("project changed during package refresh".into());
     };
     // The manifest and the debug configuration stay as the other part of
     // the refresh read them.
@@ -2282,20 +2429,23 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     project.packages = staged_project.packages;
     workspace.symbols.replace_with(&symbols);
     let failed_packages = failures.len();
-    workspace.replace_package_info(loaded.iter().map(PackageInfo::from).collect(), failures);
+    let package_count = info.len();
+    workspace.publish_package_inventory(info, failures, diagnostics);
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace.mark_generation_changed();
     // Stored after the publish. A listing or worker failure returns above
     // before this line, so the stamp stays and the next call tries again.
-    *last = Some(fingerprint);
+    stamps.packages = Some(fingerprint);
+    stamps.dependencies_changed = false;
     tracing::info!(
         root = %root.display(),
-        packages = loaded.len(),
+        packages = package_count,
         failed_packages,
         symbols = workspace.symbols.len(),
         "workspace: the symbol package folders changed on disk and their packages were loaded again"
     );
+    Ok(loaded)
 }
 
 /// What [`al_source::file_index::read_source`] answered for one file.

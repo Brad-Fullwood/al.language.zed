@@ -526,11 +526,21 @@ mod workspace_lifecycle_tests {
         symbols: &str,
         sources: &[(&str, &str)],
     ) -> Vec<u8> {
+        build_versioned_app(app_id, name, "1.0.0.0", symbols, sources)
+    }
+
+    fn build_versioned_app(
+        app_id: &str,
+        name: &str,
+        version: &str,
+        symbols: &str,
+        sources: &[(&str, &str)],
+    ) -> Vec<u8> {
         use std::io::{Cursor, Write};
         use zip::write::SimpleFileOptions;
 
         let manifest = format!(
-            r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Test" Version="1.0.0.0" /></Package>"#
+            r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Test" Version="{version}" /></Package>"#
         );
         let mut data = Vec::from(&b"NAVX"[..]);
         data.resize(40, 0);
@@ -1534,6 +1544,137 @@ mod workspace_lifecycle_tests {
         let symbols =
             format!(r#"{{"Tables":[{{"Id":50123,"Name":"{table}","Fields":[],"Methods":[]}}]}}"#);
         build_test_app_with_id(app_id, table, &symbols, &[])
+    }
+
+    const LEDGERS: &str = "44f72e14-33ae-48dc-b10b-b429d75dd6fa";
+    const OTHER: &str = "15b77685-2442-408c-81b1-a6175586a6d7";
+
+    fn request_ledgers(root: &std::path::Path, id: &str, minimum: &str) {
+        std::fs::write(root.join("app.json"), serde_json::json!({
+            "id": "338719aa-6cae-4743-be4e-4af9067ef871",
+            "name": "Client", "publisher": "Test", "version": "1.0.0.0",
+            "dependencies": [{"id": id, "name": "Ledgers", "publisher": "Test", "version": minimum}]
+        }).to_string()).unwrap();
+    }
+
+    fn ledger_app(id: &str, version: &str, field: &str) -> Vec<u8> {
+        let symbols = serde_json::json!({"Tables": [{
+            "Id": 50111, "Name": "Probe Ledger",
+            "Fields": [{"Id": 12, "Name": field, "TypeDefinition": {"Name": "Boolean"}}]
+        }]});
+        build_versioned_app(id, "Ledgers", version, &symbols.to_string(), &[])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_dependency_reselects_cached_symbols_on_manifest_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let packages = dir.join(".alpackages");
+        std::fs::create_dir(&packages).unwrap();
+        request_ledgers(dir, LEDGERS, "2.0.0.0");
+        std::fs::write(
+            packages.join("Test_Ledgers_1.0.0.0.app"),
+            ledger_app(LEDGERS, "1.0.0.0", "OldFlag"),
+        )
+        .unwrap();
+        let workspace = Arc::new(make_workspace());
+        initialize_core_workspace(&workspace, dir).await.unwrap();
+        let fields = || {
+            let tables = workspace.symbols.get_by_name("Probe Ledger");
+            tables
+                .iter()
+                .flat_map(|table| &table.fields)
+                .map(|field| field.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(fields().is_empty());
+
+        std::fs::write(
+            packages.join("Test_Ledgers_3.0.0.0.app"),
+            ledger_app(OTHER, "3.0.0.0", "AlienFlag"),
+        )
+        .unwrap();
+        refresh_project_files(&workspace).await;
+        assert!(fields().is_empty());
+        std::fs::write(
+            packages.join("Test_Ledgers_2.0.0.0.app"),
+            ledger_app(LEDGERS, "2.0.0.0", "NewFlag"),
+        )
+        .unwrap();
+        refresh_project_files(&workspace).await;
+        assert_eq!(fields(), ["NewFlag"]);
+
+        // The editor refreshes the saved manifest separately from folder changes.
+        request_ledgers(dir, OTHER, "2.0.0.0");
+        refresh_manifest_files(&workspace).await;
+        assert_eq!(fields(), ["AlienFlag"]);
+        request_ledgers(dir, LEDGERS, "2.0.0.1");
+        refresh_manifest_files(&workspace).await;
+        assert!(fields().is_empty());
+        request_ledgers(dir, LEDGERS, "2.0");
+        refresh_project_files(&workspace).await;
+        assert_eq!(fields(), ["NewFlag"]);
+    }
+
+    #[test]
+    fn direct_dependency_uses_each_requesting_root_and_manifest_not_filename_order() {
+        let shared = tempfile::tempdir().unwrap();
+        let config = al_project::config::AlConfig {
+            app_local_folder_paths: vec![shared.path().to_owned()],
+            ..Default::default()
+        };
+        let alien = shared.path().join("Test_Ledgers_0.0.0.0.app");
+        let valid = shared.path().join("Test_Ledgers_99.0.0.0.app");
+        let newer = shared.path().join("renamed.app");
+        let unrelated = shared.path().join("System.app");
+        std::fs::write(&alien, ledger_app(OTHER, "30.0.0.0", "AlienFlag")).unwrap();
+        std::fs::write(&valid, ledger_app(LEDGERS, "2.9.0.0", "NewFlag")).unwrap();
+        std::fs::write(&newer, ledger_app(LEDGERS, "2.10.0.0", "NewestFlag")).unwrap();
+        std::fs::write(
+            &unrelated,
+            table_package("8874ed3a-0643-4247-9ced-7a7002f7135d", "System"),
+        )
+        .unwrap();
+        for (id, expected) in [(LEDGERS, newer), (OTHER, alien)] {
+            let root = tempfile::tempdir().unwrap();
+            request_ledgers(root.path(), &id.to_uppercase(), "2.0.0.0");
+            let mut project = al_project::project::find_project(root.path()).unwrap();
+            project.apply_symbol_settings(&config).unwrap();
+            let mut paths = vec![unrelated.clone(), expected];
+            paths.sort();
+            assert_eq!(project.packages, paths);
+            assert_eq!(
+                al_project::project::configured_symbol_packages(root.path(), &config)
+                    .unwrap()
+                    .packages,
+                paths
+            );
+        }
+    }
+
+    #[test]
+    fn direct_dependency_checks_identity_before_folder_priority() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join(".alpackages");
+        let local = root.path().join("local");
+        std::fs::create_dir(&primary).unwrap();
+        std::fs::create_dir(&local).unwrap();
+        request_ledgers(root.path(), LEDGERS, "2.0.0.0");
+        let first = primary.join("copy.app");
+        let second = local.join("copy.app");
+        std::fs::write(&first, ledger_app(OTHER, "3.0.0.0", "AlienFlag")).unwrap();
+        std::fs::write(&second, ledger_app(LEDGERS, "2.0.0.0", "NewFlag")).unwrap();
+        let config = al_project::config::AlConfig {
+            app_local_folder_paths: vec![local],
+            ..Default::default()
+        };
+        let mut project = al_project::project::find_project(root.path()).unwrap();
+        assert!(project.packages.is_empty());
+        project.apply_symbol_settings(&config).unwrap();
+        assert_eq!(project.packages, [second]);
+        std::fs::write(&first, ledger_app(LEDGERS, "2.0.0.0", "NewFlag")).unwrap();
+        project.apply_symbol_settings(&config).unwrap();
+        assert_eq!(project.packages, [first]);
     }
 
     /// `al.packageCachePath` changed in the project's settings: the trust

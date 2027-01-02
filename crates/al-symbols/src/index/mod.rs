@@ -8,6 +8,7 @@ mod entries;
 mod errors;
 mod loading;
 mod query;
+mod reference_identity;
 mod removal;
 mod stats;
 
@@ -82,6 +83,7 @@ struct IndexedEntry {
 struct AppPathRecord {
     name_key: String,
     path: std::path::PathBuf,
+    archive: Option<Arc<reference_identity::Archive>>,
 }
 
 /// Thread-safe symbol index over multiple AL packages.
@@ -107,6 +109,8 @@ pub struct SymbolIndex {
     next_id: std::sync::atomic::AtomicUsize,
     /// Package paths keyed by canonical identity (`package_identity_key`).
     app_paths: DashMap<String, AppPathRecord>,
+    /// Only materialised declarations, pointing back to their exact indexed owner.
+    virtual_owners: DashMap<String, usize>,
     source_path_cache: DashMap<(String, ObjectKind, i32), String>,
     composed_cache: DashMap<caches::ComposedKey, Arc<crate::model::ComposedObject>>,
     /// Moved by every invalidation of `composed_cache`, after the entry
@@ -198,6 +202,7 @@ impl SymbolIndex {
             by_address: DashMap::new(),
             next_id: std::sync::atomic::AtomicUsize::new(0),
             app_paths: DashMap::new(),
+            virtual_owners: DashMap::new(),
             source_path_cache: DashMap::new(),
             composed_cache: DashMap::new(),
             composed_epoch: std::sync::atomic::AtomicU64::new(0),

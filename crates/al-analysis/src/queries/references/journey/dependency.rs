@@ -34,11 +34,16 @@ impl Scope {
             .ok_or("--include-package requires an enclosing app.json")?;
         let config =
             al_project::config::AlConfig::load_effective(root).map_err(|e| e.to_string())?;
-        let packages = al_project::project::configured_symbol_packages(root, &config)
-            .map_err(|e| e.to_string())?;
+        let manifest = al_project::project::load_app_manifest(root).map_err(|e| e.to_string())?;
+        let packages = al_project::project::configured_symbol_package_candidates(
+            root,
+            &config,
+            &manifest.dependencies,
+        )
+        .map_err(|e| e.to_string())?;
         let mut selected = None;
         // Resolve identity before loading symbols: loading can coalesce versions.
-        for path in packages.packages {
+        for path in packages {
             let manifest = app_reader::read_app_manifest_file(&path).map_err(|e| e.to_string())?;
             if manifest.name.is_identifier(name) && selected.replace(path).is_some() {
                 return Err(format!(
@@ -48,7 +53,6 @@ impl Scope {
         }
         let archive = selected.ok_or_else(|| format!("No dependency package named '{name}'"))?;
         let package = app_reader::read_app_file(&archive).map_err(|e| e.to_string())?;
-        let manifest = al_project::project::load_app_manifest(root).map_err(|e| e.to_string())?;
         if !package.name.is_identifier(name)
             || manifest
                 .dependencies

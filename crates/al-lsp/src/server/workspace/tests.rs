@@ -2560,7 +2560,7 @@ async fn symbol_staging_converges_while_documents_are_edited() {
 
     let (loaded, _symbols, _failures) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        refresh_current_symbol_generation(&workspace),
+        refresh_current_symbol_generation(&workspace, &InitControls::default()),
     )
     .await
     .expect("staging must converge, not retry forever")
@@ -2614,6 +2614,7 @@ async fn an_aborted_publication_never_leaves_a_half_swapped_generation() {
                 &InitControls::default(),
                 0,
                 StagedIndexes {
+                    package_files: None,
                     staged_files,
                     staged_symbols,
                     loaded_packages: Vec::new(),

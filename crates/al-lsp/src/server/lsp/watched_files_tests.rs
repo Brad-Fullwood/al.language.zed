@@ -504,8 +504,8 @@ async fn multi_root_watches_secondary_and_restores_only_in_scope_after_edits() {
     assert!(!index.files.contains_key(&saved));
 }
 
-async fn start_explicit_folders(
-    roots: [&std::path::Path; 2],
+async fn start_explicit_folders<const N: usize>(
+    roots: [&std::path::Path; N],
     root_uri: Option<Url>,
 ) -> LspService<AlLsp> {
     let (service, mut socket) = LspService::new(AlLsp::new);
@@ -943,4 +943,481 @@ async fn multi_root_outside_overlay_cannot_evict_a_saved_file_at_the_limit() {
     assert_eq!(index.len(), MAX_WORKSPACE_FILES);
     assert!(!index.files.contains_key(&extra));
     assert_eq!(index.gaps()[0].reason, GapReason::FileLimit);
+}
+
+fn ledger_fixture(root: &std::path::Path, id: u32, flag: &str, kind: &str) -> Url {
+    // Even the dependency GUID, version and filename match across apps.
+    ledger_dependency(
+        root,
+        id,
+        flag,
+        kind,
+        "44f72e14-33ae-48dc-b10b-b429d75dd6fa",
+        50111,
+    )
+}
+
+fn ledger_dependency(
+    root: &std::path::Path,
+    id: u32,
+    flag: &str,
+    kind: &str,
+    dep: &str,
+    table: u32,
+) -> Url {
+    use std::io::Write;
+    let packages = root.join(".alpackages");
+    std::fs::create_dir_all(&packages).unwrap();
+    let manifest = serde_json::json!({
+        "id": format!("00000000-0000-0000-0000-{id:012}"),
+        "name": format!("Client{id}"), "publisher": "Tests", "version": "1.0.0.0",
+        "dependencies": [{"id": dep, "name": "Ledgers", "publisher": "Tests", "version": "1.0.0.0"}]
+    });
+    std::fs::write(root.join("app.json"), manifest.to_string()).unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("NavxManifest.xml", options).unwrap();
+    write!(zip, r#"<?xml version="1.0"?><Package><App Id="{dep}" Name="Ledgers" Publisher="Tests" Version="1.0.0.0" /></Package>"#).unwrap();
+    zip.start_file("SymbolReference.json", options).unwrap();
+    let symbols = serde_json::json!({"AppId": dep, "Name": "Ledgers", "Publisher": "Tests", "Version": "1.0.0.0", "Tables": [{"Id": table, "Name": "Probe Ledger", "Fields": [
+        {"Id": 10, "Name": flag, "TypeDefinition": {"Name": "Boolean"}},
+        {"Id": 20, "Name": "SharedValue", "TypeDefinition": {"Name": kind}}
+    ]}]});
+    zip.write_all(symbols.to_string().as_bytes()).unwrap();
+    let mut bytes = b"NAVX".to_vec();
+    bytes.resize(40, 0);
+    bytes.extend(zip.finish().unwrap().into_inner());
+    std::fs::write(packages.join("Ledgers.app"), bytes).unwrap();
+    let file = root.join("Probe.al");
+    std::fs::write(&file, format!("codeunit {id} Probe{id}\n{{\n    procedure Check()\n    var Entry: Record \"Probe Ledger\"; Value: {kind};\n    begin\n        Value := Entry.SharedValue;\n    end;\n}}")).unwrap();
+    Url::from_file_path(file).unwrap()
+}
+
+#[tokio::test]
+async fn multi_root_references_bind_each_use_to_its_own_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let a = base.join("A");
+    let b = base.join("B");
+    let first = ledger_fixture(&a, 50101, "OldFlag", "Boolean");
+    let second = ledger_dependency(
+        &b,
+        50102,
+        "NewFlag",
+        "Boolean",
+        "aad621ae-54ba-424e-b721-cd779c419847",
+        50112,
+    );
+    for (uri, flag) in [(&first, "OldFlag"), (&second, "NewFlag")] {
+        let path = uri.to_file_path().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            "    end;",
+            &format!(
+                "        Value := Entry.SharedValue;\n        Value := Entry.{flag};\n    end;"
+            ),
+        );
+        std::fs::write(path, text).unwrap();
+    }
+    for roots in [[&a, &b], [&b, &a]] {
+        let service = start_explicit_folders([roots[0], roots[1]], None).await;
+        let server = service.inner();
+        for uri in [&second, &first] {
+            let text = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), text, 1)
+                .unwrap();
+        }
+        for uri in [&first, &second] {
+            for include_declaration in [false, true] {
+                for (line, col, expected) in [
+                    (3, 26, vec![3]),
+                    (5, 24, vec![5, 6]),
+                    (7, 24, vec![7]),
+                    (
+                        5,
+                        18,
+                        if include_declaration {
+                            vec![3, 5, 6, 7]
+                        } else {
+                            vec![5, 6, 7]
+                        },
+                    ),
+                ] {
+                    let hits = server
+                        .references(ReferenceParams {
+                            text_document_position: TextDocumentPositionParams {
+                                text_document: TextDocumentIdentifier::new(uri.clone()),
+                                position: Position::new(line, col),
+                            },
+                            context: ReferenceContext {
+                                include_declaration,
+                            },
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap_or_default();
+                    assert!(hits.iter().all(|hit| &hit.uri == uri), "{uri} {hits:?}");
+                    let mut lines: Vec<_> = hits.iter().map(|hit| hit.range.start.line).collect();
+                    lines.sort_unstable();
+                    assert_eq!(lines, expected, "{uri} at {line}:{col}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_root_references_require_identical_archives_and_keep_navigation_local() {
+    for case in ["copy", "hardlink", "different bytes"] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let a = base.join("A");
+        let b = base.join("B");
+        let first = ledger_fixture(&a, 50101, "OldFlag", "Boolean");
+        let second = ledger_fixture(&b, 50102, "OldFlag", "Boolean");
+        let original = a.join(".alpackages/Ledgers.app");
+        let duplicate = b.join(".alpackages/Ledgers.app");
+        std::fs::remove_file(&duplicate).unwrap();
+        if case == "hardlink" {
+            std::fs::hard_link(&original, &duplicate).unwrap();
+        } else {
+            let mut bytes = std::fs::read(&original).unwrap();
+            if case == "different bytes" {
+                // Same manifest, symbols, length and rendered outline. Only
+                // a byte in the fixture's NAVX padding differs.
+                bytes[12] ^= 1;
+            }
+            std::fs::write(&duplicate, bytes).unwrap();
+        }
+        for roots in [[a.as_path(), b.as_path()], [b.as_path(), a.as_path()]] {
+            let service = start_explicit_folders(roots, None).await;
+            let server = service.inner();
+            for uri in [&first, &second] {
+                let text = std::fs::read_to_string(uri.to_file_path().unwrap())
+                    .unwrap()
+                    .replace("    end;", "        Value := Entry.SharedValue;\n    end;");
+                // Publish the unsaved second use to the sibling's file index too.
+                server
+                    .did_open(DidOpenTextDocumentParams {
+                        text_document: TextDocumentItem::new(uri.clone(), "al".into(), 1, text),
+                    })
+                    .await;
+            }
+            let mut definitions = Vec::new();
+            for uri in [&first, &second] {
+                let position = Position::new(5, 24);
+                for (point, lines, shared) in [
+                    (position, &[5, 6][..], true),
+                    (Position::new(3, 26), &[3][..], true),
+                    (Position::new(5, 18), &[5, 6][..], false),
+                ] {
+                    let hits = server
+                        .reference_locations(uri.clone(), point, false)
+                        .await
+                        .unwrap();
+                    let mut actual: Vec<_> =
+                        hits.iter().map(|h| (&h.uri, h.range.start.line)).collect();
+                    let mut expected = Vec::new();
+                    for file in [&first, &second] {
+                        if file == uri || (shared && case != "different bytes") {
+                            expected.extend(lines.iter().map(|line| (file, *line)));
+                        }
+                    }
+                    actual.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(actual, expected, "{case} {uri} {point:?}");
+                }
+                let Some(GotoDefinitionResponse::Array(targets)) = server
+                    .goto_definition(GotoDefinitionParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier::new(uri.clone()),
+                            position,
+                        },
+                        work_done_progress_params: Default::default(),
+                        partial_result_params: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                else {
+                    panic!("missing definition for {uri}")
+                };
+                assert_eq!(targets.len(), 1);
+                definitions.push(targets[0].clone());
+            }
+            assert_ne!(definitions[0].uri, definitions[1].uri);
+            assert_eq!(definitions[0].range, definitions[1].range);
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_root_document_packages_follow_the_app_in_both_root_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let a = base.join("A");
+    let b = base.join("B");
+    let first = ledger_fixture(&a, 50101, "OldFlag", "Boolean");
+    let second = ledger_fixture(&b, 50102, "NewFlag", "Integer");
+    for roots in [[a.as_path(), b.as_path()], [b.as_path(), a.as_path()]] {
+        let service = start_explicit_folders(roots, None).await;
+        let server = service.inner();
+        for (uri, flag) in [(&second, "NewFlag"), (&first, "OldFlag")] {
+            // Assignment completion filters by type. Both flags are Boolean,
+            // while SharedValue in the second package is Integer.
+            let source = std::fs::read_to_string(uri.to_file_path().unwrap())
+                .unwrap()
+                .replace("var Entry:", "var Flag: Boolean; Entry:")
+                .replace(
+                    "    end;",
+                    &format!("        Flag := Entry.{flag};\n    end;"),
+                );
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), source, 1)
+                .unwrap();
+        }
+        for (uri, flag, other, kind) in [
+            (&first, "OldFlag", "NewFlag", "Boolean"),
+            (&second, "NewFlag", "OldFlag", "Integer"),
+        ] {
+            let point = |offset: u32| TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(5, "        Value := Entry.".len() as u32 + offset),
+            };
+            let Some(CompletionResponse::Array(items)) = server
+                .completion(CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier::new(uri.clone()),
+                        position: Position::new(6, "        Flag := Entry.".len() as u32),
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("missing members for {uri}")
+            };
+            assert!(items.iter().any(|item| item.label == flag));
+            assert!(!items.iter().any(|item| item.label == other));
+            let hover = server
+                .hover(HoverParams {
+                    text_document_position_params: point(2),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let HoverContents::Markup(content) = hover.contents else {
+                panic!("expected Markdown")
+            };
+            assert!(
+                content.value.contains(&format!("SharedValue: {kind}")),
+                "{}",
+                content.value
+            );
+            let Some(GotoDefinitionResponse::Array(targets)) = server
+                .goto_definition(GotoDefinitionParams {
+                    text_document_position_params: point(2),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("missing definition for {uri}")
+            };
+            assert_eq!(targets.len(), 1);
+            let target = &targets[0];
+            let outline = std::fs::read_to_string(target.uri.to_file_path().unwrap()).unwrap();
+            assert!(outline
+                .lines()
+                .nth(target.range.start.line as usize)
+                .unwrap()
+                .contains(&format!("SharedValue; {kind}")));
+        }
+        assert_eq!(
+            server.workspace.project.read().await.as_ref().unwrap().root,
+            roots[0]
+        );
+        let loose = Url::from_file_path(base.join("Loose.al")).unwrap();
+        assert!(server.document_workspace(&loose).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn open_loose_and_virtual_documents_keep_local_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let a = base.join("A");
+    let b = base.join("B");
+    ledger_fixture(&a, 50101, "OldFlag", "Boolean");
+    ledger_fixture(&b, 50102, "NewFlag", "Integer");
+    let loose = base.join("Loose.al");
+    let virtual_file = al_symbols::virtual_file::cache_dir().join("LocalProbe.al");
+    assert!(al_workspace::is_virtual_package_file(&virtual_file));
+    for (first, second) in [(&a, None), (&a, Some(&b)), (&b, Some(&a))] {
+        let root = Some(Url::from_directory_path(first).unwrap());
+        let service = match second {
+            Some(other) => start_explicit_folders([first, other], root).await,
+            None => start_explicit_folders([first], root).await,
+        };
+        let server = service.inner();
+        for path in [&loose, &virtual_file] {
+            let uri = Url::from_file_path(path).unwrap();
+            let text = r#"codeunit 50200 LocalProbe
+{
+    procedure RunIt()
+    var
+        LocalValue: Integer;
+        Entry: Record "Probe Ledger";
+    begin
+        LocalValue := 1;
+        Consume(LocalValue);
+        Entry.SharedValue := 1;
+    end;
+    local procedure Consume(Amount: Integer) begin end;
+}"#;
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), text.into(), 1)
+                .unwrap();
+            let point = |line, column| TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(line, column),
+            };
+            let hover = server
+                .hover(HoverParams {
+                    text_document_position_params: point(7, 10),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let HoverContents::Markup(content) = hover.contents else {
+                panic!("expected Markdown for {uri}")
+            };
+            assert!(content.value.contains("LocalValue: Integer"), "{uri}");
+            let Some(GotoDefinitionResponse::Array(targets)) = server
+                .goto_definition(GotoDefinitionParams {
+                    text_document_position_params: point(7, 10),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("missing definition for {uri}")
+            };
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].uri, uri);
+            assert_eq!(targets[0].range.start, Position::new(4, 8));
+            let completion = |line, column| {
+                server.completion(CompletionParams {
+                    text_document_position: point(line, column),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: None,
+                })
+            };
+            let Some(CompletionResponse::Array(items)) = completion(7, 11).await.unwrap() else {
+                panic!("missing locals for {uri}")
+            };
+            assert!(items.iter().any(|item| item.label == "LocalValue"), "{uri}");
+            let help = server
+                .signature_help(SignatureHelpParams {
+                    text_document_position_params: point(8, 16),
+                    work_done_progress_params: Default::default(),
+                    context: None,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                help.signatures
+                    .iter()
+                    .any(|s| s.label.contains("Amount: Integer")),
+                "{uri}"
+            );
+            if path == &loose || second.is_some() {
+                let fields = match completion(9, 14).await.unwrap() {
+                    Some(CompletionResponse::Array(items)) => items,
+                    Some(CompletionResponse::List(list)) => list.items,
+                    None => Vec::new(),
+                };
+                assert!(
+                    !fields.iter().any(|item| matches!(
+                        item.label.as_str(),
+                        "OldFlag" | "NewFlag" | "SharedValue"
+                    )),
+                    "{uri}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_root_document_packages_reuse_then_invalidate_nested_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().canonicalize().unwrap();
+    let nested = outer.join("Nested");
+    let outer_uri = ledger_fixture(&outer, 50101, "OldFlag", "Boolean");
+    let uri = ledger_fixture(&nested, 50102, "NewFlag", "Integer");
+    let service = start_explicit_folders([&outer, &nested], None).await;
+    let server = service.inner();
+    let before = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(
+        &before.file_index,
+        &server.workspace.file_index
+    ));
+    assert!(!Arc::ptr_eq(&before.symbols, &server.workspace.symbols));
+    assert_eq!(
+        before.symbols.get_by_name("Probe Ledger")[0].fields[0].name,
+        "NewFlag"
+    );
+    server.workspace.mark_generation_changed();
+    let warm = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(&before.symbols, &warm.symbols));
+    let package = nested.join(".alpackages/Ledgers.app");
+    std::fs::remove_file(&package).unwrap();
+    let removed = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(removed.symbols.get_by_name("Probe Ledger").is_empty());
+    // Both apps now select exactly the same file. Reuse its index while
+    // retaining the nested caller's own project context.
+    server.workspace.config.write().await.package_cache_path = Some(outer.join(".alpackages"));
+    let shared = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(&shared.symbols, &server.workspace.symbols));
+    assert_eq!(shared.project.read().await.as_ref().unwrap().root, nested);
+    let text = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    server
+        .workspace
+        .documents
+        .open_with_client_version(uri.clone(), text, 1)
+        .unwrap();
+    let hits = server
+        .reference_locations(uri.clone(), Position::new(5, 24), false)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits.iter().any(|hit| hit.uri == outer_uri));
+    assert!(hits.iter().any(|hit| hit.uri == uri));
+    let manifest = nested.join("app.json");
+    let mut app: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    app["dependencies"][0]["version"] = "2.0.0.0".into();
+    std::fs::write(&manifest, app.to_string()).unwrap();
+    let changed = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(changed.symbols.get_by_name("Probe Ledger").is_empty());
+    assert_eq!(
+        server.workspace.symbols.get_by_name("Probe Ledger")[0].fields[0].name,
+        "OldFlag"
+    );
 }

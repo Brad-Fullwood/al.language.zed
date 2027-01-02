@@ -15,14 +15,13 @@ pub(crate) fn handle_folding_range(server: &AlServer, uri: &Url) -> Option<Vec<F
 // spawn_blocking wrapper — see crates/al-lsp/src/server/lsp/mod.rs.
 
 pub(crate) fn handle_signature_help(
-    server: &AlServer,
+    workspace: &al_workspace::Workspace,
     uri: &Url,
     position: Position,
 ) -> Result<Option<SignatureHelp>, String> {
     let core_pos = position.into();
-    let Some(result) =
-        al_analysis::queries::signature::signature_help(&server.workspace, uri, core_pos)
-            .map_err(|error| error.to_string())?
+    let Some(result) = al_analysis::queries::signature::signature_help(workspace, uri, core_pos)
+        .map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };

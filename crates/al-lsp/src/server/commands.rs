@@ -577,21 +577,14 @@ pub(super) async fn apply_recommended_settings(server: &AlServer) {
 /// (empty when nothing is found) so the client can present the results — and so
 /// the click is never the silent no-op the catch-all dispatch arm produced.
 pub(super) async fn find_references(
-    server: &AlServer,
+    server: &super::lsp::AlLsp,
     arguments: &[serde_json::Value],
 ) -> Result<serde_json::Value, String> {
     let (uri, position) = lens_target(arguments, "al.findReferences")?;
-    // Same workspace-wide walk as `textDocument/references`, so it gets the
-    // same treatment: run it on the blocking pool instead of stalling the async
-    // executor that drives every other request.
-    let workspace = std::sync::Arc::clone(&server.workspace);
-    let locations = tokio::task::spawn_blocking(move || {
-        al_analysis::queries::references::references(&workspace, &uri, position.into(), false)
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| format!("al.findReferences worker failed: {error}"))??;
-    let lsp_locations: Vec<Location> = locations.into_iter().map(Into::into).collect();
+    let lsp_locations = server
+        .reference_locations(uri, position, false)
+        .await
+        .map_err(|error| error.to_string())?;
     go_to(server, "reference", &lsp_locations).await;
     serde_json::to_value(lsp_locations)
         .map_err(|error| format!("serializing al.findReferences result failed: {error}"))
