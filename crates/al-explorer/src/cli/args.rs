@@ -381,6 +381,14 @@ Examples:
         /// Column number (1-based)
         col: u32,
     },
+    /// Map a Business Central AL call stack to local declarations offline.
+    Stack {
+        /// Copy details text file (default: standard input)
+        file: Option<std::path::PathBuf>,
+        /// Local AL app directory (default: discover from current directory)
+        #[arg(long, value_name = "DIR")]
+        project: Option<std::path::PathBuf>,
+    },
     /// Trace a table field offline in the supplied files and directories.
     ///
     /// Select the field name at its declaration or an unambiguous use, using

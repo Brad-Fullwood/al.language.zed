@@ -4,6 +4,7 @@ pub mod insight;
 pub mod journey;
 pub mod lsp;
 mod response_contract;
+pub mod stack;
 pub mod tenant_prompt;
 mod terminal;
 pub mod trust;

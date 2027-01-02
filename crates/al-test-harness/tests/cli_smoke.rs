@@ -1909,6 +1909,11 @@ fn help_commands() -> BTreeSet<String> {
 fn every_top_level_command_has_a_structured_black_box_path() {
     let project = isolated_test_project();
     let runtime_root = project.path().join(".cli-runtime");
+    std::fs::write(
+        project.path().join("stack.txt"),
+        r#""Hello World"(Codeunit 50100).DoSomething line 2"#,
+    )
+    .unwrap();
     let cases: &[&[&str]] = &[
         &["setup"],
         &["doctor"],
@@ -1939,6 +1944,7 @@ fn every_top_level_command_has_a_structured_black_box_path() {
         &["hover", "src/HelloWorld.al", "1", "1"],
         &["definition", "src/HelloWorld.al", "1", "1"],
         &["references", "src/HelloWorld.al", "1", "1"],
+        &["stack", "stack.txt"],
         &["field-journey", "src/WorkOrderStaging.Table.al", "13", "18"],
         &["signature", "src/HelloWorld.al", "1", "1"],
         &["clear-cache"],
@@ -2086,7 +2092,10 @@ fn every_top_level_command_has_a_structured_black_box_path() {
         // hover at a position with no symbol. Parsing the complete stdout is
         // the contract here; an empty stream or mixed human/JSON output fails
         // above.
-        let _ = value;
+        if args[0] == "stack" {
+            assert_eq!(value[0]["status"], "declaration");
+            assert_eq!(value[0]["member"], "DoSomething");
+        }
         assert!(
             !String::from_utf8_lossy(&output.stderr).contains("panicked"),
             "`al-explorer {}` panicked:\n{}",
