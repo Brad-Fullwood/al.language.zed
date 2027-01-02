@@ -144,6 +144,12 @@ prepare_repository_fixture() {
     export AL_LIVE_BC_BREAKPOINT_LINE="$breakpoint_line"
 }
 
+# Name resolution needs the guarded live companies API. Preflight only checks syntax.
+if [[ ${AL_LIVE_BC_COMPANY+x} ]]; then
+    [[ "$AL_LIVE_BC_COMPANY" =~ [^[:space:]] && ! "$AL_LIVE_BC_COMPANY" =~ [[:cntrl:]] ]] ||
+        unavailable "AL_LIVE_BC_COMPANY must be a non-blank single-line company name"
+fi
+
 if [[ -z "${AL_LIVE_BC_PROJECT:-}" ]]; then
     prepare_repository_fixture
 fi
@@ -195,15 +201,12 @@ fi
 export AL_LIVE_BC_PROJECT="$live_project"
 
 if [[ "${1:-}" == "--preflight-only" ]]; then
-    echo "Live BC contract preflight passed; live operations were not run."
+    echo "Live BC contract preflight passed; company lookup and live operations were not run."
     exit 0
 fi
-[[ $# -eq 0 ]] || unavailable "unknown argument: $1"
+[[ $# -eq 0 ]] || unavailable "unknown argument"
 
 echo "=== Live Business Central contract profile ==="
-echo "Project: $AL_LIVE_BC_PROJECT"
-echo "Config:  $AL_LIVE_BC_CONFIG"
-echo "Test:    $AL_LIVE_BC_TEST_CODEUNIT_ID $AL_LIVE_BC_TEST_CODEUNIT_NAME::$AL_LIVE_BC_TEST_METHOD"
 echo "The bearer token is present and will not be printed."
 
 cargo build -p al-lsp --bin al-lsp -p al-explorer --bin al-explorer
