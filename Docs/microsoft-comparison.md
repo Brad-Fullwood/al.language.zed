@@ -29,8 +29,8 @@ feature pages for implementation details and limitations.
 
 | Capability | This project | Microsoft |
 | --- | --- | --- |
-| Produce `.app` | 🟡 pure-Rust emitter, parity measured on fixtures. The known differences are in `Docs/current-limitations.md`, and `pack-native --validate` names them for a project | 🔷 `alc` (parse→bind→type-check→emit) |
-| Compile-time validation | 🟡 syntax, project, declaration, binding, body type and integrity checks block the build on what they prove. Expressions of unknown type are not checked. Optional `alc` compatibility gate | 🔷 `alc` (authoritative complete semantics) |
+| Produce `.app` | `compile` and `package` use `alc` when detected, otherwise the pure-Rust emitter. [Compiler selection](comparison-zed-vs-vscode.md#choose-and-check-the-compiler) | 🔷 `alc` (parse→bind→type-check→emit) |
+| Compile-time validation | 🟡 Native builds check syntax, project structure, declarations, binding, body types and package integrity. Expressions of unknown type are not checked. `pack-native --validate` adds an `alc` compatibility check | 🔷 `alc` (authoritative complete semantics) |
 | `.app` reading / inspection | ✅ native NAVX/ZIP, cached, composed objects | internal |
 | Symbol download | ✅ NuGet or BC server (one per run, chosen with `--source`), concurrent, deduped, no restart. Per-tenant apps need `--source server` | ✅ download-symbols |
 | OAuth (Entra) | ✅ PKCE + device code (`authenticate login --device-code` prints the code to stderr). Uses the AL extension client id, honours the `al.entraIdAuthentication` workspace setting (and a launch.json `entraIdAuthentication` block), uses the device code with no display on Linux, and exchanges the AL extension's cached refresh token. Access and refresh token fields are zeroized on drop. The access token string handed to callers and HTTP headers is a plain `String` | ✅ |
@@ -92,10 +92,7 @@ feature pages for implementation details and limitations.
 
 ## Where Microsoft is still the authority (by design)
 
-The project does not replace these. The Microsoft path is one setting away:
-
-- **Compile-time semantic validation & analyzer behavior:** `alc` + CodeAnalysis
-  (`al.useOfficialCompiler`, and the semantic bridge for editor diagnostics).
+- **Compiler and analyzer behavior:** Set `al.useOfficialCompiler` to `true` to require `alc` for builds. The CodeAnalysis bridge supplies editor diagnostics separately.
 - **Authoritative AL runtime semantics:** the Business Central server executes AL, and publish/runtime is
   the final compatibility validator for emitted `.app`s and for record/DB/HTTP/UI/report tests.
 - **Microsoft's altool LSP:** `al.useOfficialLsp` replaces the al-lsp process with `altool launchlspserver`. It is not the server VS Code runs and it lacks diagnostics, code actions, code lens and inlay hints. See [language-server](./features/language-server.md#microsoft-comparison).

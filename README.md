@@ -88,14 +88,25 @@ The indexing path is built around shared ownership and bounded caches. Large fil
 
 ### Native Compile And Deterministic Build Loop
 
-Builds use Microsoft's `alc` when the toolchain is found and fall back to the native Rust emitter when it is not. The native package matches `alc` on the test fixtures, and the known differences are listed in [current limitations](Docs/current-limitations.md). `al.useOfficialCompiler: true` requires `alc` and `false` forces native. Every build result names the backend that ran.
+Zed's **AL: Compile** and **AL: Package (.app)** tasks run `al-explorer compile` and
+`al-explorer package`. Both use Microsoft's `alc` when detected and the native Rust
+emitter otherwise. Run `al-explorer compile --json` from the project folder to check
+`backend` (`alc` or `native`). An automatic fallback also includes `backendNote`.
 
-- The daemon `compile` dispatcher, LSP `al.compile`, publish path, and DAP launch compile with `alc` when the toolchain is found. Without a toolchain they use the pure-Rust verifier and `.app` emitter (no `alc`, no C# bridge) and say so.
+To require `alc`, merge the following setting into the project's `.zed/settings.json`.
+
+```json
+{ "lsp": { "al-lsp": { "settings": { "al.useOfficialCompiler": true } } } }
+```
+
+With `true`, a missing toolchain fails the build. Use `false` to force native or
+`null` for automatic selection. The [CodeAnalysis bridge](Docs/features/semantic-bridge.md)
+controls additional editor diagnostics independently of packaging.
+
 - Native builds reject syntax errors, malformed manifests, invalid dependencies/id ranges, duplicate declarations, unresolved declared object types/targets/interfaces/SourceTable bindings, and malformed emitted packages with structured `ALNxxxx` diagnostics and exact native UTF-16 start/end ranges.
 - Workspace-aware daemon/LSP/MCP builds also run the shared native `AL-NC*` semantic checks and resolved call/event-graph transaction diagnostics before emission. Available Microsoft/third-party AL bodies embedded in loaded `.app` packages participate in that graph. Error-severity findings gate the build.
 - Native artifacts are staged, synced, reopened, and atomically persisted only after generated metadata parses, package identity matches `app.json`, and the exact embedded source-path set matches the verified snapshot, so a failed build preserves the previous `.app`.
-- `al-explorer pack-native --validate` runs native checks first and invokes `alc` only after they pass, then names the differences between the two packages. Microsoft's compiler runs on request and stays off the default path.
-- `al.useOfficialCompiler` is unset (auto), `true` (require `alc`) or `false` (force native).
+- `al-explorer pack-native --validate` runs native checks first and invokes `alc` only after they pass, then names the differences between the two packages. Without `--validate`, `pack-native` always uses Rust alone.
 - The native emitter builds the package directly from `app.json`, source files, package symbols, generated manifest data, and generated `SymbolReference.json`.
 - The Microsoft compiler subprocess path is asynchronous, cancellable, and has a timeout, and the process is killed on drop.
 - Analyzer-backed package diagnostics and analyzer selection belong to the Microsoft compiler path.
@@ -437,7 +448,7 @@ So symbol search, completions, object lookup, event discovery, and impact analys
 `al-lsp` and `al-explorer` keep the Microsoft AL compiler as an option and handle the steps around a build natively:
 
 - Toolchain discovery finds ALTool, `.NET`, compiler paths, bridge files, and project manifests.
-- The daemon `compile` dispatcher, LSP `al.compile`, publish path, and DAP launch compile with
+- By default, daemon `compile` and `package` and LSP `al.compile` build with
   Rust-managed `dotnet alc` when the toolchain is found, and with the verified native emitter
   (structured native diagnostics) when it is not.
 - `al.useOfficialCompiler=true` requires `alc` on every shared compile/package surface and
@@ -446,7 +457,7 @@ So symbol search, completions, object lookup, event discovery, and impact analys
 - The package cache path is selected explicitly.
 - Analyzer lists can be passed through command surfaces.
 - The Rust-managed `dotnet alc` fallback uses deterministic temp output and final handoff when possible.
-- Builds use `alc` when the toolchain is found. Native `.app` emission is the fallback, or the build path when `al.useOfficialCompiler` is `false`. Publishing to live Business Central remains the final compatibility check.
+- A native build alone does not establish Business Central compatibility. Publishing it requires `--allow-unverified-native`, and a debug launch requires `allowUnverifiedNative`.
 - Launch/debug workflows compile on launch, locate the correct `.app`, publish/deploy where needed, and connect Zed to the BC debug backend through the native adapter.
 
 Zed users get launch and attach workflows from the extension itself, without a copy of the VS Code extension.
