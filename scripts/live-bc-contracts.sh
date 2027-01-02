@@ -62,14 +62,14 @@ summarise_steps() {
 
 # Reads a contract test output on stdin and prints it with the count. Used by
 # scripts/test-release-scripts.sh.
-if [[ "${1:-}" == "--summarise-steps" ]]; then
+if [[ $# -eq 1 && "$1" == "--summarise-steps" ]]; then
     summarise_steps
     exit
 fi
 
 require_non_blank() {
     local name="$1"
-    [[ -n "${!name:-}" ]] || unavailable "$name must be set and non-blank"
+    [[ "${!name:-}" =~ [^[:space:]] ]] || unavailable "$name must be set and non-blank"
 }
 
 prepare_repository_fixture() {
@@ -93,6 +93,35 @@ prepare_repository_fixture() {
     [[ -f "$fixture_source/.vscode/launch.json.in" ]] ||
         unavailable "repository live-BC fixture is missing launch.json.in"
 
+    local fixture_project="$fixture_source"
+    if [[ "$mode" != --read-only ]]; then
+        generate_project "$fixture_source" "$tenant" "$environment"
+        fixture_project="$generated_project"
+    fi
+
+    local breakpoint_file="src/LiveContractTests.Codeunit.al"
+    local marker_count breakpoint_line
+    marker_count="$(
+        grep -c 'LIVE_BC_BREAKPOINT' "$fixture_project/$breakpoint_file" || true
+    )"
+    [[ "$marker_count" == "1" ]] ||
+        unavailable "repository live-BC fixture must contain exactly one breakpoint marker"
+    breakpoint_line="$(
+        awk '/LIVE_BC_BREAKPOINT/ { print NR; exit }' \
+            "$fixture_project/$breakpoint_file"
+    )"
+
+    export AL_LIVE_BC_PROJECT="$fixture_project"
+    export AL_LIVE_BC_CONFIG="Live BC Contract"
+    export AL_LIVE_BC_TEST_CODEUNIT_ID="98100"
+    export AL_LIVE_BC_TEST_CODEUNIT_NAME="Live Contract Tests"
+    export AL_LIVE_BC_TEST_METHOD="PublishDebugAndSnapshot"
+    export AL_LIVE_BC_BREAKPOINT_FILE="$breakpoint_file"
+    export AL_LIVE_BC_BREAKPOINT_LINE="$breakpoint_line"
+}
+
+generate_project() {
+    local fixture_source="$1" tenant="$2" environment="$3"
     generated_project="$(mktemp -d "${TMPDIR:-/tmp}/al-live-bc-contract.XXXXXX")"
     cp -R "$fixture_source/." "$generated_project/"
 
@@ -122,27 +151,22 @@ prepare_repository_fixture() {
     launch_template="${launch_template//@ENVIRONMENT@/$environment}"
     printf '%s\n' "$launch_template" >"$generated_project/.vscode/launch.json"
     rm -- "$generated_project/.vscode/launch.json.in"
-
-    local breakpoint_file="src/LiveContractTests.Codeunit.al"
-    local marker_count breakpoint_line
-    marker_count="$(
-        grep -c 'LIVE_BC_BREAKPOINT' "$generated_project/$breakpoint_file" || true
-    )"
-    [[ "$marker_count" == "1" ]] ||
-        unavailable "repository live-BC fixture must contain exactly one breakpoint marker"
-    breakpoint_line="$(
-        awk '/LIVE_BC_BREAKPOINT/ { print NR; exit }' \
-            "$generated_project/$breakpoint_file"
-    )"
-
-    export AL_LIVE_BC_PROJECT="$generated_project"
-    export AL_LIVE_BC_CONFIG="Live BC Contract"
-    export AL_LIVE_BC_TEST_CODEUNIT_ID="98100"
-    export AL_LIVE_BC_TEST_CODEUNIT_NAME="Live Contract Tests"
-    export AL_LIVE_BC_TEST_METHOD="PublishDebugAndSnapshot"
-    export AL_LIVE_BC_BREAKPOINT_FILE="$breakpoint_file"
-    export AL_LIVE_BC_BREAKPOINT_LINE="$breakpoint_line"
 }
+
+mode="${1:-}"
+if (( $# > 1 )) || { (( $# == 1 )) && [[ "$mode" != --preflight-only && "$mode" != --read-only ]]; }; then
+    unavailable "unknown argument"
+fi
+if [[ "$mode" == --read-only ]]; then
+    [[ "${AL_LIVE_BC_TENANT:-}" == 1b7a9471-d313-4aa4-99e8-7a6c762c8e7d ]] ||
+        unavailable "read-only requires the CDX tenant GUID"
+    [[ "${AL_LIVE_BC_ENVIRONMENT-Sandbox}" == Sandbox ]] ||
+        unavailable "read-only requires Sandbox"
+    if [[ ! "${AL_LIVE_BC_TIMEOUT_SECS-300}" =~ ^[1-9][0-9]{0,3}$ ]] ||
+        (( ${AL_LIVE_BC_TIMEOUT_SECS-300} > 3600 )); then
+        unavailable "read-only timeout must be from 1 through 3600"
+    fi
+fi
 
 # Name resolution needs the guarded live companies API. Preflight only checks syntax.
 if [[ ${AL_LIVE_BC_COMPANY+x} ]]; then
@@ -192,7 +216,7 @@ fi
 
 access_token="${BC_ACCESS_TOKEN:-}"
 legacy_token="${BC_TOKEN:-}"
-[[ -n "$access_token" || -n "$legacy_token" ]] ||
+[[ "$access_token" =~ [^[:space:]] || "$legacy_token" =~ [^[:space:]] ]] ||
     unavailable "BC_ACCESS_TOKEN or BC_TOKEN must provide a headless AAD bearer token"
 if [[ -n "$access_token" && -n "$legacy_token" && "$access_token" != "$legacy_token" ]]; then
     unavailable "BC_ACCESS_TOKEN and BC_TOKEN are both set to different values"
@@ -200,11 +224,30 @@ fi
 
 export AL_LIVE_BC_PROJECT="$live_project"
 
-if [[ "${1:-}" == "--preflight-only" ]]; then
+if [[ $# -eq 1 && "$1" == "--preflight-only" ]]; then
     echo "Live BC contract preflight passed; company lookup and live operations were not run."
     exit 0
 fi
-[[ $# -eq 0 ]] || unavailable "unknown argument"
+if [[ $# -eq 1 && "$1" == "--read-only" ]]; then
+    echo "Live BC read-only subset. Requires the installed fixture."
+    echo "Excluded publish and symbol download (no installation or package writes)."
+    echo "Excluded DAP attach, live test run, DAP from live test, live test snapshots, snapshot debugging and profiling (no test jobs or debug sessions)."
+    # A stale selector runs zero tests successfully. Require the exact test
+    # and its success, independently of the eight-step release summary.
+    cd -- "$repo_root"
+    if ! cargo test --frozen -p al-test-harness --test live_bc_contract \
+        live_bc_read_only_contract -- --exact --ignored --format pretty --test-threads=1 |
+        awk '
+            /^running [0-9]+ tests?$/ { runs++; count += $2 }
+            /^test live_bc_read_only_contract \.\.\. ok$/ { passed++ }
+            END { exit !(runs == 1 && count == 1 && passed == 1) }
+        '; then
+        echo "Read-only contract failed or incomplete. Check target, company and installed fixture. No publish attempted." >&2
+        exit 1
+    fi
+    echo "PASS read-only: company metadata, liveCustomers, liveWork"
+    exit 0
+fi
 
 echo "=== Live Business Central contract profile ==="
 echo "The bearer token is present and will not be printed."

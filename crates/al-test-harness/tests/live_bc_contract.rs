@@ -1,11 +1,13 @@
 //! Strict, environment-gated Business Central integration contract.
 //!
-//! This test is ignored in the self-contained suite and is run only by
-//! `make live-bc-contracts`. Missing inputs are not a pass: the Make target
+//! Live tests are ignored by default. Use scripts/live-bc-contracts.sh
+//! for the full or read-only profile. Missing inputs are not a pass: the Make target
 //! exits 2 before Cargo starts, and a direct ignored run reports UNAVAILABLE.
 
 #[path = "support/dap_client.rs"]
 mod dap_client;
+#[path = "support/read_only_contract.rs"]
+mod read_only_contract;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,36 @@ fn timeout_duration() -> AnyResult<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+// A future fixture GET has no session ID yet. Native attach forwards both
+// selectors from launch.json, whereas the capture commands use the caller.
+// Only the adapter's defaults can describe the same next-request contract.
+fn fixture_attach_scope(user: Option<&str>, session: Option<i64>) -> io::Result<()> {
+    if user != Some("") || session != Some(-1) {
+        return Err(failure(
+            "UNAVAILABLE: remove userId and sessionId overrides from the fixture configuration",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn fixture_attach_refuses_other_users_and_existing_sessions() {
+    fixture_attach_scope(Some(""), Some(-1)).unwrap();
+    for (user, session) in [
+        (Some("other-principal"), Some(-1)),
+        (Some(" "), Some(-1)),
+        (Some(""), Some(0)),
+        (Some(""), Some(12345)),
+        (Some(""), Some(-2)),
+        (None, Some(-1)),
+        (Some(""), None),
+    ] {
+        let error = fixture_attach_scope(user, session).unwrap_err().to_string();
+        assert!(error.starts_with("UNAVAILABLE:"));
+        assert!(!error.contains("other-principal") && !error.contains("12345"));
+    }
+}
+
 fn selected_server_config(project: &Path, name: &str) -> AnyResult<BcServerConfig> {
     let launch = find_launch_config(project)
         .map_err(|_| failure("invalid launch configuration"))?
@@ -71,6 +103,13 @@ fn selected_server_config(project: &Path, name: &str) -> AnyResult<BcServerConfi
         )
         .into());
     }
+    // Missing fields take the native defaults. An explicit null or wrong
+    // type must fail before the first request, just like an override.
+    let args = &selected.debug_args;
+    fixture_attach_scope(
+        args.get("userId").map_or(Some(""), Value::as_str),
+        args.get("sessionId").map_or(Some(-1), Value::as_i64),
+    )?;
     Ok(selected.clone())
 }
 
@@ -185,6 +224,99 @@ struct LiveContract {
     api: ApiClient,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ContractMode {
+    Full,
+    ReadOnly,
+}
+
+fn contract_server(
+    mode: ContractMode,
+    project: &Path,
+    name: &str,
+    tenant: &str,
+) -> AnyResult<BcServerConfig> {
+    if mode == ContractMode::Full {
+        return selected_server_config(project, name);
+    }
+    let cdx = al_bc::tenant_guard::TEST_DEMO_TENANT;
+    if tenant != cdx {
+        return Err(failure("read-only requires CDX").into());
+    }
+    // find_launch_config needs a generated file. Pin the repository fixture
+    // in memory instead, without ever creating a publishable project.
+    if project == repository_live_fixture().canonicalize()? {
+        if name != "Live BC Contract" {
+            return Err(failure("unexpected repository configuration").into());
+        }
+        return Ok(BcServerConfig {
+            name: name.into(),
+            environment_type: al_bc::launch::EnvironmentType::Sandbox,
+            environment_name: Some("Sandbox".into()),
+            tenant: Some(cdx.into()),
+            authentication: AuthMethod::AAD,
+            server: None,
+            server_instance: None,
+            port: None,
+            accept_invalid_certs: false,
+            debug_args: json!({}),
+        });
+    }
+    let server = selected_server_config(project, name)?;
+    if server.environment_name.as_deref() != Some("Sandbox") {
+        return Err(failure("read-only requires Sandbox").into());
+    }
+    Ok(server)
+}
+
+#[test]
+fn read_only_pins_the_repository_target_without_generating_a_project() -> AnyResult<()> {
+    let project = repository_live_fixture().canonicalize()?;
+    let select = |name, tenant| contract_server(ContractMode::ReadOnly, &project, name, tenant);
+    let cdx = al_bc::tenant_guard::TEST_DEMO_TENANT;
+    let server = select("Live BC Contract", cdx)?;
+    assert_eq!(server.tenant.as_deref(), Some(cdx));
+    assert_eq!(server.environment_name.as_deref(), Some("Sandbox"));
+    assert_eq!(server.authentication, AuthMethod::AAD);
+    assert!(select("other", cdx).is_err());
+    assert!(select("Live BC Contract", "other").is_err());
+    Ok(())
+}
+
+#[test]
+fn read_only_refuses_redirected_custom_launch_settings() -> AnyResult<()> {
+    let project = tempfile::tempdir()?;
+    let dir = project.path().join(".vscode");
+    std::fs::create_dir(&dir)?;
+    let cdx = al_bc::tenant_guard::TEST_DEMO_TENANT;
+    let original = json!({
+        "type": "al", "name": "test", "request": "launch",
+        "environmentType": "Sandbox", "environmentName": "Sandbox",
+        "tenant": cdx, "authentication": "MicrosoftEntraID"
+    });
+    let select = |configs: Value| -> AnyResult<BcServerConfig> {
+        std::fs::write(
+            dir.join("launch.json"),
+            json!({"configurations": configs}).to_string(),
+        )?;
+        contract_server(ContractMode::ReadOnly, project.path(), "test", cdx)
+    };
+    select(json!([original]))?;
+    assert!(select(json!([original, original])).is_err());
+    for (key, value) in [
+        ("environmentName", json!("Other")),
+        ("environmentType", json!("Production")),
+        ("userId", json!("other")),
+        ("sessionId", json!(42)),
+        ("sessionId", Value::Null),
+    ] {
+        let mut changed = original.clone();
+        changed[key] = value;
+        assert!(select(json!([changed])).is_err(), "{key}");
+    }
+    Ok(())
+}
+
 impl LiveContract {
     /// The tenant GUID the launch configuration names.
     fn tenant(&self) -> AnyResult<String> {
@@ -195,7 +327,7 @@ impl LiveContract {
             .ok_or_else(|| failure("UNAVAILABLE: the launch configuration has no tenant").into())
     }
 
-    async fn from_env() -> AnyResult<Self> {
+    async fn from_env(mode: ContractMode) -> AnyResult<Self> {
         let project = PathBuf::from(required_env("AL_LIVE_BC_PROJECT")?).canonicalize()?;
         if !project.join("app.json").is_file() {
             return Err(failure("UNAVAILABLE: AL_LIVE_BC_PROJECT has no app.json").into());
@@ -218,8 +350,8 @@ impl LiveContract {
         let timeout_ms = u64::try_from(operation_timeout.as_millis())
             .map_err(|_| failure("live BC timeout does not fit milliseconds"))?;
         check_breakpoint_file(&project, &breakpoint_file)?;
-        let mut server = selected_server_config(&project, &config_name)?;
         let tenant = required_env("AL_LIVE_BC_TENANT")?;
+        let mut server = contract_server(mode, &project, &config_name, &tenant)?;
         let registry = al_bc::tenant_guard::load_registry(&al_bc::tenant_guard::registry_path())?;
         al_bc::tenant_guard::require(Some(&tenant), None, server.tenant.as_deref(), &registry)
             .map_err(|_| failure("UNAVAILABLE: tenant guard refused the live target"))?;
@@ -1201,7 +1333,7 @@ impl ApiClient {
             return Err(failure("invalid test company setting").into());
         }
         let base = api_base(server)?;
-        let token = al_bc::http_auth::access_token_from_env()?
+        let token = al_bc::http_auth::access_token_for_tenant(server.tenant.as_deref())?
             .ok_or_else(|| failure("UNAVAILABLE: BC_ACCESS_TOKEN or BC_TOKEN is required"))?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1255,19 +1387,13 @@ impl ApiClient {
     /// The fixture's API page, whose AL code a debugger, a snappoint and a
     /// sampling profile can see.
     fn fixture_url(&self) -> String {
-        format!(
-            "{}/alzed/contract/v1.0/companies({})/liveCustomers?$top=1&$select=id",
-            self.base, self.company
-        )
+        read_only_contract::customer_url(&self.base, &self.company)
     }
 
     /// `rows` rows of the fixture's work page. Each row runs a loop of about
     /// 2 ms, so this sets how long one request takes.
     fn work_url(&self, rows: u32) -> String {
-        format!(
-            "{}/alzed/contract/v1.0/companies({})/liveWork?$top={rows}",
-            self.base, self.company
-        )
+        read_only_contract::work_url(&self.base, &self.company, rows)
     }
 
     /// GET each fixture page until it answers. After a publish, the API can
@@ -1282,10 +1408,7 @@ impl ApiClient {
                 let status = response.status();
                 if status.is_success() {
                     let body: Value = response.json().await?;
-                    if !body["value"]
-                        .as_array()
-                        .is_some_and(|rows| !rows.is_empty())
-                    {
+                    if read_only_contract::fixture_rows(&body).is_none() {
                         return Err(failure("fixture API baseline requires a row").into());
                     }
                     break;
@@ -1601,47 +1724,6 @@ async fn capture_snapshot(
     }
 }
 
-/// Copy the zip and profile of a failed check out of the project, which the
-/// script deletes when it ends, and say where they are.
-fn keep_capture(stopped: &Value) -> String {
-    let files: Vec<&Path> = ["zipPath", "profilePath"]
-        .iter()
-        .filter_map(|field| stopped[field].as_str().map(Path::new))
-        .collect();
-    if files.is_empty() {
-        return "The server sent no file".to_string();
-    }
-    let copied = tempfile::Builder::new()
-        .prefix("al-live-bc-profile-")
-        .tempdir()
-        .map(|directory| directory.keep())
-        .and_then(|directory| {
-            for file in files {
-                std::fs::copy(file, directory.join(file.file_name().unwrap_or_default()))?;
-            }
-            Ok(directory)
-        });
-    match copied {
-        Ok(directory) => format!("The capture is kept in {}", directory.display()),
-        Err(error) => format!("The capture could not be copied: {error}"),
-    }
-}
-
-#[test]
-fn a_failed_profile_check_keeps_the_capture_outside_the_project() {
-    let project = tempfile::tempdir().unwrap();
-    let profile = project.path().join("c.alcpuprofile");
-    std::fs::write(&profile, "{}").unwrap();
-    let said = keep_capture(&json!({"zipPath": null, "profilePath": profile}));
-    drop(project);
-    let directory = PathBuf::from(said.strip_prefix("The capture is kept in ").unwrap());
-    assert_eq!(
-        std::fs::read_to_string(directory.join("c.alcpuprofile")).unwrap(),
-        "{}"
-    );
-    std::fs::remove_dir_all(directory).unwrap();
-}
-
 /// The trigger of the fixture's work page that runs a loop for every row.
 const SAMPLED_METHOD: &str = "OnAfterGetRecord";
 /// The id of that page. A hotspot names its object by a URL such as
@@ -1791,23 +1873,16 @@ async fn step_profile(contract: &LiveContract) -> AnyResult<String> {
     }
     let stopped = cli_json(contract, &["profile", "stop", "--context", &context])?;
     let load = format!("{requests} request(s) for {PROFILED_ROWS} rows each");
-    match stopped["profilePath"].as_str() {
-        Some(path) if Path::new(path).is_file() => {
-            let evidence = cli_json(contract, &["profile", "analyze", path, "--top", "1000"])
-                .map_err(|error| error.to_string())
-                .and_then(|analysis| profile_evidence(&analysis))
-                .map_err(|reason| {
-                    failure(format!("{reason} after {load}. {}", keep_capture(&stopped)))
-                })?;
-            pass(format!("{evidence}, after {load}"))
-        }
-        _ => Err(failure(format!(
-            "no profile came back after {load}: {}. {}",
-            first_line(&stopped.to_string()),
-            keep_capture(&stopped)
-        ))
-        .into()),
-    }
+    // A failed check may describe another request. Leave files under the
+    // normal project cleanup policy, never copy them to a persistent tempdir.
+    let path = stopped["profilePath"]
+        .as_str()
+        .filter(|path| Path::new(path).is_file())
+        .ok_or_else(|| failure(format!("no profile came back after {load}")))?;
+    let analysis = cli_json(contract, &["profile", "analyze", path, "--top", "1000"])?;
+    let evidence =
+        profile_evidence(&analysis).map_err(|reason| failure(format!("{reason} after {load}")))?;
+    pass(format!("{evidence}, after {load}"))
 }
 
 /// symbol download (server route, dev/packages)
@@ -1845,10 +1920,31 @@ fn print_summary(reports: &[StepReport]) {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires explicit live inputs and an installed fixture; use --read-only"]
+async fn live_bc_read_only_contract() -> AnyResult<()> {
+    let api = LiveContract::from_env(ContractMode::ReadOnly)
+        .await
+        .map_err(|_| failure("UNAVAILABLE: live target or company resolution failed"))?
+        .api;
+    read_only_contract::check(&api.base, &api.company, &api.name, |url| {
+        let request = api.get(&url);
+        async move {
+            let response = request.send().await.ok()?;
+            if response.status() != reqwest::StatusCode::OK {
+                return None;
+            }
+            response.json().await.ok()
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit live Business Central inputs; run via make live-bc-contracts"]
 async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
-    let contract = LiveContract::from_env().await?;
+    let contract = LiveContract::from_env(ContractMode::Full).await?;
     // Keep all eight evidence rows, but never run through a failed prerequisite.
     let mut blocked = false;
     let mut reports = Vec::new();
@@ -1923,7 +2019,7 @@ async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit live Business Central inputs"]
 async fn live_bc_dap_attach_repeats() -> AnyResult<()> {
-    let contract = LiveContract::from_env().await?;
+    let contract = LiveContract::from_env(ContractMode::Full).await?;
     let runs: usize = std::env::var("AL_LIVE_BC_DAP_RUNS")
         .ok()
         .map(|runs| runs.parse())
