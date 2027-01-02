@@ -589,16 +589,22 @@ fn overload_error<'a>(
         // alc reports the conversions against the first same-arity declaration.
         [] => Some(OverloadError::NoMatch(fitting.first()?)),
         [left, right] => {
-            // With identical numeric inputs and reversed parameter types,
+            // For a tie with reversed numeric parameter types,
             // each method wins one exact match and needs the same conversion.
-            // Equal types alone are insufficient. Narrow(1, 300) can
-            // select (Byte, Integer) because 300 does not fit in Byte.
             let [(a, lhs), (b, rhs)] = sources else {
                 return None;
             };
             let first = left.parameters[0].variable.whole()?;
             let second = left.parameters[1].variable.whole()?;
-            (lhs == rhs
+            // Every Integer fits in Decimal, even when the expressions differ.
+            // Keep the text guard for other pairs: Narrow(1, 300) selects
+            // (Byte, Integer) because 300 does not fit in Byte.
+            let widens_to_decimal = matches!(a, Type::Integer)
+                && matches!(
+                    (&first, &second),
+                    (Type::Integer, Type::Decimal) | (Type::Decimal, Type::Integer)
+                );
+            ((lhs == rhs || widens_to_decimal)
                 && a == b
                 && a.is_number()
                 && first.is_number()
@@ -2065,7 +2071,10 @@ fn local_overload_diagnostics_match_alc() {
             (6, 14, "AL0133"),
             (6, 20, "AL0133"),
             (7, 9, "AL0196"),
-            (8, 15, "AL0133"),
+            (8, 9, "AL0196"),
+            (9, 9, "AL0196"),
+            (10, 9, "AL0196"),
+            (11, 15, "AL0133"),
         ],
         "{:?}",
         built.diagnostics
