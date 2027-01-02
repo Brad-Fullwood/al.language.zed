@@ -162,9 +162,10 @@ if [[ "$mode" == --read-only ]]; then
         unavailable "read-only requires the CDX tenant GUID"
     [[ "${AL_LIVE_BC_ENVIRONMENT-Sandbox}" == Sandbox ]] ||
         unavailable "read-only requires Sandbox"
-    [[ "${AL_LIVE_BC_TIMEOUT_SECS-300}" =~ ^[1-9][0-9]{0,3}$ ]] &&
-        (( ${AL_LIVE_BC_TIMEOUT_SECS-300} <= 3600 )) ||
+    if [[ ! "${AL_LIVE_BC_TIMEOUT_SECS-300}" =~ ^[1-9][0-9]{0,3}$ ]] ||
+        (( ${AL_LIVE_BC_TIMEOUT_SECS-300} > 3600 )); then
         unavailable "read-only timeout must be from 1 through 3600"
+    fi
 fi
 
 # Name resolution needs the guarded live companies API. Preflight only checks syntax.
