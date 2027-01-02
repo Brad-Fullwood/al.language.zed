@@ -504,8 +504,8 @@ async fn multi_root_watches_secondary_and_restores_only_in_scope_after_edits() {
     assert!(!index.files.contains_key(&saved));
 }
 
-async fn start_explicit_folders(
-    roots: [&std::path::Path; 2],
+async fn start_explicit_folders<const N: usize>(
+    roots: [&std::path::Path; N],
     root_uri: Option<Url>,
 ) -> LspService<AlLsp> {
     let (service, mut socket) = LspService::new(AlLsp::new);
@@ -1247,6 +1247,119 @@ async fn multi_root_document_packages_follow_the_app_in_both_root_orders() {
         );
         let loose = Url::from_file_path(base.join("Loose.al")).unwrap();
         assert!(server.document_workspace(&loose).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn open_loose_and_virtual_documents_keep_local_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let a = base.join("A");
+    let b = base.join("B");
+    ledger_fixture(&a, 50101, "OldFlag", "Boolean");
+    ledger_fixture(&b, 50102, "NewFlag", "Integer");
+    let loose = base.join("Loose.al");
+    let virtual_file = al_symbols::virtual_file::cache_dir().join("LocalProbe.al");
+    assert!(al_workspace::is_virtual_package_file(&virtual_file));
+    for (first, second) in [(&a, None), (&a, Some(&b)), (&b, Some(&a))] {
+        let root = Some(Url::from_directory_path(first).unwrap());
+        let service = match second {
+            Some(other) => start_explicit_folders([first, other], root).await,
+            None => start_explicit_folders([first], root).await,
+        };
+        let server = service.inner();
+        for path in [&loose, &virtual_file] {
+            let uri = Url::from_file_path(path).unwrap();
+            let text = r#"codeunit 50200 LocalProbe
+{
+    procedure RunIt()
+    var
+        LocalValue: Integer;
+        Entry: Record "Probe Ledger";
+    begin
+        LocalValue := 1;
+        Consume(LocalValue);
+        Entry.SharedValue := 1;
+    end;
+    local procedure Consume(Amount: Integer) begin end;
+}"#;
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), text.into(), 1)
+                .unwrap();
+            let point = |line, column| TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(line, column),
+            };
+            let hover = server
+                .hover(HoverParams {
+                    text_document_position_params: point(7, 10),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let HoverContents::Markup(content) = hover.contents else {
+                panic!("expected Markdown for {uri}")
+            };
+            assert!(content.value.contains("LocalValue: Integer"), "{uri}");
+            let Some(GotoDefinitionResponse::Array(targets)) = server
+                .goto_definition(GotoDefinitionParams {
+                    text_document_position_params: point(7, 10),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("missing definition for {uri}")
+            };
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].uri, uri);
+            assert_eq!(targets[0].range.start, Position::new(4, 8));
+            let completion = |line, column| {
+                server.completion(CompletionParams {
+                    text_document_position: point(line, column),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: None,
+                })
+            };
+            let Some(CompletionResponse::Array(items)) = completion(7, 11).await.unwrap() else {
+                panic!("missing locals for {uri}")
+            };
+            assert!(items.iter().any(|item| item.label == "LocalValue"), "{uri}");
+            let help = server
+                .signature_help(SignatureHelpParams {
+                    text_document_position_params: point(8, 16),
+                    work_done_progress_params: Default::default(),
+                    context: None,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                help.signatures
+                    .iter()
+                    .any(|s| s.label.contains("Amount: Integer")),
+                "{uri}"
+            );
+            if path == &loose || second.is_some() {
+                let fields = match completion(9, 14).await.unwrap() {
+                    Some(CompletionResponse::Array(items)) => items,
+                    Some(CompletionResponse::List(list)) => list.items,
+                    None => Vec::new(),
+                };
+                assert!(
+                    !fields.iter().any(|item| matches!(
+                        item.label.as_str(),
+                        "OldFlag" | "NewFlag" | "SharedValue"
+                    )),
+                    "{uri}"
+                );
+            }
+        }
     }
 }
 

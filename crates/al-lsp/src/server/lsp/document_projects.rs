@@ -72,10 +72,21 @@ impl AlServer {
             .await
             .as_ref()
             .and_then(|uri| uri.to_file_path().ok());
+        // A project view needs a trusted package owner. Open buffers can
+        // still use the native queries and cached parses without either
+        // the primary package index or unrelated workspace declarations.
+        let local = || {
+            main.documents.contains(uri).then(|| {
+                let mut view = Workspace::new();
+                view.documents = Arc::clone(&main.documents);
+                view.builtins = Arc::clone(&main.builtins);
+                Arc::new(view)
+            })
+        };
         let root = match self.document_owner(uri, primary.as_deref(), base.as_deref()) {
             Some(Owner::Main) => return Ok(Some(Arc::clone(main))),
             Some(Owner::App(root)) => root,
-            None => return Ok(None),
+            None => return Ok(local()),
         };
         let config = main.config.read().await.clone();
         let main = Arc::clone(main);
@@ -87,6 +98,7 @@ impl AlServer {
             projects.resolve(&main, &controls, root, config)
         })
         .await
+        .map(|view| view.or_else(local))
         .map_err(|error| internal_error(format!("document package worker failed: {error}")))
     }
 }
