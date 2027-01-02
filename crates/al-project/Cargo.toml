@@ -6,6 +6,7 @@ license.workspace = true
 description = "AL project discovery (app.json / .alpackages / NuGet feeds), merged workspace configuration (AlConfig), ALTool toolchain discovery + validation, and the unified AlError/DiscoveryError hierarchy"
 repository.workspace = true
 [dependencies]
+al-symbols = { path = "../al-symbols", version = "0.1.0", default-features = false }
 al-types = { path = "../al-types", version = "0.1.0" }
 al-bc = { path = "../al-bc", version = "0.1.0" }
 al-semantic = { path = "../al-semantic", version = "0.1.0" }

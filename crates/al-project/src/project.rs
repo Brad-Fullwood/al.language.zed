@@ -163,7 +163,7 @@ impl AlProject {
         &mut self,
         config: &crate::config::AlConfig,
     ) -> Result<(), DiscoveryError> {
-        let selection = configured_symbol_packages(&self.root, config)?;
+        let selection = select_symbol_packages(&self.root, config, &self.app_json.dependencies)?;
         self.packages_dir = selection.packages_dir;
         self.packages = selection.packages;
         Ok(())
@@ -180,13 +180,29 @@ fn resolve_project_path(project_root: &Path, path: &Path) -> PathBuf {
 
 /// Resolve and scan every symbol-package folder configured for a project.
 ///
-/// The primary cache wins exact filename collisions, followed by
+/// The primary cache wins ties for a package identity and version, followed by
 /// `appLocalFolderPaths` in settings order. The scan itself is strict:
 /// unreadable paths and non-directories are returned as errors, while missing
 /// optional folders are treated as empty.
 pub fn configured_symbol_packages(
     project_root: &Path,
     config: &crate::config::AlConfig,
+) -> Result<SymbolPackageSelection, DiscoveryError> {
+    // Native verification still needs a package inventory for invalid app.json.
+    let manifest = load_app_manifest(project_root).ok();
+    select_symbol_packages(
+        project_root,
+        config,
+        manifest
+            .as_ref()
+            .map_or(&[], |app| app.dependencies.as_slice()),
+    )
+}
+
+fn select_symbol_packages(
+    project_root: &Path,
+    config: &crate::config::AlConfig,
+    dependencies: &[AppDependency],
 ) -> Result<SymbolPackageSelection, DiscoveryError> {
     let (packages_dir, mut folders) = symbol_package_folders(project_root, config);
     // A folder written inside the project that a repository link carries
@@ -202,7 +218,7 @@ pub fn configured_symbol_packages(
         }
         !escapes
     });
-    let packages = scan_package_folders(&folders)?;
+    let packages = scan_package_folders(&folders, dependencies)?;
     Ok(SymbolPackageSelection {
         packages_dir,
         packages,
@@ -527,7 +543,7 @@ fn try_load_project(dir: &Path) -> Result<Option<AlProject>, DiscoveryError> {
         );
         Vec::new()
     } else {
-        scan_packages(&packages_dir)?
+        scan_package_folders(std::slice::from_ref(&packages_dir), &manifest.dependencies)?
     };
     let (server_configs, launch_config_error) = load_launch_configs(dir);
 
@@ -541,16 +557,45 @@ fn try_load_project(dir: &Path) -> Result<Option<AlProject>, DiscoveryError> {
     }))
 }
 
-fn scan_packages(packages_dir: &Path) -> Result<Vec<PathBuf>, DiscoveryError> {
-    scan_package_folders(&[packages_dir.to_path_buf()])
+fn package_guid(id: &str) -> Option<String> {
+    al_types::app_json::normalized_guid(id)
+        .filter(|id| id != "00000000-0000-0000-0000-000000000000")
 }
 
-/// Scan the configured package folders in priority order.
-///
-/// Directory iteration is sorted within each folder for deterministic startup.
-/// Exact duplicate filenames are kept from the first (highest-priority) folder,
-/// then versioned package filenames are collapsed to their newest version.
-fn scan_package_folders(folders: &[PathBuf]) -> Result<Vec<PathBuf>, DiscoveryError> {
+/// A direct dependency can be renamed. Its GUID wins over a display-name
+/// collision with another dependency. Unrelated and implicit apps have no
+/// direct constraint, so this is deliberately not an allowlist.
+fn matches_direct_dependencies(
+    id: &str,
+    app: &al_symbols::manifest::NavxManifest,
+    direct: &[(String, &AppDependency)],
+) -> bool {
+    if let Some((_, dep)) = direct.iter().find(|(key, _)| key == id) {
+        return dep.version.is_empty()
+            || app.version.is_empty()
+            || al_symbols::model::version_at_least(&app.version, &dep.version);
+    }
+    !direct.iter().any(|(_, dep)| {
+        !dep.name.is_empty()
+            && !dep.publisher.is_empty()
+            && app.name.eq_ignore_ascii_case(&dep.name)
+            && app.publisher.eq_ignore_ascii_case(&dep.publisher)
+    })
+}
+
+/// Scan in folder priority order. Resolve identities before discarding any
+/// duplicate filenames: a higher priority folder can contain an incompatible app.
+fn scan_package_folders(
+    folders: &[PathBuf],
+    dependencies: &[AppDependency],
+) -> Result<Vec<PathBuf>, DiscoveryError> {
+    use al_symbols::model::version_at_least;
+
+    let direct: Vec<_> = dependencies
+        .iter()
+        .filter_map(|dep| package_guid(&dep.id).map(|id| (id, dep)))
+        .collect();
+    let mut selected = std::collections::HashMap::<String, (String, PathBuf)>::new();
     let mut packages = Vec::new();
     let mut seen_filenames = std::collections::HashSet::new();
 
@@ -630,6 +675,28 @@ fn scan_package_folders(folders: &[PathBuf]) -> Result<Vec<PathBuf>, DiscoveryEr
         folder_packages.sort();
 
         for path in folder_packages {
+            // The symbol loader already reads NAVX metadata, but its per-ID
+            // deduplication runs after discovery and cannot recover a discarded path.
+            let identified = al_symbols::app_reader::read_app_manifest_file(&path)
+                .ok()
+                .and_then(|app| package_guid(&app.app_id).map(|id| (id, app)));
+            if let Some((id, app)) = identified {
+                if !matches_direct_dependencies(&id, &app, &direct) {
+                    continue;
+                }
+                if let Some((version, _)) = selected.get(&id) {
+                    // Keep folder priority on ties and incomparable versions, as in SymbolIndex.
+                    if !version_at_least(&app.version, version)
+                        || version_at_least(version, &app.version)
+                    {
+                        continue;
+                    }
+                }
+                selected.insert(id, (app.version, path));
+                continue;
+            }
+            // Preserve filename precedence and loader diagnostics for legacy
+            // packages without usable identity metadata and unreadable archives.
             let filename = path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_lowercase())
@@ -640,7 +707,10 @@ fn scan_package_folders(folders: &[PathBuf]) -> Result<Vec<PathBuf>, DiscoveryEr
         }
     }
 
-    Ok(dedup_package_versions(packages))
+    let mut packages = dedup_package_versions(packages);
+    packages.extend(selected.into_values().map(|(_, path)| path));
+    packages.sort();
+    Ok(packages)
 }
 
 /// Keep only the highest version when `.alpackages` holds several versions
@@ -1022,7 +1092,7 @@ mod tests {
         symlink(folder.join("Real.app"), folder.join("GoodLink.app")).unwrap();
 
         let packages =
-            scan_package_folders(std::slice::from_ref(&folder)).expect("scan must not fail");
+            scan_package_folders(std::slice::from_ref(&folder), &[]).expect("scan must not fail");
         let names: Vec<String> = packages
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -1469,7 +1539,7 @@ mod tests {
         std::fs::write(&primary_app, b"primary").unwrap();
         std::fs::write(local.join("Vendor_App_1.0.0.0.app"), b"duplicate").unwrap();
 
-        let result = scan_package_folders(&[primary, local]).unwrap();
+        let result = scan_package_folders(&[primary, local], &[]).unwrap();
         assert_eq!(result, vec![primary_app]);
     }
 

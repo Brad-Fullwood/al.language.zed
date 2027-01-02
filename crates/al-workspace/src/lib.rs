@@ -634,6 +634,8 @@ struct ProjectFileStamps {
     /// set was loaded under a stamp, and the first refresh then records one
     /// and leaves the symbol index as it is.
     packages: Option<u64>,
+    /// A manifest edit can invalidate the index even when no .app moved.
+    dependencies_changed: bool,
 }
 
 /// Cached code-lens reference counts, keyed to the generation and document
@@ -2127,10 +2129,10 @@ pub async fn refresh_project_files(workspace: &Arc<Workspace>) {
         };
         let mut stamps = workspace.project_file_stamps.lock().await;
         let checking = std::time::Instant::now();
-        refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+        refresh_manifest_and_launch_files(workspace, &root, &mut stamps).await;
         let manifest_us = checking.elapsed().as_micros() as u64;
         let packages = std::time::Instant::now();
-        refresh_package_folders(workspace, &root, &mut stamps.packages).await;
+        refresh_package_folders(workspace, &root, &mut stamps).await;
         tracing::debug!(
             manifest_us,
             packages_us = packages.elapsed().as_micros() as u64,
@@ -2148,14 +2150,17 @@ pub async fn refresh_project_files(workspace: &Arc<Workspace>) {
 ///
 /// For the language server. Its editor overlays are `.al` documents only: the
 /// editor sends it no `app.json` or debug configuration file, so the disk
-/// holds the newest copy of them. It loads the symbol package folders through
-/// its own generation publication, so they are left out here.
+/// holds the newest copy of them. Only a change to direct dependencies
+/// requires rebuilding the editor's package index under its publication lock.
 pub async fn refresh_manifest_files(workspace: &Workspace) {
     let Some(root) = loaded_project_root(workspace).await else {
         return;
     };
     let mut stamps = workspace.project_file_stamps.lock().await;
-    refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+    refresh_manifest_and_launch_files(workspace, &root, &mut stamps).await;
+    if stamps.dependencies_changed {
+        refresh_package_folders(workspace, &root, &mut stamps).await;
+    }
 }
 
 /// For a caller that has itself loaded every package now in the folders, so
@@ -2182,8 +2187,9 @@ async fn loaded_project_root(workspace: &Workspace) -> Option<PathBuf> {
 async fn refresh_manifest_and_launch_files(
     workspace: &Workspace,
     root: &Path,
-    last: &mut Option<u64>,
+    stamps: &mut ProjectFileStamps,
 ) {
+    let last = &mut stamps.files;
     // Taken before the files are read, so an edit that lands during the read
     // moves the fingerprint again and is read on the next call.
     let fingerprint = al_project::project::project_files_fingerprint(root);
@@ -2199,7 +2205,10 @@ async fn refresh_manifest_and_launch_files(
         return;
     };
     match manifest {
-        Ok(manifest) => project.app_json = manifest,
+        Ok(manifest) => {
+            stamps.dependencies_changed |= project.app_json.dependencies != manifest.dependencies;
+            project.app_json = manifest;
+        }
         Err(error) => tracing::warn!(
             %error,
             "workspace: app.json does not load, the manifest read before stays in use"
@@ -2226,17 +2235,22 @@ async fn refresh_manifest_and_launch_files(
 /// load is skipped with a warning, as at startup. A folder that cannot be
 /// listed leaves the packages loaded before in use, and the next call lists
 /// the folders again.
-async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut Option<u64>) {
+async fn refresh_package_folders(
+    workspace: &Workspace,
+    root: &Path,
+    stamps: &mut ProjectFileStamps,
+) {
+    let last = &mut stamps.packages;
     let config = workspace.config.read().await.clone();
     // Taken before the folders are listed, so a package that lands while
     // they load moves the stamp again and is loaded on the next call.
     let fingerprint = al_project::project::package_folders_fingerprint(root, &config);
     // No stamp yet, so the packages loaded with the project stay in use.
-    if last.is_none() {
+    if !stamps.dependencies_changed && last.is_none() {
         *last = Some(fingerprint);
         return;
     }
-    if *last == Some(fingerprint) {
+    if !stamps.dependencies_changed && *last == Some(fingerprint) {
         return;
     }
     let Some(mut project) = workspace.project.read().await.clone() else {
@@ -2289,6 +2303,7 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     // Stored after the publish. A listing or worker failure returns above
     // before this line, so the stamp stays and the next call tries again.
     *last = Some(fingerprint);
+    stamps.dependencies_changed = false;
     tracing::info!(
         root = %root.display(),
         packages = loaded.len(),
