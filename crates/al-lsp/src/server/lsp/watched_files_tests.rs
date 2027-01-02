@@ -1081,8 +1081,16 @@ async fn multi_root_document_packages_follow_the_app_in_both_root_orders() {
     for roots in [[a.as_path(), b.as_path()], [b.as_path(), a.as_path()]] {
         let service = start_explicit_folders(roots, None).await;
         let server = service.inner();
-        for uri in [&second, &first] {
-            let source = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+        for (uri, flag) in [(&second, "NewFlag"), (&first, "OldFlag")] {
+            // Assignment completion filters by type. Both flags are Boolean,
+            // while SharedValue in the second package is Integer.
+            let source = std::fs::read_to_string(uri.to_file_path().unwrap())
+                .unwrap()
+                .replace("var Entry:", "var Flag: Boolean; Entry:")
+                .replace(
+                    "    end;",
+                    &format!("        Flag := Entry.{flag};\n    end;"),
+                );
             server
                 .workspace
                 .documents
@@ -1099,7 +1107,10 @@ async fn multi_root_document_packages_follow_the_app_in_both_root_orders() {
             };
             let Some(CompletionResponse::Array(items)) = server
                 .completion(CompletionParams {
-                    text_document_position: point(0),
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier::new(uri.clone()),
+                        position: Position::new(6, "        Flag := Entry.".len() as u32),
+                    },
                     work_done_progress_params: Default::default(),
                     partial_result_params: Default::default(),
                     context: None,
