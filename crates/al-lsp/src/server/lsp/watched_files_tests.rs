@@ -946,11 +946,28 @@ async fn multi_root_outside_overlay_cannot_evict_a_saved_file_at_the_limit() {
 }
 
 fn ledger_fixture(root: &std::path::Path, id: u32, flag: &str, kind: &str) -> Url {
+    // Even the dependency GUID, version and filename match across apps.
+    ledger_dependency(
+        root,
+        id,
+        flag,
+        kind,
+        "44f72e14-33ae-48dc-b10b-b429d75dd6fa",
+        50111,
+    )
+}
+
+fn ledger_dependency(
+    root: &std::path::Path,
+    id: u32,
+    flag: &str,
+    kind: &str,
+    dep: &str,
+    table: u32,
+) -> Url {
     use std::io::Write;
     let packages = root.join(".alpackages");
     std::fs::create_dir_all(&packages).unwrap();
-    // Even the dependency GUID, version and filename match across apps.
-    let dep = "44f72e14-33ae-48dc-b10b-b429d75dd6fa";
     let manifest = serde_json::json!({
         "id": format!("00000000-0000-0000-0000-{id:012}"),
         "name": format!("Client{id}"), "publisher": "Tests", "version": "1.0.0.0",
@@ -962,7 +979,7 @@ fn ledger_fixture(root: &std::path::Path, id: u32, flag: &str, kind: &str) -> Ur
     zip.start_file("NavxManifest.xml", options).unwrap();
     write!(zip, r#"<?xml version="1.0"?><Package><App Id="{dep}" Name="Ledgers" Publisher="Tests" Version="1.0.0.0" /></Package>"#).unwrap();
     zip.start_file("SymbolReference.json", options).unwrap();
-    let symbols = serde_json::json!({"Tables": [{"Id": 50111, "Name": "Probe Ledger", "Fields": [
+    let symbols = serde_json::json!({"AppId": dep, "Name": "Ledgers", "Publisher": "Tests", "Version": "1.0.0.0", "Tables": [{"Id": table, "Name": "Probe Ledger", "Fields": [
         {"Id": 10, "Name": flag, "TypeDefinition": {"Name": "Boolean"}},
         {"Id": 20, "Name": "SharedValue", "TypeDefinition": {"Name": kind}}
     ]}]});
@@ -974,6 +991,83 @@ fn ledger_fixture(root: &std::path::Path, id: u32, flag: &str, kind: &str) -> Ur
     let file = root.join("Probe.al");
     std::fs::write(&file, format!("codeunit {id} Probe{id}\n{{\n    procedure Check()\n    var Entry: Record \"Probe Ledger\"; Value: {kind};\n    begin\n        Value := Entry.SharedValue;\n    end;\n}}")).unwrap();
     Url::from_file_path(file).unwrap()
+}
+
+#[tokio::test]
+async fn multi_root_references_bind_each_use_to_its_own_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let a = base.join("A");
+    let b = base.join("B");
+    let first = ledger_fixture(&a, 50101, "OldFlag", "Boolean");
+    let second = ledger_dependency(
+        &b,
+        50102,
+        "NewFlag",
+        "Boolean",
+        "aad621ae-54ba-424e-b721-cd779c419847",
+        50112,
+    );
+    for (uri, flag) in [(&first, "OldFlag"), (&second, "NewFlag")] {
+        let path = uri.to_file_path().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            "    end;",
+            &format!(
+                "        Value := Entry.SharedValue;\n        Value := Entry.{flag};\n    end;"
+            ),
+        );
+        std::fs::write(path, text).unwrap();
+    }
+    for roots in [[&a, &b], [&b, &a]] {
+        let service = start_explicit_folders([roots[0], roots[1]], None).await;
+        let server = service.inner();
+        for uri in [&second, &first] {
+            let text = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), text, 1)
+                .unwrap();
+        }
+        for uri in [&first, &second] {
+            for include_declaration in [false, true] {
+                for (line, col, expected) in [
+                    (3, 26, vec![3]),
+                    (5, 24, vec![5, 6]),
+                    (7, 24, vec![7]),
+                    (
+                        5,
+                        18,
+                        if include_declaration {
+                            vec![3, 5, 6, 7]
+                        } else {
+                            vec![5, 6, 7]
+                        },
+                    ),
+                ] {
+                    let hits = server
+                        .references(ReferenceParams {
+                            text_document_position: TextDocumentPositionParams {
+                                text_document: TextDocumentIdentifier::new(uri.clone()),
+                                position: Position::new(line, col),
+                            },
+                            context: ReferenceContext {
+                                include_declaration,
+                            },
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap_or_default();
+                    assert!(hits.iter().all(|hit| &hit.uri == uri), "{uri} {hits:?}");
+                    let mut lines: Vec<_> = hits.iter().map(|hit| hit.range.start.line).collect();
+                    lines.sort_unstable();
+                    assert_eq!(lines, expected, "{uri} at {line}:{col}");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1067,7 +1161,7 @@ async fn multi_root_document_packages_reuse_then_invalidate_nested_selection() {
     let dir = tempfile::tempdir().unwrap();
     let outer = dir.path().canonicalize().unwrap();
     let nested = outer.join("Nested");
-    ledger_fixture(&outer, 50101, "OldFlag", "Boolean");
+    let outer_uri = ledger_fixture(&outer, 50101, "OldFlag", "Boolean");
     let uri = ledger_fixture(&nested, 50102, "NewFlag", "Integer");
     let service = start_explicit_folders([&outer, &nested], None).await;
     let server = service.inner();
@@ -1094,6 +1188,19 @@ async fn multi_root_document_packages_reuse_then_invalidate_nested_selection() {
     let shared = server.document_workspace(&uri).await.unwrap().unwrap();
     assert!(Arc::ptr_eq(&shared.symbols, &server.workspace.symbols));
     assert_eq!(shared.project.read().await.as_ref().unwrap().root, nested);
+    let text = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    server
+        .workspace
+        .documents
+        .open_with_client_version(uri.clone(), text, 1)
+        .unwrap();
+    let hits = server
+        .reference_locations(uri.clone(), Position::new(5, 24), false)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits.iter().any(|hit| hit.uri == outer_uri));
+    assert!(hits.iter().any(|hit| hit.uri == uri));
     let manifest = nested.join("app.json");
     let mut app: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();

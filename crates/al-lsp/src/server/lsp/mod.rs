@@ -3055,41 +3055,14 @@ impl LanguageServer for AlLsp {
         let include_declaration = params.context.include_declaration;
         let start = std::time::Instant::now();
 
-        // run the synchronous reference walk inside `spawn_blocking` so the
-        // tokio task can be dropped (via tower-lsp's $/cancelRequest handling)
-        // without waiting for the walk to finish. Without this wrapper a pending
-        // references query on a large workspace blocks the async task until it
-        // completes — the LSP client appears responsive (tower-lsp drops the
-        // future) but the CPU is wasted.
-        let workspace = Arc::clone(&self.workspace);
-        let uri_for_log = uri.clone();
-        let result = self
-            .offload_after_ready("references", ReadScope::Workspace, move || {
-                let core_pos = position.into();
-                let locations = al_analysis::queries::references::references(
-                    &workspace,
-                    &uri,
-                    core_pos,
-                    include_declaration,
-                )
-                .map_err(|error| error.to_string())?;
-                if locations.is_empty() {
-                    Ok::<Option<Vec<Location>>, String>(None)
-                } else {
-                    Ok::<Option<Vec<Location>>, String>(Some(
-                        locations
-                            .into_iter()
-                            .map(Into::into)
-                            .collect::<Vec<Location>>(),
-                    ))
-                }
-            })
-            .await?
-            .map_err(internal_error)?;
+        let locations = self
+            .reference_locations(uri.clone(), position, include_declaration)
+            .await?;
+        let result = (!locations.is_empty()).then_some(locations);
 
         let elapsed = start.elapsed();
         let count = result.as_ref().map(|v| v.len()).unwrap_or(0);
-        tracing::debug!(uri = %uri_for_log, line = position.line, col = position.character, count, elapsed_us = elapsed.as_micros() as u64, "references");
+        tracing::debug!(uri = %uri, line = position.line, col = position.character, count, elapsed_us = elapsed.as_micros() as u64, "references");
         Ok(result)
     }
 

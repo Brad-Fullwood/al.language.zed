@@ -6,7 +6,7 @@ use al_project::project::{
 };
 use al_symbols::SymbolIndex;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 struct View {
     stamp: (u64, u64),
@@ -20,43 +20,63 @@ pub(super) struct DocumentProjects {
     roots: HashMap<PathBuf, View>,
 }
 
+enum Owner {
+    Main,
+    App(PathBuf),
+}
+
 impl AlServer {
-    pub(super) async fn document_workspace(&self, uri: &Url) -> Result<Option<Arc<Workspace>>> {
+    fn document_owner(
+        &self,
+        uri: &Url,
+        primary: Option<&Path>,
+        base: Option<&Path>,
+    ) -> Option<Owner> {
         let main = &self.workspace;
-        let primary = main.project.read().await.as_ref().map(|p| p.root.clone());
         let folders = self.init_controls.source_folders.get();
         let Ok(path) = uri.to_file_path() else {
-            return Ok(folders.is_none().then(|| Arc::clone(main)));
+            return folders.is_none().then_some(Owner::Main);
         };
         let Some(root) = main.file_index.app_root_for(&path) else {
             // A loose file among several roots cannot inherit whichever app
             // happened to appear first in initialize.
             let single = folders.is_none()
-                && (primary.as_ref().is_none_or(|root| path.starts_with(root))
+                && (primary.is_none_or(|root| path.starts_with(root))
                     || al_workspace::is_virtual_package_file(&path));
-            return Ok(single.then(|| Arc::clone(main)));
+            return single.then_some(Owner::Main);
         };
-        let is_primary = primary.as_ref() == Some(&root);
+        let is_primary = primary == Some(root.as_path());
         if is_primary && folders.is_none() {
-            return Ok(Some(Arc::clone(main)));
+            return Some(Owner::Main);
         }
         // An open overlay alone is not permission to scan an arbitrary app.
         let in_scope = is_primary
             || if let Some(folders) = folders {
                 folders.iter().any(|folder| path.starts_with(folder))
             } else {
-                let base = self
-                    .root_uri
-                    .read()
-                    .await
-                    .as_ref()
-                    .and_then(|uri| uri.to_file_path().ok());
-                base.is_some_and(|base| path.starts_with(&base) && root.starts_with(base))
+                base.is_some_and(|base| path.starts_with(base) && root.starts_with(base))
             };
         if !in_scope {
-            return Ok(primary.is_none().then(|| Arc::clone(main)));
+            return primary.is_none().then_some(Owner::Main);
         }
 
+        Some(Owner::App(root))
+    }
+
+    pub(super) async fn document_workspace(&self, uri: &Url) -> Result<Option<Arc<Workspace>>> {
+        let main = &self.workspace;
+        let primary = main.project.read().await.as_ref().map(|p| p.root.clone());
+        let base = self
+            .root_uri
+            .read()
+            .await
+            .as_ref()
+            .and_then(|uri| uri.to_file_path().ok());
+        let root = match self.document_owner(uri, primary.as_deref(), base.as_deref()) {
+            Some(Owner::Main) => return Ok(Some(Arc::clone(main))),
+            Some(Owner::App(root)) => root,
+            None => return Ok(None),
+        };
         let config = main.config.read().await.clone();
         let main = Arc::clone(main);
         let controls = Arc::clone(&self.init_controls);
@@ -68,6 +88,71 @@ impl AlServer {
         })
         .await
         .map_err(|error| internal_error(format!("document package worker failed: {error}")))
+    }
+}
+
+impl super::AlLsp {
+    pub(crate) async fn reference_locations(
+        &self,
+        uri: Url,
+        position: super::Position,
+        include_declaration: bool,
+    ) -> Result<Vec<super::Location>> {
+        let server = Arc::clone(&self.0);
+        self.offload_after_ready("references", super::ReadScope::Workspace, move || {
+            // The standard reference walk is synchronous. Resolve lazily on its
+            // blocking worker, once per app per pass, never once per identifier.
+            let main = &server.workspace;
+            let primary = main
+                .project
+                .blocking_read()
+                .as_ref()
+                .map(|p| p.root.clone());
+            let base = server
+                .root_uri
+                .blocking_read()
+                .as_ref()
+                .and_then(|uri| uri.to_file_path().ok());
+            let mut views = HashMap::new();
+            let mut loose = None;
+            let mut resolve = |file: &Url| {
+                let view = match server.document_owner(file, primary.as_deref(), base.as_deref()) {
+                    Some(Owner::Main) => return Arc::clone(main),
+                    Some(Owner::App(root)) => views
+                        .entry(root)
+                        .or_insert_with_key(|root| {
+                            let config = main.config.blocking_read().clone();
+                            let mut projects = server.document_projects.blocking_lock();
+                            let _build = server.init_controls.index_build.blocking_lock();
+                            projects.resolve(main, &server.init_controls, root.clone(), config)
+                        })
+                        .clone(),
+                    None => None,
+                };
+                // Loose files still participate in source navigation without
+                // inheriting an unrelated app's dependency declarations.
+                view.unwrap_or_else(|| {
+                    Arc::clone(loose.get_or_insert_with(|| {
+                        let mut source = Workspace::new();
+                        source.documents = Arc::clone(&main.documents);
+                        source.file_index = Arc::clone(&main.file_index);
+                        Arc::new(source)
+                    }))
+                })
+            };
+            let source = resolve(&uri);
+            al_analysis::queries::references::references_in_projects(
+                &source,
+                &uri,
+                position.into(),
+                include_declaration,
+                resolve,
+            )
+            .map(|locations| locations.into_iter().map(Into::into).collect())
+            .map_err(|error| error.to_string())
+        })
+        .await?
+        .map_err(internal_error)
     }
 }
 
