@@ -163,7 +163,12 @@ impl AlProject {
         &mut self,
         config: &crate::config::AlConfig,
     ) -> Result<(), DiscoveryError> {
-        let selection = select_symbol_packages(&self.root, config, &self.app_json.dependencies)?;
+        let selection = select_symbol_packages(
+            &self.root,
+            config,
+            &self.app_json.dependencies,
+            VersionSelection::Newest,
+        )?;
         self.packages_dir = selection.packages_dir;
         self.packages = selection.packages;
         Ok(())
@@ -196,13 +201,38 @@ pub fn configured_symbol_packages(
         manifest
             .as_ref()
             .map_or(&[], |app| app.dependencies.as_slice()),
+        VersionSelection::Newest,
     )
+}
+
+/// Field Journey must reject multiple matching archives before the symbol
+/// index coalesces versions. Apply the same trust and dependency constraints
+/// as editor discovery, including the project's minimum versions.
+pub fn configured_symbol_package_candidates(
+    project_root: &Path,
+    config: &crate::config::AlConfig,
+    dependencies: &[AppDependency],
+) -> Result<Vec<PathBuf>, DiscoveryError> {
+    Ok(select_symbol_packages(
+        project_root,
+        config,
+        dependencies,
+        VersionSelection::AllEligible,
+    )?
+    .packages)
+}
+
+#[derive(Clone, Copy)]
+enum VersionSelection {
+    Newest,
+    AllEligible,
 }
 
 fn select_symbol_packages(
     project_root: &Path,
     config: &crate::config::AlConfig,
     dependencies: &[AppDependency],
+    versions: VersionSelection,
 ) -> Result<SymbolPackageSelection, DiscoveryError> {
     let (packages_dir, mut folders) = symbol_package_folders(project_root, config);
     // A folder written inside the project that a repository link carries
@@ -218,7 +248,7 @@ fn select_symbol_packages(
         }
         !escapes
     });
-    let packages = scan_package_folders(&folders, dependencies)?;
+    let packages = scan_package_folders(&folders, dependencies, versions)?;
     Ok(SymbolPackageSelection {
         packages_dir,
         packages,
@@ -543,7 +573,11 @@ fn try_load_project(dir: &Path) -> Result<Option<AlProject>, DiscoveryError> {
         );
         Vec::new()
     } else {
-        scan_package_folders(std::slice::from_ref(&packages_dir), &manifest.dependencies)?
+        scan_package_folders(
+            std::slice::from_ref(&packages_dir),
+            &manifest.dependencies,
+            VersionSelection::Newest,
+        )?
     };
     let (server_configs, launch_config_error) = load_launch_configs(dir);
 
@@ -588,6 +622,7 @@ fn matches_direct_dependencies(
 fn scan_package_folders(
     folders: &[PathBuf],
     dependencies: &[AppDependency],
+    versions: VersionSelection,
 ) -> Result<Vec<PathBuf>, DiscoveryError> {
     use al_symbols::model::version_at_least;
 
@@ -684,6 +719,10 @@ fn scan_package_folders(
                 if !matches_direct_dependencies(&id, &app, &direct) {
                     continue;
                 }
+                if matches!(versions, VersionSelection::AllEligible) {
+                    packages.push(path);
+                    continue;
+                }
                 if let Some((version, _)) = selected.get(&id) {
                     // Keep folder priority on ties and incomparable versions, as in SymbolIndex.
                     if !version_at_least(&app.version, version)
@@ -707,6 +746,12 @@ fn scan_package_folders(
         }
     }
 
+    if matches!(versions, VersionSelection::AllEligible) {
+        // The same folder can be configured as both cache and local folder.
+        packages.sort();
+        packages.dedup();
+        return Ok(packages);
+    }
     let mut packages = dedup_package_versions(packages);
     packages.extend(selected.into_values().map(|(_, path)| path));
     packages.sort();
@@ -1092,7 +1137,8 @@ mod tests {
         symlink(folder.join("Real.app"), folder.join("GoodLink.app")).unwrap();
 
         let packages =
-            scan_package_folders(std::slice::from_ref(&folder), &[]).expect("scan must not fail");
+            scan_package_folders(std::slice::from_ref(&folder), &[], VersionSelection::Newest)
+                .expect("scan must not fail");
         let names: Vec<String> = packages
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -1539,7 +1585,8 @@ mod tests {
         std::fs::write(&primary_app, b"primary").unwrap();
         std::fs::write(local.join("Vendor_App_1.0.0.0.app"), b"duplicate").unwrap();
 
-        let result = scan_package_folders(&[primary, local], &[]).unwrap();
+        let result =
+            scan_package_folders(&[primary, local], &[], VersionSelection::Newest).unwrap();
         assert_eq!(result, vec![primary_app]);
     }
 
