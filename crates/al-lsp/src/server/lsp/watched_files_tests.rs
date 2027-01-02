@@ -944,3 +944,165 @@ async fn multi_root_outside_overlay_cannot_evict_a_saved_file_at_the_limit() {
     assert!(!index.files.contains_key(&extra));
     assert_eq!(index.gaps()[0].reason, GapReason::FileLimit);
 }
+
+fn ledger_fixture(root: &std::path::Path, id: u32, flag: &str, kind: &str) -> Url {
+    use std::io::Write;
+    let packages = root.join(".alpackages");
+    std::fs::create_dir_all(&packages).unwrap();
+    // Even the dependency GUID, version and filename match across apps.
+    let dep = "44f72e14-33ae-48dc-b10b-b429d75dd6fa";
+    let manifest = serde_json::json!({
+        "id": format!("00000000-0000-0000-0000-{id:012}"),
+        "name": format!("Client{id}"), "publisher": "Tests", "version": "1.0.0.0",
+        "dependencies": [{"id": dep, "name": "Ledgers", "publisher": "Tests", "version": "1.0.0.0"}]
+    });
+    std::fs::write(root.join("app.json"), manifest.to_string()).unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("NavxManifest.xml", options).unwrap();
+    write!(zip, r#"<?xml version="1.0"?><Package><App Id="{dep}" Name="Ledgers" Publisher="Tests" Version="1.0.0.0" /></Package>"#).unwrap();
+    zip.start_file("SymbolReference.json", options).unwrap();
+    let symbols = serde_json::json!({"Tables": [{"Id": 50111, "Name": "Probe Ledger", "Fields": [
+        {"Id": 10, "Name": flag, "TypeDefinition": {"Name": "Boolean"}},
+        {"Id": 20, "Name": "SharedValue", "TypeDefinition": {"Name": kind}}
+    ]}]});
+    zip.write_all(symbols.to_string().as_bytes()).unwrap();
+    let mut bytes = b"NAVX".to_vec();
+    bytes.resize(40, 0);
+    bytes.extend(zip.finish().unwrap().into_inner());
+    std::fs::write(packages.join("Ledgers.app"), bytes).unwrap();
+    let file = root.join("Probe.al");
+    std::fs::write(&file, format!("codeunit {id} Probe{id}\n{{\n    procedure Check()\n    var Entry: Record \"Probe Ledger\"; Value: {kind};\n    begin\n        Value := Entry.SharedValue;\n    end;\n}}")).unwrap();
+    Url::from_file_path(file).unwrap()
+}
+
+#[tokio::test]
+async fn multi_root_document_packages_follow_the_app_in_both_root_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let a = base.join("A");
+    let b = base.join("B");
+    let first = ledger_fixture(&a, 50101, "OldFlag", "Boolean");
+    let second = ledger_fixture(&b, 50102, "NewFlag", "Integer");
+    for roots in [[a.as_path(), b.as_path()], [b.as_path(), a.as_path()]] {
+        let service = start_explicit_folders(roots, None).await;
+        let server = service.inner();
+        for uri in [&second, &first] {
+            let source = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), source, 1)
+                .unwrap();
+        }
+        for (uri, flag, other, kind) in [
+            (&first, "OldFlag", "NewFlag", "Boolean"),
+            (&second, "NewFlag", "OldFlag", "Integer"),
+        ] {
+            let point = |offset: u32| TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(5, "        Value := Entry.".len() as u32 + offset),
+            };
+            let Some(CompletionResponse::Array(items)) = server
+                .completion(CompletionParams {
+                    text_document_position: point(0),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("missing members for {uri}")
+            };
+            assert!(items.iter().any(|item| item.label == flag));
+            assert!(!items.iter().any(|item| item.label == other));
+            let hover = server
+                .hover(HoverParams {
+                    text_document_position_params: point(2),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let HoverContents::Markup(content) = hover.contents else {
+                panic!("expected Markdown")
+            };
+            assert!(
+                content.value.contains(&format!("SharedValue: {kind}")),
+                "{}",
+                content.value
+            );
+            let Some(GotoDefinitionResponse::Array(targets)) = server
+                .goto_definition(GotoDefinitionParams {
+                    text_document_position_params: point(2),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("missing definition for {uri}")
+            };
+            assert_eq!(targets.len(), 1);
+            let target = &targets[0];
+            let outline = std::fs::read_to_string(target.uri.to_file_path().unwrap()).unwrap();
+            assert!(outline
+                .lines()
+                .nth(target.range.start.line as usize)
+                .unwrap()
+                .contains(&format!("SharedValue; {kind}")));
+        }
+        assert_eq!(
+            server.workspace.project.read().await.as_ref().unwrap().root,
+            roots[0]
+        );
+        let loose = Url::from_file_path(base.join("Loose.al")).unwrap();
+        assert!(server.document_workspace(&loose).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn multi_root_document_packages_reuse_then_invalidate_nested_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().canonicalize().unwrap();
+    let nested = outer.join("Nested");
+    ledger_fixture(&outer, 50101, "OldFlag", "Boolean");
+    let uri = ledger_fixture(&nested, 50102, "NewFlag", "Integer");
+    let service = start_explicit_folders([&outer, &nested], None).await;
+    let server = service.inner();
+    let before = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(
+        &before.file_index,
+        &server.workspace.file_index
+    ));
+    assert!(!Arc::ptr_eq(&before.symbols, &server.workspace.symbols));
+    assert_eq!(
+        before.symbols.get_by_name("Probe Ledger")[0].fields[0].name,
+        "NewFlag"
+    );
+    server.workspace.mark_generation_changed();
+    let warm = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(&before.symbols, &warm.symbols));
+    let package = nested.join(".alpackages/Ledgers.app");
+    std::fs::remove_file(&package).unwrap();
+    let removed = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(removed.symbols.get_by_name("Probe Ledger").is_empty());
+    // Both apps now select exactly the same file. Reuse its index while
+    // retaining the nested caller's own project context.
+    server.workspace.config.write().await.package_cache_path = Some(outer.join(".alpackages"));
+    let shared = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(&shared.symbols, &server.workspace.symbols));
+    assert_eq!(shared.project.read().await.as_ref().unwrap().root, nested);
+    let manifest = nested.join("app.json");
+    let mut app: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    app["dependencies"][0]["version"] = "2.0.0.0".into();
+    std::fs::write(&manifest, app.to_string()).unwrap();
+    let changed = server.document_workspace(&uri).await.unwrap().unwrap();
+    assert!(changed.symbols.get_by_name("Probe Ledger").is_empty());
+    assert_eq!(
+        server.workspace.symbols.get_by_name("Probe Ledger")[0].fields[0].name,
+        "OldFlag"
+    );
+}

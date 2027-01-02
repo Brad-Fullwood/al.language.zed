@@ -440,20 +440,20 @@ pub(crate) type BridgeFactory =
 /// the tokio executor.
 pub struct Workspace {
     /// Open document management with rope-based text and parse tree caching.
-    pub documents: DocumentStore,
+    pub documents: Arc<DocumentStore>,
     /// Symbol index for .alpackages and workspace objects.
     pub symbols: Arc<SymbolIndex>,
-    pub toolchain: RwLock<Option<AlToolchain>>,
+    pub toolchain: Arc<RwLock<Option<AlToolchain>>>,
     /// Discovered AL project (app.json manifest, packages).
     pub project: RwLock<Option<AlProject>>,
     /// What [`refresh_project_files`] last read into `project` and the
     /// symbol index. The lock also makes refreshes run one at a time.
     project_file_stamps: tokio::sync::Mutex<ProjectFileStamps>,
     /// .NET semantic bridge for CodeAnalysis features.
-    pub semantic: RwLock<Option<al_semantic::SemanticBridge>>,
+    pub semantic: Arc<RwLock<Option<al_semantic::SemanticBridge>>>,
     /// Serializes lazy initialization and restart so concurrent requests cannot
     /// initialize multiple in-process CLR bridge generations.
-    semantic_lifecycle_lock: tokio::sync::Mutex<()>,
+    semantic_lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     pub file_index: Arc<FileIndex>,
     /// The directory the daemon was started for, which its per-request refresh
     /// scans when the workspace has no app.json project.
@@ -487,21 +487,21 @@ pub struct Workspace {
     /// Merged workspace configuration (settings from client + project defaults).
     pub config: RwLock<AlConfig>,
     /// Builtins loaded once at init, read-only afterward.
-    pub builtins: std::sync::RwLock<Arc<Vec<BuiltinType>>>,
+    pub builtins: Arc<std::sync::RwLock<Arc<Vec<BuiltinType>>>>,
     /// The compiler's error codes by code, for the `errorCodes` method.
     pub error_codes: DashMap<String, al_semantic::ErrorCodeInfo>,
     /// Number of times the semantic bridge has been restarted (capped at MAX_RESTARTS).
-    pub bridge_restart_count: std::sync::atomic::AtomicU32,
+    pub bridge_restart_count: Arc<std::sync::atomic::AtomicU32>,
     /// Builds the bridge value in tests instead of loading the runtime.
     #[cfg(test)]
     pub(crate) bridge_factory: std::sync::OnceLock<BridgeFactory>,
     /// One-shot guard for user-visible initialization failure notifications.
-    pub semantic_init_failure_reported: std::sync::atomic::AtomicBool,
+    pub semantic_init_failure_reported: Arc<std::sync::atomic::AtomicBool>,
     pub package_info: std::sync::RwLock<Vec<PackageInfo>>,
     /// The packages of the published generation that could not be read.
     pub package_load_failures: std::sync::RwLock<Vec<al_symbols::PackageLoadFailure>>,
     /// In-memory cache of builtin types indexed by name for O(1) lookups.
-    pub semantic_cache: std::sync::RwLock<SemanticCache>,
+    pub semantic_cache: Arc<std::sync::RwLock<SemanticCache>>,
     /// The daemon's native debug session. Its methods take `&mut self`, so each
     /// debug command holds this lock across its Business Central call. Each such
     /// call ends at the SignalR invoke timeout, and nothing it awaits takes this
@@ -655,30 +655,30 @@ pub struct CodeLensReferenceCounts {
 impl Workspace {
     pub fn new() -> Self {
         Self {
-            documents: DocumentStore::new(),
+            documents: Arc::new(DocumentStore::new()),
             symbols: Arc::new(SymbolIndex::new()),
-            toolchain: RwLock::new(None),
+            toolchain: Arc::new(RwLock::new(None)),
             project: RwLock::new(None),
             project_file_stamps: tokio::sync::Mutex::new(ProjectFileStamps::default()),
             scan_root: std::sync::OnceLock::new(),
             last_scan: std::sync::Mutex::default(),
-            semantic: RwLock::new(None),
-            semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
+            semantic: Arc::new(RwLock::new(None)),
+            semantic_lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             file_index: Arc::new(FileIndex::new()),
             generation_lock: tokio::sync::RwLock::new(()),
             diagnostic_publication: tokio::sync::Mutex::default(),
             generation_revision: std::sync::atomic::AtomicU64::new(0),
             package_revision: std::sync::atomic::AtomicU64::new(0),
             config: RwLock::new(AlConfig::default()),
-            builtins: std::sync::RwLock::new(Arc::new(Vec::new())),
+            builtins: Arc::new(std::sync::RwLock::new(Arc::new(Vec::new()))),
             error_codes: DashMap::new(),
-            bridge_restart_count: std::sync::atomic::AtomicU32::new(0),
+            bridge_restart_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             #[cfg(test)]
             bridge_factory: std::sync::OnceLock::new(),
-            semantic_init_failure_reported: std::sync::atomic::AtomicBool::new(false),
+            semantic_init_failure_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             package_info: std::sync::RwLock::new(Vec::new()),
             package_load_failures: std::sync::RwLock::new(Vec::new()),
-            semantic_cache: std::sync::RwLock::new(SemanticCache::new()),
+            semantic_cache: Arc::new(std::sync::RwLock::new(SemanticCache::new())),
             debug_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             notify_sink: std::sync::OnceLock::new(),
             trust_advisory: std::sync::OnceLock::new(),
@@ -703,6 +703,36 @@ impl Workspace {
             last_compile_affected: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             code_lens_reference_counts: std::sync::RwLock::new(None),
             native_diagnostics_cache: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// A read-only analysis view for another app in the same editor session.
+    /// The compiler has a single lifecycle. Its project context, like native
+    /// lookups, must come from this view. Derived package caches stay local.
+    pub fn project_view(
+        &self,
+        project: AlProject,
+        symbols: Arc<SymbolIndex>,
+        mut config: AlConfig,
+    ) -> Self {
+        // The bridge takes a single path. Resolve relative settings at the
+        // owning app, just as apply_symbol_settings did for native queries.
+        config.package_cache_path = Some(project.packages_dir.clone());
+        Self {
+            project: RwLock::new(Some(project)),
+            symbols,
+            file_index: Arc::clone(&self.file_index),
+            notify_sink: self.notify_sink.clone(),
+            documents: Arc::clone(&self.documents),
+            toolchain: Arc::clone(&self.toolchain),
+            semantic: Arc::clone(&self.semantic),
+            semantic_lifecycle_lock: Arc::clone(&self.semantic_lifecycle_lock),
+            config: RwLock::new(config),
+            builtins: Arc::clone(&self.builtins),
+            bridge_restart_count: Arc::clone(&self.bridge_restart_count),
+            semantic_init_failure_reported: Arc::clone(&self.semantic_init_failure_reported),
+            semantic_cache: Arc::clone(&self.semantic_cache),
+            ..Self::new()
         }
     }
 

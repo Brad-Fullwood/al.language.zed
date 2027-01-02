@@ -28,7 +28,14 @@ pub async fn semantic_project_context(
         .open_uris()
         .into_iter()
         .filter(|uri| documents.get_client_version(uri).is_some())
-        .filter_map(|uri| Some((uri.to_file_path().ok()?, documents.get_text_arc(&uri)?)));
+        .filter_map(|uri| Some((uri.to_file_path().ok()?, documents.get_text_arc(&uri)?)))
+        // An app nested beneath the target project owns its own overlays.
+        .filter(|(path, _)| {
+            workspace
+                .file_index
+                .app_root_for(path)
+                .is_none_or(|owner| owner == root)
+        });
     let open_documents = project_open_documents(open, &root, file);
     Some(ProjectContext {
         root,

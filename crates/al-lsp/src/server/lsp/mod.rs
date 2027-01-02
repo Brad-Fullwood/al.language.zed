@@ -9,6 +9,7 @@ use tower_lsp::lsp_types::request::{GotoImplementationParams, GotoImplementation
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
+mod document_projects;
 mod restores;
 mod watched_files;
 
@@ -581,6 +582,7 @@ impl Drop for WatchedBatch {
 pub struct AlServer {
     pub(crate) client: Client,
     pub(crate) workspace: Arc<Workspace>,
+    document_projects: Arc<Mutex<document_projects::DocumentProjects>>,
     /// Explicit lifetime shared by request handlers and detached/background
     /// tasks. Once cancelled, no task may write to the LSP client transport.
     pub(crate) session: LspSessionState,
@@ -726,6 +728,7 @@ impl AlServer {
         Self {
             client,
             workspace,
+            document_projects: Default::default(),
             session,
             root_uri: RwLock::new(None),
             diag_tasks: Mutex::new(std::collections::HashMap::new()),
@@ -1370,7 +1373,9 @@ impl AlServer {
     /// build and semantic analysis read them.
     async fn reload_symbol_packages(&self) {
         al_semantic::bridge::note_disk_change();
-        match workspace::refresh_current_symbol_generation(&self.workspace).await {
+        match workspace::refresh_current_symbol_generation(&self.workspace, &self.init_controls)
+            .await
+        {
             Ok((loaded, symbols, failures)) => {
                 tracing::info!(
                     loaded,
@@ -2782,6 +2787,7 @@ impl LanguageServer for AlLsp {
                 project
                     .apply_symbol_settings(&worker_config)
                     .map_err(|error| error.to_string())?;
+                let files = workspace::package_files(&project.packages);
                 let attempted = project.packages.len();
                 let symbols = al_symbols::SymbolIndex::new();
                 let cache = al_symbols::cache::SymbolCache::default_location();
@@ -2789,11 +2795,11 @@ impl LanguageServer for AlLsp {
                     .load_packages_cached(&project.packages, &cache)
                     .map_err(|error| error.to_string())?;
                 symbols.load_runtime_enums();
-                Ok::<_, String>((project, symbols, loaded, attempted))
+                Ok::<_, String>((project, symbols, loaded, attempted, files))
             })
             .await;
 
-            let (mut project, symbols, loaded, attempted) = match staged {
+            let (mut project, symbols, loaded, attempted, files) = match staged {
                 Ok(Ok(staged)) => staged,
                 Ok(Err(error)) => {
                     tracing::error!(%error, "configured symbol package generation rejected");
@@ -2854,6 +2860,8 @@ impl LanguageServer for AlLsp {
             );
             self.workspace.invalidate_insight_graph();
             self.workspace.mark_package_generation_changed();
+            self.init_controls
+                .record_primary_packages(&self.workspace, files);
             self.workspace.mark_generation_changed();
             drop(published_config);
             drop(published_project);
@@ -2885,11 +2893,17 @@ impl LanguageServer for AlLsp {
         // The generation read guard is released here, before the awaited bridge
         // calls below, so a concurrent edit is never queued behind this request.
         let snapshot = self.snapshot_after_ready(uri).await?;
+        let revision = self.workspace.package_revision();
+        let Some(view) = self.document_workspace(uri).await? else {
+            return Ok(None);
+        };
         let start = std::time::Instant::now();
-        let result = hover::handle_hover(self, uri, position)
+        let result = hover::handle_hover(&view, uri, position)
             .await
             .map_err(internal_error)?;
-        if !self.snapshot_is_current(uri, &snapshot) {
+        if revision != self.workspace.package_revision()
+            || !self.snapshot_is_current(uri, &snapshot)
+        {
             tracing::debug!(uri = %uri, "hover: document changed during analysis, discarding stale result");
             return Ok(None);
         }
@@ -2922,11 +2936,17 @@ impl LanguageServer for AlLsp {
         }
         // See `snapshot_after_ready`: the guard must not span the bridge await.
         let snapshot = self.snapshot_after_ready(uri).await?;
+        let revision = self.workspace.package_revision();
+        let Some(view) = self.document_workspace(uri).await? else {
+            return Ok(None);
+        };
         let start = std::time::Instant::now();
-        let result = completions::handle_completion(self, uri, position)
+        let result = completions::handle_completion(&view, uri, position)
             .await
             .map_err(internal_error)?;
-        if !self.snapshot_is_current(uri, &snapshot) {
+        if revision != self.workspace.package_revision()
+            || !self.snapshot_is_current(uri, &snapshot)
+        {
             tracing::debug!(uri = %uri, "completion: document changed during analysis, discarding stale result");
             return Ok(None);
         }
@@ -2947,10 +2967,21 @@ impl LanguageServer for AlLsp {
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
         let uri = &params.text_document_position_params.text_document.uri;
+        let snapshot = self.snapshot_after_ready(uri).await?;
+        let revision = self.workspace.package_revision();
+        let Some(view) = self.document_workspace(uri).await? else {
+            return Ok(None);
+        };
         let _generation = self.await_indexed(Some(uri)).await?;
+        if revision != self.workspace.package_revision()
+            || !self.snapshot_is_current(uri, &snapshot)
+        {
+            return Ok(None);
+        }
         let position = params.text_document_position_params.position;
         let start = std::time::Instant::now();
-        let result = definition::handle_definition(self, uri, position).map_err(internal_error)?;
+        let result =
+            definition::handle_definition(self, &view, uri, position).map_err(internal_error)?;
         let elapsed = start.elapsed();
         tracing::debug!(uri = %uri, line = position.line, col = position.character, found = result.is_some(), elapsed_us = elapsed.as_micros() as u64, "goto_definition");
         Ok(result)
@@ -3208,9 +3239,13 @@ impl LanguageServer for AlLsp {
             }
         }
         let snapshot = self.snapshot_after_ready(uri).await?;
+        let revision = self.workspace.package_revision();
+        let Some(view) = self.document_workspace(uri).await? else {
+            return Ok(None);
+        };
         let start = std::time::Instant::now();
         let lookup =
-            || handlers::handle_signature_help(self, uri, position).map_err(internal_error);
+            || handlers::handle_signature_help(&view, uri, position).map_err(internal_error);
         // A local or package signature needs no compiler. If the first editor
         // action is a built-in call, populate the same catalog completion uses.
         let mut result = lookup()?;
@@ -3222,12 +3257,16 @@ impl LanguageServer for AlLsp {
                 .is_ok_and(|types| types.is_empty())
         {
             self.ensure_builtins_loaded().await?;
-            if !self.snapshot_is_current(uri, &snapshot) {
+            if revision != self.workspace.package_revision()
+                || !self.snapshot_is_current(uri, &snapshot)
+            {
                 return Ok(None);
             }
             result = lookup()?;
         }
-        if !self.snapshot_is_current(uri, &snapshot) {
+        if revision != self.workspace.package_revision()
+            || !self.snapshot_is_current(uri, &snapshot)
+        {
             return Ok(None);
         }
         let elapsed = start.elapsed();

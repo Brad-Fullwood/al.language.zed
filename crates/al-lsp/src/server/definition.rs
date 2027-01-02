@@ -6,13 +6,13 @@ use super::AlServer;
 
 pub(crate) fn handle_definition(
     server: &AlServer,
+    workspace: &al_workspace::Workspace,
     uri: &Url,
     position: Position,
 ) -> Result<Option<GotoDefinitionResponse>, String> {
     let core_pos = position.into();
-    let Some(locations) =
-        al_analysis::queries::definition::definition(&server.workspace, uri, core_pos)
-            .map_err(|error| error.to_string())?
+    let Some(locations) = al_analysis::queries::definition::definition(workspace, uri, core_pos)
+        .map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };
