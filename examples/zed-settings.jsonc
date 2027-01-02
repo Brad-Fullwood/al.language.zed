@@ -10,7 +10,7 @@
     // AL Language Server (al-lsp).
     //
     // Every setting the server understands is listed below with its DEFAULT
-    // value. Delete the ones you don't need to change. In v0.6.0 no key
+    // value. Delete the ones you don't need to change. In v0.7.0 no key
     // autocompletes or validates as you type: the extension builds against
     // Zed extension API 0.7.0. The settings still apply. See
     // Docs/reference/settings.md for the full reference.
@@ -82,7 +82,7 @@
     //
     // Zed's bundled JSON language server validates files against schemas you
     // associate by fileMatch on all Zed channels. The URLs below work once
-    // the v0.6.0 tag exists. Use the example from the tag that matches the
+    // the v0.7.0 tag exists. Use the example from the tag that matches the
     // version in your extension.toml.
     // ─────────────────────────────────────────────────────────────────────
     "json-language-server": {
@@ -91,23 +91,23 @@
           "schemas": [
             {
               "fileMatch": ["app.json"],
-              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.6.0/schemas/app.json"
+              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.7.0/schemas/app.json"
             },
             {
               "fileMatch": ["*.ruleset.json"],
-              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.6.0/schemas/ruleset.json"
+              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.7.0/schemas/ruleset.json"
             },
             {
               "fileMatch": [".alarch.json"],
-              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.6.0/schemas/alarch.json"
+              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.7.0/schemas/alarch.json"
             },
             {
               "fileMatch": ["AppSourceCop.json"],
-              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.6.0/schemas/appsourcecop.json"
+              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.7.0/schemas/appsourcecop.json"
             },
             {
               "fileMatch": ["migration.json", "*.migration.json"],
-              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.6.0/schemas/migration.json"
+              "url": "https://raw.githubusercontent.com/Brad-Fullwood/al.language.zed/v0.7.0/schemas/migration.json"
             }
           ]
         }
