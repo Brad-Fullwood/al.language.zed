@@ -131,7 +131,8 @@ pub(super) fn cursor_decl_loc(
     use al_syntax::binding::{is_call, is_member_access, is_name_node, outermost_name};
     let name = outermost_name(node);
     if is_name_node(name)
-        && (crate::resolution::property_fields::owner(name, text.as_bytes()).is_some()
+        && (crate::resolution::page_actions::site(name, text.as_bytes()).is_some()
+            || crate::resolution::property_fields::owner(name, text.as_bytes()).is_some()
             || is_member_access(name)
             || is_call(name)
             || crate::resolution::calls::is_recovered_call(name)
@@ -532,6 +533,13 @@ fn declaration_name_at(uri: &Url, text: &str, node: tree_sitter::Node<'_>) -> Op
             // `decl_loc` defers to go-to-definition, which resolves the
             // declaration to one of its own uses and makes the two disagree.
             "object_section" => {
+                // An extension anchor occupies the usual declaration slot.
+                if matches!(
+                    crate::resolution::page_actions::site(node, text.as_bytes()),
+                    Some(crate::resolution::page_actions::Site::Target(_) | crate::resolution::page_actions::Site::Invalid)
+                ) {
+                    return None;
+                }
                 let name = section_header_name(n)?;
                 if node.start_byte() >= name.start_byte() && node.end_byte() <= name.end_byte() {
                     let range: Range =
