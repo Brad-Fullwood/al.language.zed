@@ -204,3 +204,31 @@ fn nested_apps_are_excluded_but_duplicate_local_declarations_are_ambiguous() {
     fs::write(root.join("Duplicate.al"), duplicate).unwrap();
     assert_eq!(status(), "ambiguous");
 }
+
+#[test]
+fn quoted_names_keep_frame_delimiters_and_caller_order() {
+    let dir = app();
+    fs::write(
+        dir.path().join("Quoted.al"),
+        r#"codeunit 50103 "Dispatch (EU). V2"
+{
+    procedure "Check line 2 ""now"""()
+    begin
+    end;
+}"#,
+    )
+    .unwrap();
+    let input = format!(
+        r#""dispatch (eu). v2"(Codeunit 50103)."CHECK line 2 ""NOW""" line 7
+"Dispatch Rules"(CodeUnit 50101).Missing line 1
+{CALL}"#
+    );
+    let out = run(dir.path(), &["--json"], &input);
+    assert!(out.status.success(), "{out:?}");
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["line"], 3);
+    assert_eq!(rows[0]["offset"], 7);
+    assert_eq!(rows[1]["status"], "missing");
+    assert_eq!(rows[2]["line"], 4);
+}

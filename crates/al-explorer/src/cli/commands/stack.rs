@@ -59,13 +59,26 @@ fn identifier(raw: &str) -> Option<String> {
     al_syntax::clean_identifier_text(raw)
 }
 
+// Frame separators can also occur inside a quoted AL name. Use the AL
+// scanner so doubled quotes do not end the name early.
+fn after_quoted_name(text: &str) -> Option<usize> {
+    if text.starts_with('"') {
+        Some(al_syntax::context::identifier_closing_quote(text)? + 1)
+    } else {
+        Some(0)
+    }
+}
+
 fn parse_frame(record: &str) -> Option<Frame> {
     let record = record.trim();
     let record = record
         .strip_prefix("AL call stack:")
         .unwrap_or(record)
         .trim();
-    let (head, rest) = record.split_once(").")?;
+    let start = after_quoted_name(record)?;
+    let end = start + record[start..].find(").")?;
+    let head = &record[..end];
+    let rest = record[end + 2..].trim_start();
     let (object, info) = head.rsplit_once('(')?;
     let mut words = info.split_whitespace();
     let kind = al_syntax::language_data::object_type_by_keyword(words.next()?)?;
@@ -73,8 +86,10 @@ fn parse_frame(record: &str) -> Option<Frame> {
     if id == 0 || words.next().is_some() {
         return None;
     }
-    let lower = rest.to_ascii_lowercase();
+    let start = after_quoted_name(rest)?;
+    let lower = rest[start..].to_ascii_lowercase();
     let at = lower.match_indices(" line ").find_map(|(i, _)| {
+        let i = start + i;
         rest[i + 6..]
             .trim_start()
             .starts_with(|c: char| c.is_ascii_digit())
