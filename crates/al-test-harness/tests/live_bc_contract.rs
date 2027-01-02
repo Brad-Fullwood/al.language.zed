@@ -224,6 +224,99 @@ struct LiveContract {
     api: ApiClient,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ContractMode {
+    Full,
+    ReadOnly,
+}
+
+fn contract_server(
+    mode: ContractMode,
+    project: &Path,
+    name: &str,
+    tenant: &str,
+) -> AnyResult<BcServerConfig> {
+    if mode == ContractMode::Full {
+        return selected_server_config(project, name);
+    }
+    let cdx = al_bc::tenant_guard::TEST_DEMO_TENANT;
+    if tenant != cdx {
+        return Err(failure("read-only requires CDX").into());
+    }
+    // find_launch_config needs a generated file. Pin the repository fixture
+    // in memory instead, without ever creating a publishable project.
+    if project == repository_live_fixture().canonicalize()? {
+        if name != "Live BC Contract" {
+            return Err(failure("unexpected repository configuration").into());
+        }
+        return Ok(BcServerConfig {
+            name: name.into(),
+            environment_type: al_bc::launch::EnvironmentType::Sandbox,
+            environment_name: Some("Sandbox".into()),
+            tenant: Some(cdx.into()),
+            authentication: AuthMethod::AAD,
+            server: None,
+            server_instance: None,
+            port: None,
+            accept_invalid_certs: false,
+            debug_args: json!({}),
+        });
+    }
+    let server = selected_server_config(project, name)?;
+    if server.environment_name.as_deref() != Some("Sandbox") {
+        return Err(failure("read-only requires Sandbox").into());
+    }
+    Ok(server)
+}
+
+#[test]
+fn read_only_pins_the_repository_target_without_generating_a_project() -> AnyResult<()> {
+    let project = repository_live_fixture().canonicalize()?;
+    let select = |name, tenant| contract_server(ContractMode::ReadOnly, &project, name, tenant);
+    let cdx = al_bc::tenant_guard::TEST_DEMO_TENANT;
+    let server = select("Live BC Contract", cdx)?;
+    assert_eq!(server.tenant.as_deref(), Some(cdx));
+    assert_eq!(server.environment_name.as_deref(), Some("Sandbox"));
+    assert_eq!(server.authentication, AuthMethod::AAD);
+    assert!(select("other", cdx).is_err());
+    assert!(select("Live BC Contract", "other").is_err());
+    Ok(())
+}
+
+#[test]
+fn read_only_refuses_redirected_custom_launch_settings() -> AnyResult<()> {
+    let project = tempfile::tempdir()?;
+    let dir = project.path().join(".vscode");
+    std::fs::create_dir(&dir)?;
+    let cdx = al_bc::tenant_guard::TEST_DEMO_TENANT;
+    let original = json!({
+        "type": "al", "name": "test", "request": "launch",
+        "environmentType": "Sandbox", "environmentName": "Sandbox",
+        "tenant": cdx, "authentication": "MicrosoftEntraID"
+    });
+    let select = |configs: Value| -> AnyResult<BcServerConfig> {
+        std::fs::write(
+            dir.join("launch.json"),
+            json!({"configurations": configs}).to_string(),
+        )?;
+        contract_server(ContractMode::ReadOnly, project.path(), "test", cdx)
+    };
+    select(json!([original]))?;
+    assert!(select(json!([original, original])).is_err());
+    for (key, value) in [
+        ("environmentName", json!("Other")),
+        ("environmentType", json!("Production")),
+        ("userId", json!("other")),
+        ("sessionId", json!(42)),
+        ("sessionId", Value::Null),
+    ] {
+        let mut changed = original.clone();
+        changed[key] = value;
+        assert!(select(json!([changed])).is_err(), "{key}");
+    }
+    Ok(())
+}
+
 impl LiveContract {
     /// The tenant GUID the launch configuration names.
     fn tenant(&self) -> AnyResult<String> {
@@ -234,7 +327,7 @@ impl LiveContract {
             .ok_or_else(|| failure("UNAVAILABLE: the launch configuration has no tenant").into())
     }
 
-    async fn from_env() -> AnyResult<Self> {
+    async fn from_env(mode: ContractMode) -> AnyResult<Self> {
         let project = PathBuf::from(required_env("AL_LIVE_BC_PROJECT")?).canonicalize()?;
         if !project.join("app.json").is_file() {
             return Err(failure("UNAVAILABLE: AL_LIVE_BC_PROJECT has no app.json").into());
@@ -257,8 +350,8 @@ impl LiveContract {
         let timeout_ms = u64::try_from(operation_timeout.as_millis())
             .map_err(|_| failure("live BC timeout does not fit milliseconds"))?;
         check_breakpoint_file(&project, &breakpoint_file)?;
-        let mut server = selected_server_config(&project, &config_name)?;
         let tenant = required_env("AL_LIVE_BC_TENANT")?;
+        let mut server = contract_server(mode, &project, &config_name, &tenant)?;
         let registry = al_bc::tenant_guard::load_registry(&al_bc::tenant_guard::registry_path())?;
         al_bc::tenant_guard::require(Some(&tenant), None, server.tenant.as_deref(), &registry)
             .map_err(|_| failure("UNAVAILABLE: tenant guard refused the live target"))?;
@@ -1240,7 +1333,7 @@ impl ApiClient {
             return Err(failure("invalid test company setting").into());
         }
         let base = api_base(server)?;
-        let token = al_bc::http_auth::access_token_from_env()?
+        let token = al_bc::http_auth::access_token_for_tenant(server.tenant.as_deref())?
             .ok_or_else(|| failure("UNAVAILABLE: BC_ACCESS_TOKEN or BC_TOKEN is required"))?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1830,7 +1923,7 @@ fn print_summary(reports: &[StepReport]) {
 #[tokio::test]
 #[ignore = "requires explicit live inputs and an installed fixture; use --read-only"]
 async fn live_bc_read_only_contract() -> AnyResult<()> {
-    let api = LiveContract::from_env()
+    let api = LiveContract::from_env(ContractMode::ReadOnly)
         .await
         .map_err(|_| failure("UNAVAILABLE: live target or company resolution failed"))?
         .api;
@@ -1851,7 +1944,7 @@ async fn live_bc_read_only_contract() -> AnyResult<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit live Business Central inputs; run via make live-bc-contracts"]
 async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
-    let contract = LiveContract::from_env().await?;
+    let contract = LiveContract::from_env(ContractMode::Full).await?;
     // Keep all eight evidence rows, but never run through a failed prerequisite.
     let mut blocked = false;
     let mut reports = Vec::new();
@@ -1926,7 +2019,7 @@ async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit live Business Central inputs"]
 async fn live_bc_dap_attach_repeats() -> AnyResult<()> {
-    let contract = LiveContract::from_env().await?;
+    let contract = LiveContract::from_env(ContractMode::Full).await?;
     let runs: usize = std::env::var("AL_LIVE_BC_DAP_RUNS")
         .ok()
         .map(|runs| runs.parse())

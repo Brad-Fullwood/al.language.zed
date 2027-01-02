@@ -287,7 +287,11 @@ app. Verify the fixture app ID and publisher in the Sandbox before running.
 
 When you cannot reserve an exclusive debug account, use the same inputs with
 `bash scripts/live-bc-contracts.sh --read-only`. This runs the ignored
-`live_bc_read_only_contract` test against the guarded Sandbox. Unlike local
+`live_bc_read_only_contract` test only against the registered CDX environment
+named `Sandbox`. The repository fixture uses a fixed in-memory target and
+reads the checked-in files without generating or deleting a project. Custom
+projects still require a matching launch configuration. Cargo can still write
+build artefacts locally. Unlike local
 preflight, it resolves the company live, checks the returned ID and name again
 by ID, then requests one row each from `liveCustomers` and `liveWork` for that
 company. The fixture must already be installed and the company needs a customer.

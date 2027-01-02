@@ -35,7 +35,7 @@ check() {
     if [[ "$expected" == 2 || "$1" == --preflight-only ]]; then
         [[ ! -s "$calls" ]]
     else
-        [[ "$(<"$calls")" == 'test -p al-test-harness --test live_bc_contract live_bc_read_only_contract -- --exact --ignored --format pretty --test-threads=1' ]]
+        [[ "$(<"$calls")" == 'test --frozen -p al-test-harness --test live_bc_contract live_bc_read_only_contract -- --exact --ignored --format pretty --test-threads=1' ]]
     fi
     if [[ "$status" == 0 && "$1" == --read-only ]]; then
         grep -q '^PASS read-only:' "$scratch/output"
@@ -47,6 +47,16 @@ check() {
 
 export reply=ok
 check 0 --preflight-only
+# Neither read-only nor rejected options may create or remove a project.
+export TMPDIR="$scratch/missing"
+export AL_LIVE_BC_TENANT=1b7a9471-d313-4aa4-99e8-7a6c762c8e7d
+check 0 --read-only
+AL_LIVE_BC_TENANT=example.invalid check 2 --read-only
+AL_LIVE_BC_ENVIRONMENT=Production check 2 --read-only
+AL_LIVE_BC_TIMEOUT_SECS=3601 check 2 --read-only
+AL_LIVE_BC_PROJECT="$scratch/missing" check 2 --read-only
+BC_ACCESS_TOKEN=' ' check 2 --read-only
+AL_LIVE_BC_VERSION=' ' check 2 --read-only
 check 2 --preflight-only --read-only
 check 2 --read-only --publish
 check 2 --read-onl
