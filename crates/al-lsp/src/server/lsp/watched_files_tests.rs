@@ -1100,11 +1100,12 @@ async fn multi_root_references_require_identical_archives_and_keep_navigation_lo
                 let text = std::fs::read_to_string(uri.to_file_path().unwrap())
                     .unwrap()
                     .replace("    end;", "        Value := Entry.SharedValue;\n    end;");
+                // Publish the unsaved second use to the sibling's file index too.
                 server
-                    .workspace
-                    .documents
-                    .open_with_client_version(uri.clone(), text, 1)
-                    .unwrap();
+                    .did_open(DidOpenTextDocumentParams {
+                        text_document: TextDocumentItem::new(uri.clone(), "al".into(), 1, text),
+                    })
+                    .await;
             }
             let mut definitions = Vec::new();
             for uri in [&first, &second] {
