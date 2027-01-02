@@ -298,17 +298,52 @@ impl SymbolIndex {
         paths: &[impl AsRef<Path> + Sync],
         cache: &crate::cache::SymbolCache,
     ) -> (Vec<SymbolPackage>, Vec<PackageLoadFailure>) {
+        self.load_package_inventory(paths, cache, &HashSet::new(), |_, _| {})
+    }
+
+    /// Inspect the readable winner for diagnostics before enforcing minimum
+    /// versions for navigation. Use the same cached reads and tie order for
+    /// both views. Only rejected winners surrender their objects to the caller.
+    pub fn load_package_inventory(
+        &self,
+        paths: &[impl AsRef<Path> + Sync],
+        cache: &crate::cache::SymbolCache,
+        incompatible: &HashSet<PathBuf>,
+        mut inspect: impl FnMut(&SymbolPackage, Vec<SymbolEntry>),
+    ) -> (Vec<SymbolPackage>, Vec<PackageLoadFailure>) {
         cache.gc_once();
         let mut loaded = Vec::new();
         let mut failures = Vec::new();
-        for item in load_package_batch_via_cache(paths, cache) {
+        for (path, item) in paths.iter().zip(load_package_batch_via_cache(paths, cache)) {
             match item {
-                Ok(load) => loaded.push(load),
+                Ok(load) => loaded.push((load, incompatible.contains(path.as_ref()))),
                 Err(failure) => failures.push(failure),
             }
         }
 
-        (self.index_loaded_batch(loaded, false), failures)
+        if incompatible.is_empty() {
+            let indexed =
+                self.index_loaded_batch(loaded.into_iter().map(|(load, _)| load).collect(), false);
+            for package in &indexed {
+                inspect(package, Vec::new());
+            }
+            return (indexed, failures);
+        }
+        for (load, rejected) in
+            newest_per_identity(loaded.iter_mut().collect(), |item| &item.0.package)
+        {
+            let objects = if *rejected {
+                std::mem::take(&mut load.package.objects)
+            } else {
+                Vec::new()
+            };
+            inspect(&load.package, objects);
+        }
+        let eligible = loaded
+            .into_iter()
+            .filter_map(|(load, rejected)| (!rejected).then_some(load))
+            .collect();
+        (self.index_loaded_batch(eligible, false), failures)
     }
 
     /// Replace every file-backed package currently in the index with `paths`.

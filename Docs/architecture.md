@@ -65,6 +65,7 @@ graph TD
   al_dap --> al_types
   al_dap --> al_bc
   al_project --> al_types
+  al_project --> al_symbols
   al_project --> al_bc
   al_project --> al_semantic
   al_semantic --> al_types

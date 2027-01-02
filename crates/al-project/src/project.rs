@@ -173,6 +173,26 @@ impl AlProject {
         self.packages = selection.packages;
         Ok(())
     }
+
+    /// Resolve the editor selection and diagnostic inventory in one folder scan.
+    pub fn apply_symbol_settings_with_inventory(
+        &mut self,
+        config: &crate::config::AlConfig,
+    ) -> Result<PackageInventory, DiscoveryError> {
+        let mut inventory = PackageInventory::default();
+        let selection = select_symbol_packages(
+            &self.root,
+            config,
+            &self.app_json.dependencies,
+            VersionSelection::Inventory(&mut inventory),
+        )?;
+        self.packages_dir = selection.packages_dir;
+        self.packages = selection.packages;
+        let mut seen = std::collections::HashSet::new();
+        inventory.paths.extend(self.packages.iter().cloned());
+        inventory.paths.retain(|path| seen.insert(path.clone()));
+        Ok(inventory)
+    }
 }
 
 fn resolve_project_path(project_root: &Path, path: &Path) -> PathBuf {
@@ -222,8 +242,16 @@ pub fn configured_symbol_package_candidates(
     .packages)
 }
 
-#[derive(Clone, Copy)]
-enum VersionSelection {
+/// Diagnostic candidates in folder priority order. Only direct dependencies
+/// need their superseded versions retained for Doctor and event analysis.
+#[derive(Default)]
+pub struct PackageInventory {
+    pub paths: Vec<PathBuf>,
+    pub incompatible: std::collections::HashSet<PathBuf>,
+}
+
+enum VersionSelection<'a> {
+    Inventory(&'a mut PackageInventory),
     Newest,
     AllEligible,
 }
@@ -232,7 +260,7 @@ fn select_symbol_packages(
     project_root: &Path,
     config: &crate::config::AlConfig,
     dependencies: &[AppDependency],
-    versions: VersionSelection,
+    versions: VersionSelection<'_>,
 ) -> Result<SymbolPackageSelection, DiscoveryError> {
     let (packages_dir, mut folders) = symbol_package_folders(project_root, config);
     // A folder written inside the project that a repository link carries
@@ -622,7 +650,7 @@ fn matches_direct_dependencies(
 fn scan_package_folders(
     folders: &[PathBuf],
     dependencies: &[AppDependency],
-    versions: VersionSelection,
+    mut versions: VersionSelection<'_>,
 ) -> Result<Vec<PathBuf>, DiscoveryError> {
     use al_symbols::model::version_at_least;
 
@@ -716,7 +744,16 @@ fn scan_package_folders(
                 .ok()
                 .and_then(|app| package_guid(&app.app_id).map(|id| (id, app)));
             if let Some((id, app)) = identified {
-                if !matches_direct_dependencies(&id, &app, &direct) {
+                let eligible = matches_direct_dependencies(&id, &app, &direct);
+                if let VersionSelection::Inventory(inventory) = &mut versions {
+                    if direct.iter().any(|(key, _)| key == &id) {
+                        inventory.paths.push(path.clone());
+                        if !eligible {
+                            inventory.incompatible.insert(path.clone());
+                        }
+                    }
+                }
+                if !eligible {
                     continue;
                 }
                 if matches!(versions, VersionSelection::AllEligible) {

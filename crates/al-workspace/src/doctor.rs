@@ -65,7 +65,7 @@ pub fn doctor(workspace: &Workspace) -> DoctorReport {
     // The guards are dropped before `dotnet` runs. The version check can take
     // up to `DOTNET_VERSION_TIMEOUT`, and holding a read guard through it would
     // block writers of the toolchain and project for that long.
-    let (altool_installed, toolchain_info, toolchain_validation, loaded, dotnet_root) = {
+    let (altool_installed, toolchain_info, toolchain_validation, mut loaded, dotnet_root) = {
         let tc = workspace.toolchain.try_read().ok();
         let project = workspace.project.try_read().ok();
 
@@ -92,13 +92,24 @@ pub fn doctor(workspace: &Workspace) -> DoctorReport {
         )
     };
 
-    let project_info = loaded.as_ref().map(|p| ProjectInfo {
-        name: p.app_json.name.clone(),
-        publisher: p.app_json.publisher.clone(),
-        version: p.app_json.version.clone(),
-        root: p.root.display().to_string(),
-        packages: p.packages.len(),
-        dependency_issues: dependencies::issues(workspace, p),
+    let project_info = loaded.as_mut().map(|p| {
+        if let Some(paths) = workspace
+            .package_diagnostics
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .paths
+            .as_ref()
+        {
+            p.packages.clone_from(paths);
+        }
+        ProjectInfo {
+            name: p.app_json.name.clone(),
+            publisher: p.app_json.publisher.clone(),
+            version: p.app_json.version.clone(),
+            root: p.root.display().to_string(),
+            packages: p.packages.len(),
+            dependency_issues: dependencies::issues(workspace, p),
+        }
     });
 
     // Read both files afresh after releasing the workspace locks. The project

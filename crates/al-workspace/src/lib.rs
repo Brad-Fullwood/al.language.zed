@@ -498,6 +498,7 @@ pub struct Workspace {
     /// One-shot guard for user-visible initialization failure notifications.
     pub semantic_init_failure_reported: Arc<std::sync::atomic::AtomicBool>,
     pub package_info: std::sync::RwLock<Vec<PackageInfo>>,
+    package_diagnostics: std::sync::RwLock<PackageDiagnostics>,
     /// The packages of the published generation that could not be read.
     pub package_load_failures: std::sync::RwLock<Vec<al_symbols::PackageLoadFailure>>,
     /// In-memory cache of builtin types indexed by name for O(1) lookups.
@@ -677,6 +678,7 @@ impl Workspace {
             bridge_factory: std::sync::OnceLock::new(),
             semantic_init_failure_reported: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             package_info: std::sync::RwLock::new(Vec::new()),
+            package_diagnostics: Default::default(),
             package_load_failures: std::sync::RwLock::new(Vec::new()),
             semantic_cache: Arc::new(std::sync::RwLock::new(SemanticCache::new())),
             debug_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
@@ -781,6 +783,24 @@ impl Workspace {
         packages: Vec<PackageInfo>,
         failures: Vec<al_symbols::PackageLoadFailure>,
     ) {
+        self.publish_package_inventory(packages, failures, PackageDiagnostics::default());
+    }
+
+    /// Only subscriber diagnostics can consult declarations from older packages.
+    pub fn older_publisher_symbols(&self) -> Option<Arc<SymbolIndex>> {
+        self.package_diagnostics.read().ok()?.older.clone()
+    }
+
+    fn publish_package_inventory(
+        &self,
+        packages: Vec<PackageInfo>,
+        failures: Vec<al_symbols::PackageLoadFailure>,
+        diagnostics: PackageDiagnostics,
+    ) {
+        *self
+            .package_diagnostics
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = diagnostics;
         *self
             .package_load_failures
             .write()
@@ -1694,6 +1714,50 @@ pub enum CoreInitError {
     State(#[from] WorkspaceStateError),
 }
 
+#[derive(Default)]
+struct PackageDiagnostics {
+    paths: Option<Vec<PathBuf>>,
+    older: Option<Arc<SymbolIndex>>,
+}
+
+struct WorkspacePackages {
+    info: Vec<PackageInfo>,
+    failures: Vec<al_symbols::PackageLoadFailure>,
+    diagnostics: PackageDiagnostics,
+}
+
+fn load_workspace_packages(
+    project: &mut AlProject,
+    config: &AlConfig,
+    symbols: &SymbolIndex,
+) -> Result<WorkspacePackages, al_project::errors::DiscoveryError> {
+    let inventory = project.apply_symbol_settings_with_inventory(config)?;
+    let cache = al_symbols::cache::SymbolCache::default_location();
+    let mut info = Vec::new();
+    let mut older = None;
+    let (_, failures) = symbols.load_package_inventory(
+        &inventory.paths,
+        &cache,
+        &inventory.incompatible,
+        |package, objects| {
+            info.push(PackageInfo::from(package));
+            if !objects.is_empty() {
+                older
+                    .get_or_insert_with(|| Arc::new(SymbolIndex::new()))
+                    .add_entries_owned(objects);
+            }
+        },
+    );
+    Ok(WorkspacePackages {
+        info,
+        failures,
+        diagnostics: PackageDiagnostics {
+            paths: (inventory.paths != project.packages).then_some(inventory.paths),
+            older,
+        },
+    })
+}
+
 /// Initialize the common parts of a workspace.
 ///
 /// Shared by the LSP and daemon initialization paths. Discovers the project and
@@ -1726,7 +1790,11 @@ pub async fn initialize_core_workspace(
             // while they load moves the stamp and the first refresh loads it.
             let packages_stamp =
                 al_project::project::package_folders_fingerprint(&project.root, &config);
-            project.apply_symbol_settings(&config)?;
+            let WorkspacePackages {
+                info: loaded,
+                failures,
+                diagnostics,
+            } = load_workspace_packages(&mut project, &config, &workspace.symbols)?;
             // The manifest name and the root are repository text, and this line
             // reaches a terminal and the editor's log panel.
             tracing::info!(
@@ -1736,13 +1804,6 @@ pub async fn initialize_core_workspace(
                 "workspace: project discovered"
             );
 
-            let cache = al_symbols::cache::SymbolCache::default_location();
-            // Load per package instead of atomically: one truncated/corrupt
-            // `.app` in `.alpackages` (a common state after an interrupted
-            // download) must not abort the entire workspace initialization.
-            let (loaded, failures) = workspace
-                .symbols
-                .load_packages_cached_lenient(&project.packages, &cache);
             for failure in &failures {
                 tracing::warn!(
                     path = %failure.path.display(),
@@ -1764,8 +1825,7 @@ pub async fn initialize_core_workspace(
 
             workspace.invalidate_insight_graph();
 
-            let pkg_info: Vec<PackageInfo> = loaded.iter().map(PackageInfo::from).collect();
-            workspace.replace_package_info(pkg_info, failures);
+            workspace.publish_package_inventory(loaded, failures, diagnostics);
 
             // Scan workspace .al files. The helper runs the synchronous walk
             // in block_in_place because this still holds the &Workspace borrow.
@@ -2287,15 +2347,21 @@ async fn refresh_package_folders(
         return;
     };
     let staged = tokio::task::spawn_blocking(move || {
-        project.apply_symbol_settings(&config)?;
         let symbols = SymbolIndex::new();
-        let cache = al_symbols::cache::SymbolCache::default_location();
-        let (loaded, failures) = symbols.load_packages_cached_lenient(&project.packages, &cache);
+        let packages = load_workspace_packages(&mut project, &config, &symbols)?;
         symbols.load_runtime_enums();
-        Ok::<_, al_project::errors::DiscoveryError>((project, symbols, loaded, failures))
+        Ok::<_, al_project::errors::DiscoveryError>((project, symbols, packages))
     })
     .await;
-    let (staged_project, symbols, loaded, failures) = match staged {
+    let (
+        staged_project,
+        symbols,
+        WorkspacePackages {
+            info,
+            failures,
+            diagnostics,
+        },
+    ) = match staged {
         Ok(Ok(staged)) => staged,
         Ok(Err(error)) => {
             tracing::warn!(
@@ -2326,7 +2392,8 @@ async fn refresh_package_folders(
     project.packages = staged_project.packages;
     workspace.symbols.replace_with(&symbols);
     let failed_packages = failures.len();
-    workspace.replace_package_info(loaded.iter().map(PackageInfo::from).collect(), failures);
+    let package_count = info.len();
+    workspace.publish_package_inventory(info, failures, diagnostics);
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace.mark_generation_changed();
@@ -2336,7 +2403,7 @@ async fn refresh_package_folders(
     stamps.dependencies_changed = false;
     tracing::info!(
         root = %root.display(),
-        packages = loaded.len(),
+        packages = package_count,
         failed_packages,
         symbols = workspace.symbols.len(),
         "workspace: the symbol package folders changed on disk and their packages were loaded again"
